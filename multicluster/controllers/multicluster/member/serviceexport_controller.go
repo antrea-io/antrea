@@ -59,26 +59,25 @@ type (
 	}
 
 	epInfo struct {
-		name      string
-		namespace string
-		subsets   []corev1.EndpointSubset
+		name           string
+		namespace      string
+		endpointSlices []mcv1alpha1.EndpointSlice
 	}
 
 	// ServiceExportReconciler reconciles a ServiceExport object in the member cluster.
 	ServiceExportReconciler struct {
 		client.Client
-		mutex                sync.Mutex
-		Scheme               *runtime.Scheme
-		commonAreaGetter     commonarea.RemoteCommonAreaGetter
-		remoteCommonArea     commonarea.RemoteCommonArea
-		installedSvcs        cache.Indexer
-		installedEps         cache.Indexer
-		namespace            string
-		leaderNamespace      string
-		leaderClusterID      string
-		localClusterID       string
-		endpointIPType       string
-		endpointSliceEnabled bool
+		mutex            sync.Mutex
+		Scheme           *runtime.Scheme
+		commonAreaGetter commonarea.RemoteCommonAreaGetter
+		remoteCommonArea commonarea.RemoteCommonArea
+		installedSvcs    cache.Indexer
+		installedEps     cache.Indexer
+		namespace        string
+		leaderNamespace  string
+		leaderClusterID  string
+		localClusterID   string
+		endpointIPType   string
 	}
 )
 
@@ -98,17 +97,15 @@ func NewServiceExportReconciler(
 	scheme *runtime.Scheme,
 	commonAreaGetter commonarea.RemoteCommonAreaGetter,
 	endpointIPType string,
-	endpointSliceEnabled bool,
 	namespace string) *ServiceExportReconciler {
 	reconciler := &ServiceExportReconciler{
-		Client:               client,
-		Scheme:               scheme,
-		namespace:            namespace,
-		commonAreaGetter:     commonAreaGetter,
-		endpointIPType:       endpointIPType,
-		endpointSliceEnabled: endpointSliceEnabled,
-		installedSvcs:        cache.NewIndexer(svcInfoKeyFunc, cache.Indexers{}),
-		installedEps:         cache.NewIndexer(epInfoKeyFunc, cache.Indexers{}),
+		Client:           client,
+		Scheme:           scheme,
+		namespace:        namespace,
+		commonAreaGetter: commonAreaGetter,
+		endpointIPType:   endpointIPType,
+		installedSvcs:    cache.NewIndexer(svcInfoKeyFunc, cache.Indexers{}),
+		installedEps:     cache.NewIndexer(epInfoKeyFunc, cache.Indexers{}),
 	}
 
 	return reconciler
@@ -217,7 +214,7 @@ func (r *ServiceExportReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	// The ExternalName type of Service is not supported since it has no ClusterIP
-	// assgined to the Service.
+	// assigned to the Service.
 	if svc.Spec.Type == corev1.ServiceTypeExternalName {
 		err = r.updateSvcExportStatus(ctx, req, serviceNotSupported)
 		if err != nil {
@@ -240,27 +237,12 @@ func (r *ServiceExportReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	// Delete existing ResourceExport if the exported Service has no ready Endpoints,
 	// and update the ServiceExport status.
-	eps := &corev1.Endpoints{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      req.Name,
-			Namespace: req.Namespace,
-		},
-	}
 
-	var hasReadyEndpoints bool
-	var newSubsets []corev1.EndpointSubset
-	if r.endpointSliceEnabled {
-		newSubsets, hasReadyEndpoints, err = r.getSubsetsFromEndpointSlice(ctx, req)
-		if err != nil {
-			return ctrl.Result{}, err
-		}
-	} else {
-		newSubsets, hasReadyEndpoints, err = r.checkSubsetsFromEndpoint(ctx, req, eps)
-		if err != nil {
-			klog.ErrorS(err, "Failed to get Endpoints", "endpoints", req.String())
-			return ctrl.Result{}, err
-		}
+	endpointSlices, hasReadyEndpoints, err := r.getEndpointsFromEndpointSlice(ctx, req)
+	if err != nil {
+		return ctrl.Result{}, err
 	}
+	newEpInfo := epInfo{endpointSlices: endpointSlices}
 
 	if !hasReadyEndpoints {
 		// When the controller restarts, `svcInstalled` is false as the cache will be empty, but the available Endpoints of
@@ -277,16 +259,15 @@ func (r *ServiceExportReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if r.endpointIPType == common.EndpointIPTypeClusterIP {
-		svcIPAsSubset := getClusterIPEndpointSubset(svc)
-		if len(svcIPAsSubset.Addresses) == 0 {
+		clusterIPEndpoints, clusterIPPorts := getClusterIPEndpointAndPorts(svc)
+		if len(clusterIPEndpoints) == 0 {
 			err = r.updateSvcExportStatus(ctx, req, serviceNoClusterIP)
 			if err != nil {
 				return ctrl.Result{}, err
 			}
 			return ctrl.Result{}, nil
-		} else {
-			newSubsets = []corev1.EndpointSubset{svcIPAsSubset}
 		}
+		newEpInfo.endpointSlices = []mcv1alpha1.EndpointSlice{{Endpoints: clusterIPEndpoints, Ports: clusterIPPorts}}
 	}
 
 	// We also watch Service events via events mapping function.
@@ -305,7 +286,7 @@ func (r *ServiceExportReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 
 	if epsInstalled {
 		installedEp := epsObj.(*epInfo)
-		if apiequality.Semantic.DeepEqual(newSubsets, installedEp.subsets) {
+		if apiequality.Semantic.DeepEqual(newEpInfo.endpointSlices, installedEp.endpointSlices) {
 			// When the EndpointIPType is EndpointIPTypeClusterIP, skipUpdateEPResourceExport should be false only
 			// when there is a ClusterIP/Port change or the recreation flag is true.
 			skipUpdateEPResourceExport = true
@@ -350,10 +331,9 @@ func (r *ServiceExportReconciler) Reconcile(ctx context.Context, req ctrl.Reques
 	}
 
 	if !skipUpdateEPResourceExport {
-		eps.Subsets = newSubsets
 		klog.InfoS("Endpoints or EndpointSlices has new changes, update ResourceExport", "Service",
 			req.String(), "resourceexport", epExportNSName)
-		err = r.endpointsHandler(ctx, req, eps, epResExportName, re, r.remoteCommonArea)
+		err = r.endpointsHandler(ctx, req, newEpInfo.endpointSlices, epResExportName, re, r.remoteCommonArea)
 		if err != nil {
 			klog.ErrorS(err, "Failed to handle Endpoints or EndpointSlices change", "service", req.String())
 			return ctrl.Result{}, err
@@ -509,24 +489,11 @@ func (r *ServiceExportReconciler) updateSvcExportStatus(ctx context.Context, req
 func (r *ServiceExportReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	// Watch events only when resource version changes
 	versionChangePredicates := builder.WithPredicates(predicate.ResourceVersionChangedPredicate{})
-	if r.endpointSliceEnabled {
-		return ctrl.NewControllerManagedBy(mgr).
-			For(&k8smcsv1alpha1.ServiceExport{}, versionChangePredicates).
-			Named("serviceexport").
-			Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(objectMapFunc), versionChangePredicates).
-			Watches(&discovery.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(endpointSliceMapFunc), versionChangePredicates).
-			Watches(&mcv1alpha2.ClusterSet{}, handler.EnqueueRequestsFromMapFunc(r.clusterSetMapFunc),
-				builder.WithPredicates(statusReadyPredicate)).
-			WithOptions(controller.Options{
-				MaxConcurrentReconciles: common.DefaultWorkerCount,
-			}).
-			Complete(r)
-	}
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&k8smcsv1alpha1.ServiceExport{}, versionChangePredicates).
 		Named("serviceexport").
 		Watches(&corev1.Service{}, handler.EnqueueRequestsFromMapFunc(objectMapFunc), versionChangePredicates).
-		Watches(&corev1.Endpoints{}, handler.EnqueueRequestsFromMapFunc(objectMapFunc), versionChangePredicates).
+		Watches(&discovery.EndpointSlice{}, handler.EnqueueRequestsFromMapFunc(endpointSliceMapFunc), versionChangePredicates).
 		Watches(&mcv1alpha2.ClusterSet{}, handler.EnqueueRequestsFromMapFunc(r.clusterSetMapFunc),
 			builder.WithPredicates(statusReadyPredicate)).
 		WithOptions(controller.Options{
@@ -639,17 +606,17 @@ func (r *ServiceExportReconciler) serviceHandler(
 func (r *ServiceExportReconciler) endpointsHandler(
 	ctx context.Context,
 	req ctrl.Request,
-	eps *corev1.Endpoints,
+	endpointSlices []mcv1alpha1.EndpointSlice,
 	resName string,
 	re mcv1alpha1.ResourceExport,
 	rc commonarea.RemoteCommonArea) error {
 	kind := constants.EndpointsKind
 	epInfo := &epInfo{
-		name:      eps.Name,
-		namespace: eps.Namespace,
-		subsets:   eps.Subsets,
+		name:           req.Name,
+		namespace:      req.Namespace,
+		endpointSlices: endpointSlices,
 	}
-	r.resetResourceExport(resName, kind, nil, eps, &re)
+	r.resetResourceExport(resName, kind, nil, endpointSlices, &re)
 	existingResExport := &mcv1alpha1.ResourceExport{}
 	resNamespaced := types.NamespacedName{Namespace: rc.GetNamespace(), Name: resName}
 	err := rc.Get(ctx, resNamespaced, existingResExport)
@@ -668,7 +635,7 @@ func (r *ServiceExportReconciler) endpointsHandler(
 
 func (r *ServiceExportReconciler) resetResourceExport(resName, kind string,
 	svc *corev1.Service,
-	ep *corev1.Endpoints,
+	endpointSlices []mcv1alpha1.EndpointSlice,
 	re *mcv1alpha1.ResourceExport) mcv1alpha1.ResourceExport {
 	re.Spec.Kind = kind
 	switch kind {
@@ -682,8 +649,8 @@ func (r *ServiceExportReconciler) resetResourceExport(resName, kind string,
 		re.Labels[constants.SourceKind] = constants.ServiceKind
 	case constants.EndpointsKind:
 		re.ObjectMeta.Name = resName
-		re.Spec.Endpoints = &mcv1alpha1.EndpointsExport{
-			Subsets: ep.Subsets,
+		if len(endpointSlices) > 0 {
+			re.Spec.Endpoints = &mcv1alpha1.EndpointsExport{EndpointSlices: endpointSlices}
 		}
 		re.Labels[constants.SourceKind] = constants.EndpointsKind
 	}
@@ -739,100 +706,33 @@ func (r *ServiceExportReconciler) updateOrCreateResourceExport(resName string,
 	return nil
 }
 
-// getSubsetsFromEndpointSlice will get all ready endpoints from all the EndpointSlices which will
-// be merged to one Endpoints. In the future, we should change to track and export individual
-// EndpointSlices, rather than merge them to one Endpoints.
-func (r *ServiceExportReconciler) getSubsetsFromEndpointSlice(ctx context.Context, req ctrl.Request) ([]corev1.EndpointSubset, bool, error) {
-	epSliceList := &discovery.EndpointSliceList{}
-	hasReadyEndpoints := false
-	err := r.Client.List(ctx, epSliceList, &client.ListOptions{
-		LabelSelector: getEndpointSliceLabelSelector(req.Name),
-		Namespace:     req.Namespace})
-	if err != nil {
-		return nil, hasReadyEndpoints, err
-	}
-	if len(epSliceList.Items) == 0 {
-		return nil, hasReadyEndpoints, nil
-	}
-	var subsets []corev1.EndpointSubset
-	for _, eps := range epSliceList.Items {
-		if eps.AddressType == discovery.AddressTypeIPv4 {
-			var ports []corev1.EndpointPort
-			if r.endpointIPType == common.EndpointIPTypePodIP {
-				ports = convertEndpointPorts(eps.Ports)
-			}
-			subset := corev1.EndpointSubset{}
-			subset.Ports = ports
-			for _, ep := range eps.Endpoints {
-				if ep.Conditions.Ready != nil && *ep.Conditions.Ready {
-					// We only cares if there is ready Endpoints for a Service when the endpointIPType is ClusterIP,
-					// so skip handling the EndpointSubset and stop the loop early if any ready address is found.
-					if r.endpointIPType == common.EndpointIPTypeClusterIP {
-						return nil, true, nil
-					}
-					readyAddresses := ipsToEndpointAddresses(ep.Addresses)
-					if len(readyAddresses) > 0 {
-						subset.Addresses = append(subset.Addresses, readyAddresses...)
-						subsets = append(subsets, subset)
-					}
-				}
-			}
-		}
-	}
-	return subsets, len(subsets) > 0, nil
-}
-
-func (r *ServiceExportReconciler) checkSubsetsFromEndpoint(ctx context.Context, req ctrl.Request, eps *corev1.Endpoints) ([]corev1.EndpointSubset, bool, error) {
-	var newSubsets []corev1.EndpointSubset
-	err := r.Client.Get(ctx, req.NamespacedName, eps)
-	if err == nil {
-		for _, s := range eps.Subsets {
-			subset := corev1.EndpointSubset{}
-			var newAddresses []corev1.EndpointAddress
-			for _, addr := range s.Addresses {
-				newAddresses = append(newAddresses, corev1.EndpointAddress{
-					IP: addr.IP,
-				})
-			}
-			if len(newAddresses) > 0 {
-				subset.Addresses = newAddresses
-				subset.Ports = s.Ports
-				newSubsets = append(newSubsets, subset)
-			}
-		}
-		return newSubsets, len(newSubsets) > 0, nil
-	}
-	if !apierrors.IsNotFound(err) {
+// getEndpointsFromEndpointSlice returns ready IPv4 endpoints grouped by their port definitions.
+func (r *ServiceExportReconciler) getEndpointsFromEndpointSlice(ctx context.Context, req ctrl.Request) ([]mcv1alpha1.EndpointSlice, bool, error) {
+	list := &discovery.EndpointSliceList{}
+	if err := r.Client.List(ctx, list, &client.ListOptions{
+		LabelSelector: getEndpointSliceLabelSelector(req.Name), Namespace: req.Namespace,
+	}); err != nil {
 		return nil, false, err
 	}
-	return nil, false, nil
-}
-
-func convertEndpointPorts(ports []discovery.EndpointPort) []corev1.EndpointPort {
-	var v1Ports []corev1.EndpointPort
-	for _, port := range ports {
-		v1Port := corev1.EndpointPort{}
-		if port.Name != nil {
-			v1Port.Name = *port.Name
+	var slices []mcv1alpha1.EndpointSlice
+	for _, eps := range list.Items {
+		if eps.AddressType != discovery.AddressTypeIPv4 {
+			continue
 		}
-		if port.Port != nil {
-			v1Port.Port = *port.Port
+		slice := mcv1alpha1.EndpointSlice{Ports: eps.Ports}
+		for _, ep := range eps.Endpoints {
+			if ep.Conditions.Ready == nil || *ep.Conditions.Ready {
+				if r.endpointIPType == common.EndpointIPTypeClusterIP {
+					return nil, true, nil
+				}
+				slice.Endpoints = append(slice.Endpoints, common.SanitizeEndpoint(ep))
+			}
 		}
-		if port.Protocol != nil {
-			v1Port.Protocol = *port.Protocol
+		if len(slice.Endpoints) > 0 {
+			slices = append(slices, slice)
 		}
-		v1Port.AppProtocol = port.AppProtocol
-		v1Ports = append(v1Ports, v1Port)
 	}
-	return v1Ports
-}
-
-func ipsToEndpointAddresses(ips []string) []corev1.EndpointAddress {
-	var addresses []corev1.EndpointAddress
-	for _, ip := range ips {
-		addresses = append(addresses, corev1.EndpointAddress{IP: ip})
-	}
-	return addresses
+	return common.MergeEndpointSlices(slices), len(slices) > 0, nil
 }
 
 func getResourceExportName(clusterID string, req ctrl.Request, kind string) string {
@@ -849,32 +749,35 @@ func getEndpointSliceLabelSelector(svcName string) labels.Selector {
 	return selector
 }
 
-func getClusterIPEndpointSubset(svc *corev1.Service) corev1.EndpointSubset {
-	var epSubset corev1.EndpointSubset
+// getClusterIPEndpointAndPorts returns the Service's IPv4 ClusterIPs as discovery.Endpoint
+// entries and its ports as discovery.EndpointPort entries, for use with the EndpointSlice path.
+func getClusterIPEndpointAndPorts(svc *corev1.Service) ([]discovery.Endpoint, []discovery.EndpointPort) {
+	var addresses []string
 	for _, ip := range svc.Spec.ClusterIPs {
-		parsedIP := net.ParseIP(ip)
-		if parsedIP.To4() == nil {
+		if net.ParseIP(ip).To4() == nil {
 			continue
 		}
-		epSubset.Addresses = append(epSubset.Addresses, corev1.EndpointAddress{IP: ip})
+		addresses = append(addresses, ip)
 	}
-
-	epSubset.Ports = getServiceEndpointPorts(svc.Spec.Ports)
-	return epSubset
-}
-
-// getServiceEndpointPorts converts Service's port to EndpointPort
-func getServiceEndpointPorts(ports []corev1.ServicePort) []corev1.EndpointPort {
-	if len(ports) == 0 {
-		return nil
+	if len(addresses) == 0 {
+		return nil, nil
 	}
-	var epPorts []corev1.EndpointPort
-	for _, p := range ports {
-		epPorts = append(epPorts, corev1.EndpointPort{
-			Name:     p.Name,
-			Port:     p.Port,
-			Protocol: p.Protocol,
+	ready := true
+	endpoints := []discovery.Endpoint{{
+		Addresses:  addresses,
+		Conditions: discovery.EndpointConditions{Ready: &ready},
+	}}
+	var ports []discovery.EndpointPort
+	for _, p := range svc.Spec.Ports {
+		name := p.Name
+		port := p.Port
+		proto := p.Protocol
+		ports = append(ports, discovery.EndpointPort{
+			Name:        &name,
+			Port:        &port,
+			Protocol:    &proto,
+			AppProtocol: p.AppProtocol,
 		})
 	}
-	return epPorts
+	return endpoints, ports
 }

@@ -29,6 +29,7 @@
   - [Remove a Member Cluster](#remove-a-member-cluster)
   - [Remove a Leader Cluster](#remove-a-leader-cluster)
 - [Known Issue](#known-issue)
+  - [Controller redeployment cleanup](#controller-redeployment-cleanup)
 <!-- /toc -->
 
 Antrea Multi-cluster implements [Multi-cluster Service API](https://github.com/kubernetes/enhancements/tree/master/keps/sig-multicluster/1645-multi-cluster-services-api),
@@ -470,22 +471,34 @@ metadata:
 
 For example, once you export the `default/nginx` Service in member cluster
 `test-cluster-west`, it will be automatically imported in member cluster
-`test-cluster-east`. A Service and an Endpoints with name
+`test-cluster-east`. A Service and an EndpointSlice with name
 `default/antrea-mc-nginx` will be created in `test-cluster-east`, as well as
 a ServiceImport CR with name `default/nginx`. Now, Pods in `test-cluster-east`
 can access the imported Service using its ClusterIP, and the requests will be
 routed to the backend `nginx` Pods in `test-cluster-west`. You can check the
-imported Service and ServiceImport with commands:
+imported Service, EndpointSlice and ServiceImport with commands:
 
 ```bash
 $ kubectl get service antrea-mc-nginx -n default
 NAME            TYPE        CLUSTER-IP   EXTERNAL-IP   PORT(S)   AGE
 antrea-mc-nginx ClusterIP   10.107.57.62 <none>        443/TCP   10s
 
+$ kubectl get endpointslice antrea-mc-nginx -n default
+NAME              ADDRESSTYPE   PORTS   ENDPOINTS   AGE
+antrea-mc-nginx   IPv4          443     10.10.1.2   10s
+
 $ kubectl get serviceimport nginx -n default
 NAME      TYPE           IP                AGE
 nginx     ClusterSetIP   ["10.19.57.62"]   10s
 ```
+
+When endpoints expose different target ports, Antrea Multi-cluster groups endpoints by
+their port definitions. Each group is split across EndpointSlices with at most 1000
+endpoints each, so Services with more than 1000 endpoints are supported. The first Slice
+uses the Service name; additional Slices use names with a suffix. As endpoints are added
+or removed, the controller creates or removes Slices as needed.
+Endpoints remain aggregated in ResourceExport and ResourceImport objects, so Kubernetes
+object size limits still apply.
 
 As part of the Service export/import process, in the leader cluster, two
 ResourceExport CRs will be created in the Multi-cluster Controller Namespace,
@@ -961,6 +974,8 @@ responsible for cleaning up all resources created by itself automatically.
     ```
 
 ## Known Issue
+
+### Controller redeployment cleanup
 
 We recommend user to redeploy or update Antrea Multi-cluster Controller through
 `kubectl apply`. If you are using `kubectl delete -f *` and `kubectl create -f *`
