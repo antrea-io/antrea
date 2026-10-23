@@ -379,10 +379,9 @@ func (c *ServiceExternalIPController) allocateExternalIP(service apimachinerytyp
 		return ip, nil
 	}
 
-	// Check whether the requested IP is in the IP pool or not.
 	ip := net.ParseIP(requestedIP)
-	if !c.externalIPAllocator.IPPoolHasIP(pool, ip) {
-		klog.ErrorS(nil, "ExternalIPPool did not contain the requested IP", "externalIPPool", pool, "ip", requestedIP)
+	if err := c.externalIPAllocator.ValidateIPFromCache(pool, ip); err != nil {
+		klog.ErrorS(err, "Invalid requested external IP for Service", "service", service, "externalIPPool", pool, "ip", requestedIP)
 		return nil, nil
 	}
 
