@@ -134,7 +134,7 @@ spec:
 #### Gateway IP reservation
 
 Starting with Antrea v2.8, `subnetInfo` cannot be added to or removed from an
-existing ExternalIPPool. See [SubnetInfo](egress.md#subnetinfo) for how to
+existing ExternalIPPool. See [Subnets](egress.md#subnets) for how to
 recreate the pool or move Services to a replacement pool.
 
 When an ExternalIPPool includes `spec.subnetInfo` (v1beta1) or `spec.subnets`

@@ -478,7 +478,7 @@ to be supported in the datapath.
 ### EgressSeparateSubnet
 
 `EgressSeparateSubnet` allows users to allocate Egress IPs from a different subnet from the default Node subnet.
-Refer to this [document](egress.md#subnetinfo) for more information.
+Refer to this [document](egress.md#subnets) for more information.
 
 ### BGPPolicy
 
