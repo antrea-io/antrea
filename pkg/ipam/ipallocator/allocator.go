@@ -114,21 +114,17 @@ func NewIPRangeAllocator(startIP, endIP net.IP, reservedIPs ...net.IP) (*SingleI
 
 // setReservedIPs replaces the reservations with distinct IPs inside the supported allocation range.
 func (a *SingleIPAllocator) setReservedIPs(ips []net.IP) {
-	limit := big.NewInt(int64(a.max))
 	a.reservedIPs = make([]net.IP, 0, len(ips))
-	seen := make(map[int64]struct{}, len(ips))
+	seen := make(map[int]struct{}, len(ips))
 	for _, ip := range ips {
-		if ip.To16() == nil {
+		offset := a.getOffset(ip)
+		if offset < 0 {
 			continue
 		}
-		offset := new(big.Int).Sub(utilnet.BigForIP(ip), a.base)
-		if offset.Sign() < 0 || offset.Cmp(limit) >= 0 {
+		if _, exists := seen[offset]; exists {
 			continue
 		}
-		if _, exists := seen[offset.Int64()]; exists {
-			continue
-		}
-		seen[offset.Int64()] = struct{}{}
+		seen[offset] = struct{}{}
 		a.reservedIPs = append(a.reservedIPs, ip)
 	}
 }
@@ -251,10 +247,12 @@ func (a *SingleIPAllocator) AllocateRange(size int) ([]net.IP, error) {
 }
 
 func (a *SingleIPAllocator) getOffset(ip net.IP) int {
-	if ip.To16() == nil {
+	if ip.To16() == nil || utilnet.IPFamilyOf(ip) != a.ipFamily {
 		return -1
 	}
 	offset := big.NewInt(0).Sub(utilnet.BigForIP(ip), a.base)
+	// Check the full address difference before converting it: IPv6 prefixes that differ above
+	// the low 64 bits must not alias an address in the allocator's range.
 	if offset.Sign() < 0 || offset.Cmp(big.NewInt(int64(a.max))) >= 0 {
 		return -1
 	}

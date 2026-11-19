@@ -91,6 +91,8 @@ type ExternalIPAllocator interface {
 	IPPoolIPFamilies(externalIPPool string) (sets.Set[corev1.IPFamily], error)
 	// IPPoolHasIP checks whether the IP pool contains the given IP and it is not reserved.
 	IPPoolHasIP(externalIPPool string, ip net.IP) bool
+	// IPPoolReservesIP checks whether the IP is reserved by the pool and unavailable for allocation.
+	IPPoolReservesIP(externalIPPool string, ip net.IP) bool
 	// ValidateIPFromCache checks whether the local allocator can allocate the IP, ignoring existing allocations.
 	ValidateIPFromCache(externalIPPool string, ip net.IP) error
 	// ValidateIP checks pool membership and reservations with an API fallback for stale allocator state.
@@ -407,6 +409,12 @@ func (c *ExternalIPPoolController) IPPoolHasIP(poolName string, ip net.IP) bool 
 		return false
 	}
 	return allocator.Has(ip) && !allocator.IsReserved(ip)
+}
+
+// IPPoolReservesIP reports whether the allocator reserves the address.
+func (c *ExternalIPPoolController) IPPoolReservesIP(poolName string, ip net.IP) bool {
+	allocator, exists := c.getIPAllocator(poolName)
+	return exists && allocator.IsReserved(ip)
 }
 
 // ValidateIPFromCache checks pool membership and reservations using the local allocator.
