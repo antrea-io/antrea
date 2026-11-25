@@ -23,10 +23,12 @@ import (
 	"net/url"
 	"reflect"
 	"regexp"
+	"slices"
 	"sort"
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ip"
@@ -256,6 +258,7 @@ type Client struct {
 	iptablesWaiters   []chan error
 	// iptablesStopped releases synchronous callers when the sync worker stops.
 	iptablesStopped chan struct{}
+	runStarted      atomic.Bool
 	// iptablesInitialized is used to notify when iptables initialization is done. It is closed instead
 	// of being written to, so that every goroutine waiting on it is released, and waiting on it more
 	// than once is fine.
@@ -545,8 +548,12 @@ func (c *Client) Initialize(nodeConfig *config.NodeConfig, done func()) error {
 }
 
 // Run waits for iptables initialization, then periodically syncs ipsets, iptables/nftables, routes, neighbors, and
-// policy rules. It will not return until ctx is cancelled.
+// policy rules. Start Run before calling AddSNATRules or DeleteSNATRules, which wait for the
+// worker to apply their changes. The first Run owns the worker until cancellation.
 func (c *Client) Run(ctx context.Context) {
+	if !c.runStarted.CompareAndSwap(false, true) {
+		return
+	}
 	if c.iptablesStopped != nil {
 		defer close(c.iptablesStopped)
 	}
@@ -615,10 +622,17 @@ func (c *Client) triggerIPTablesSync() {
 }
 
 // waitForIPTablesSync returns only after the desired rules have been applied, or the
-// restore failed. A failed mutation remains in the desired cache for repair and cleanup.
+// full restore failed. The restore has one result across tables and families, so callers
+// can publish mark flows only after all their SNAT rules are known to be installed.
 func (c *Client) waitForIPTablesSync() error {
 	done := make(chan error, 1)
 	c.iptablesSyncMutex.Lock()
+	select {
+	case <-c.iptablesStopped:
+		c.iptablesSyncMutex.Unlock()
+		return context.Canceled
+	default:
+	}
 	c.iptablesWaiters = append(c.iptablesWaiters, done)
 	c.triggerIPTablesSync()
 	c.iptablesSyncMutex.Unlock()
@@ -2710,7 +2724,11 @@ func (c *Client) UnMigrateRoutesFromGw(route *net.IPNet, linkName string) error 
 }
 
 func (c *Client) AddSNATRules(snatIPs []net.IP, mark uint32) error {
-	c.markToSNATIPs.Store(mark, snatIPs)
+	ips := slices.Clone(snatIPs)
+	for i, ip := range ips {
+		ips[i] = slices.Clone(ip)
+	}
+	c.markToSNATIPs.Store(mark, ips)
 	return c.waitForIPTablesSync()
 }
 

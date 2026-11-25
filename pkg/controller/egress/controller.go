@@ -134,14 +134,20 @@ func NewEgressController(crdClient clientset.Interface,
 	// Index by Pool for reconciliation and canonical IP for targeted overlap validation.
 	egressInformer.Informer().AddIndexers(cache.Indexers{
 		externalIPPoolIndex: func(obj interface{}) ([]string, error) {
-			egress := obj.(*egressv1beta2.Egress)
+			egress, ok := obj.(*egressv1beta2.Egress)
+			if !ok || egress == nil {
+				return nil, fmt.Errorf("expected a non-nil Egress, got %T", obj)
+			}
 			if egress.Spec.ExternalIPPool == "" {
 				return nil, nil
 			}
 			return []string{egress.Spec.ExternalIPPool}, nil
 		},
 		egressIPIndex: func(obj interface{}) ([]string, error) {
-			egress := obj.(*egressv1beta2.Egress)
+			egress, ok := obj.(*egressv1beta2.Egress)
+			if !ok || egress == nil {
+				return nil, fmt.Errorf("expected a non-nil Egress, got %T", obj)
+			}
 			var ips []string
 			for _, value := range egress.Spec.EgressIPs {
 				if ip := net.ParseIP(value); ip != nil {
@@ -341,24 +347,51 @@ func (c *EgressController) allocateEgressIPs(egress *egressv1beta2.Egress, ips [
 		}
 		return allocated, nil
 	}
+	allocated, err := c.allocateAutomaticEgressIPs(egress)
+	if err != nil {
+		return nil, fmt.Errorf("error allocating IP for Egress %s from ExternalIPPool %s: %w", egress.Name, poolName, err)
+	}
+	return allocated, nil
+}
+
+func (c *EgressController) allocateAutomaticEgressIPs(egress *egressv1beta2.Egress) (result []net.IP, err error) {
+	poolName := egress.Spec.ExternalIPPool
 	families := egress.Spec.IPFamilies
 	if len(families) == 0 {
 		// An omitted family preserves the default allocation behavior for existing Egresses.
 		families = []v1.IPFamily{""}
 	}
+	var reserved []net.IP
+	defer func() {
+		// Hold rejected addresses until the search ends so first-fit advances past them.
+		unused := slices.DeleteFunc(reserved, func(ip net.IP) bool {
+			return slices.ContainsFunc(result, ip.Equal)
+		})
+		c.releaseEgressIPs(egress.Name, unused, poolName)
+	}()
+	allocated := make([]net.IP, 0, len(families))
 	for _, family := range families {
-		var ip net.IP
-		var err error
-		if family == "" {
-			ip, err = c.externalIPAllocator.AllocateIPFromPool(poolName)
-		} else {
-			ip, err = c.externalIPAllocator.AllocateIPFromPoolWithFamily(poolName, family)
+		for {
+			var ip net.IP
+			if family == "" {
+				ip, err = c.externalIPAllocator.AllocateIPFromPool(poolName)
+			} else {
+				ip, err = c.externalIPAllocator.AllocateIPFromPoolWithFamily(poolName, family)
+			}
+			if err != nil {
+				return nil, err
+			}
+			reserved = append(reserved, ip)
+			// Manually managed Egress IPs may be in use without a pool reservation.
+			conflict, err := c.findEgressIPConflict(egress.Name, sets.New(ip.String()), nil)
+			if err != nil {
+				return nil, err
+			}
+			if conflict == nil {
+				allocated = append(allocated, ip)
+				break
+			}
 		}
-		if err != nil {
-			c.releaseEgressIPs(egress.Name, allocated, poolName)
-			return nil, fmt.Errorf("error allocating IP for Egress %s from ExternalIPPool %s: %w", egress.Name, poolName, err)
-		}
-		allocated = append(allocated, ip)
 	}
 	return allocated, nil
 }
@@ -562,12 +595,16 @@ func (c *EgressController) enqueueEgresses(poolName string) {
 func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.Egress, err error) {
 	var desiredCondition *metav1.Condition
 	if egress.Spec.ExternalIPPool != "" {
+		ipLabel, successMessage := "EgressIP", "EgressIP is successfully allocated"
+		if requiresDualStackEgress(egress) {
+			ipLabel, successMessage = "EgressIPs", "EgressIPs are successfully allocated"
+		}
 		if err == nil {
 			desiredCondition = &metav1.Condition{
 				Type:               egressv1beta2.IPAllocated,
 				Status:             metav1.ConditionTrue,
 				Reason:             "Allocated",
-				Message:            "EgressIPs are successfully allocated",
+				Message:            successMessage,
 				LastTransitionTime: metav1.Now(),
 			}
 		} else {
@@ -575,7 +612,7 @@ func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.
 				Type:               egressv1beta2.IPAllocated,
 				Status:             metav1.ConditionFalse,
 				Reason:             "AllocationError",
-				Message:            fmt.Sprintf("Cannot allocate EgressIPs from ExternalIPPool: %v", err),
+				Message:            fmt.Sprintf("Cannot allocate %s from ExternalIPPool: %v", ipLabel, err),
 				LastTransitionTime: metav1.Now(),
 			}
 		}
