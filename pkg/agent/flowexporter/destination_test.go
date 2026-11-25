@@ -264,6 +264,7 @@ func TestDestination_fillEgressInfo(t *testing.T) {
 		expectedErr            string
 		sourceAddress          string
 		egressIPs              []string
+		differentFamily        bool
 	}{
 		{
 			name:                   "EgressName, EgressIP and EgressNodeName filled",
@@ -284,6 +285,17 @@ func TestDestination_fillEgressInfo(t *testing.T) {
 			expectedEgressUID:      "test-egress-uid",
 			expectedEgressIP:       "2001:db8::10",
 			expectedEgressNodeName: "test-egress-node",
+		},
+		{
+			name:                   "IPv6 flow with IPv4-only Egress",
+			sourcePodNamespace:     "namespaceA",
+			sourcePodName:          "podA",
+			sourceAddress:          "fd00::10",
+			expectedEgressName:     "test-egress",
+			expectedEgressUID:      "test-egress-uid",
+			expectedEgressIP:       "172.18.0.1",
+			expectedEgressNodeName: "test-egress-node",
+			differentFamily:        true,
 		},
 		{
 			name:               "No Egress Information filled",
@@ -321,6 +333,13 @@ func TestDestination_fillEgressInfo(t *testing.T) {
 				egressQuerier.EXPECT().GetEgress(conn.SourcePodNamespace, conn.SourcePodName).Return(agenttypes.EgressConfig{}, fmt.Errorf("no Egress applied to Pod %s", conn.SourcePodName))
 			}
 			dest.fillEgressInfo(&conn)
+			if tc.differentFamily {
+				assert.Empty(t, conn.EgressName)
+				assert.Empty(t, conn.EgressUID)
+				assert.Empty(t, conn.EgressIP)
+				assert.Empty(t, conn.EgressNodeName)
+				return
+			}
 			assert.Equal(t, tc.expectedEgressName, conn.EgressName)
 			assert.Equal(t, tc.expectedEgressUID, conn.EgressUID)
 			assert.Equal(t, tc.expectedEgressIP, conn.EgressIP)

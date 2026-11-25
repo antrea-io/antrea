@@ -313,19 +313,25 @@ func TestScheduleEquivalentIPs(t *testing.T) {
 	crdInformerFactory := crdinformers.NewSharedInformerFactory(fakeversioned.NewSimpleClientset(), 0)
 	egressInformer := crdInformerFactory.Crd().V1beta2().Egresses()
 	nodeInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes()
-	s := NewEgressIPScheduler(newFakeMemberlistCluster([]string{"node1", "node2", "node3"}), egressInformer, nodeInformer, 1)
-	for _, egress := range []*crdv1b2.Egress{
-		{ObjectMeta: metav1.ObjectMeta{Name: "egressA"}, Spec: crdv1b2.EgressSpec{EgressIPs: []string{"2001:db8::1"}, ExternalIPPool: "pool1"}},
-		{ObjectMeta: metav1.ObjectMeta{Name: "egressB"}, Spec: crdv1b2.EgressSpec{EgressIPs: []string{"2001:0db8:0000:0000:0000:0000:0000:0001"}, ExternalIPPool: "pool1"}},
-	} {
-		assert.NoError(t, egressInformer.Informer().GetIndexer().Add(egress))
-	}
-
+	cluster := newFakeMemberlistCluster([]string{"node1", "node2", "node3"})
+	s := NewEgressIPScheduler(cluster, egressInformer, nodeInformer, 1)
+	const originalIP, canonicalIP = "2001:DB8::10", "2001:db8::10"
+	first := &crdv1b2.Egress{ObjectMeta: metav1.ObjectMeta{Name: "egressA"},
+		Spec: crdv1b2.EgressSpec{EgressIPs: []string{originalIP}, ExternalIPPool: "pool1"}}
+	alias := &crdv1b2.Egress{ObjectMeta: metav1.ObjectMeta{Name: "egressB"},
+		Spec: crdv1b2.EgressSpec{EgressIPs: []string{canonicalIP}, ExternalIPPool: "pool1"}}
+	legacyNode := cluster.hashMap.Get(originalIP)
+	assert.NotEqual(t, legacyNode, cluster.hashMap.Get(canonicalIP))
+	assert.NoError(t, egressInformer.Informer().GetIndexer().Add(first))
 	s.schedule()
-	assert.NoError(t, s.scheduleResults["egressA"].err)
-	assert.NoError(t, s.scheduleResults["egressB"].err)
-	assert.NotEmpty(t, s.scheduleResults["egressA"].node)
-	assert.Equal(t, s.scheduleResults["egressA"].node, s.scheduleResults["egressB"].node)
+	assert.Equal(t, legacyNode, s.scheduleResults[first.Name].node)
+
+	assert.NoError(t, egressInformer.Informer().GetIndexer().Add(alias))
+	s.schedule()
+	for _, egress := range []*crdv1b2.Egress{first, alias} {
+		assert.NoError(t, s.scheduleResults[egress.Name].err)
+		assert.Equal(t, legacyNode, s.scheduleResults[egress.Name].node)
+	}
 }
 
 func BenchmarkSchedule(b *testing.B) {
