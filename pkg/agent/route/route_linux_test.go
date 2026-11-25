@@ -2356,6 +2356,16 @@ func startSNATRuleTestClient(t *testing.T, c *Client) {
 	t.Cleanup(func() { cancel(); <-runDone })
 }
 
+func TestRunAfterShutdown(t *testing.T) {
+	c := &Client{iptablesStopped: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.Run(ctx)
+	c.Run(ctx)
+	require.ErrorIs(t, c.DeleteSNATRules(1), context.Canceled)
+	assert.Empty(t, c.iptablesWaiters)
+}
+
 func TestSNATRuleDesiredState(t *testing.T) {
 	const mark = uint32(10)
 	ips := []net.IP{net.ParseIP("1.1.1.1"), net.ParseIP("2001:db8::1")}

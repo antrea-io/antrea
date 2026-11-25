@@ -347,10 +347,8 @@ func (c *EgressController) validateV1beta1EgressRequest(operation admv1.Operatio
 	if newEgress.Spec.EgressIP == oldEgress.Spec.EgressIP && newEgress.Spec.ExternalIPPool == oldEgress.Spec.ExternalIPPool {
 		return true, ""
 	}
-	if newEgress.Spec.EgressIP != oldEgress.Spec.EgressIP {
-		if err := c.validateEgressIPOverlap(newEgress.Name, []string{newEgress.Spec.EgressIP}); err != nil {
-			return false, err.Error()
-		}
+	if err := c.validateEgressIPOverlap(newEgress.Name, newEgress.Spec.ExternalIPPool, []string{newEgress.Spec.EgressIP}, oldEgress.Spec.EgressIP != newEgress.Spec.EgressIP); err != nil {
+		return false, err.Error()
 	}
 	if newEgress.Spec.EgressIP == "" || newEgress.Spec.ExternalIPPool == "" {
 		return true, ""
@@ -380,60 +378,79 @@ func (c *EgressController) validateV1beta2EgressRequest(operation admv1.Operatio
 	if err := c.validateEgressConfiguration(oldEgress, newEgress); err != nil {
 		return false, err.Error()
 	}
-	if !slices.Equal(oldEgress.Spec.EgressIPs, newEgress.Spec.EgressIPs) {
-		if err := c.validateEgressIPOverlap(newEgress.Name, newEgress.Spec.EgressIPs); err != nil {
+	ipsChanged := !slices.Equal(oldEgress.Spec.EgressIPs, newEgress.Spec.EgressIPs)
+	if ipsChanged || oldEgress.Spec.ExternalIPPool != newEgress.Spec.ExternalIPPool {
+		if err := c.validateEgressIPOverlap(newEgress.Name, newEgress.Spec.ExternalIPPool, newEgress.Spec.EgressIPs, ipsChanged); err != nil {
 			return false, err.Error()
 		}
 	}
 	return true, ""
 }
 
-// validateEgressIPOverlap permits sharing a complete IP group, including a different order,
-// but rejects partial sharing because one IP cannot use two different SNAT marks.
-func (c *EgressController) validateEgressIPOverlap(name string, ips []string) error {
+// validateEgressIPOverlap rejects partial overlaps and duplicate reservations in the same pool.
+func (c *EgressController) validateEgressIPOverlap(name, pool string, ips []string, ipsChanged bool) error {
+	if !ipsChanged && pool == "" {
+		return nil
+	}
 	requested := sets.New[string]()
 	for _, value := range ips {
 		if ip := net.ParseIP(value); ip != nil {
 			requested.Insert(ip.String())
 		}
 	}
-	if requested.Len() == 0 {
-		return nil
+	conflict, err := c.findEgressIPConflict(name, requested, func(otherPool string, identical bool) bool {
+		// A pool-only update needs to check reservations in the destination pool.
+		return (pool != "" && pool == otherPool) || (ipsChanged && !identical)
+	})
+	if err != nil {
+		return err
 	}
-	partiallyOverlaps := func(egress *crdv1beta2.Egress) bool {
+	if conflict != nil {
+		if pool != "" && pool == conflict.Spec.ExternalIPPool {
+			return fmt.Errorf("Egress IPs overlap with Egress %s in ExternalIPPool %s; pool reservations cannot be shared", conflict.Name, pool)
+		}
+		return fmt.Errorf("Egress IPs partially overlap with Egress %s; only identical IP groups may be shared", conflict.Name)
+	}
+	return nil
+}
+
+// findEgressIPConflict checks canonical IPs against other Egresses. A nil isConflict predicate
+// requires every requested address to be unused.
+func (c *EgressController) findEgressIPConflict(name string, requested sets.Set[string], isConflict func(otherPool string, identical bool) bool) (*crdv1beta2.Egress, error) {
+	conflicts := func(egress *crdv1beta2.Egress) bool {
 		other := sets.New[string]()
 		for _, value := range egress.Spec.EgressIPs {
 			if ip := net.ParseIP(value); ip != nil {
 				other.Insert(ip.String())
 			}
 		}
-		return requested.Intersection(other).Len() > 0 && !requested.Equal(other)
+		return requested.Intersection(other).Len() > 0 && (isConflict == nil || isConflict(egress.Spec.ExternalIPPool, requested.Equal(other)))
 	}
 	for ip := range requested {
 		egresses, err := c.egressIndexer.ByIndex(egressIPIndex, ip)
 		if err != nil {
-			return err
+			return nil, err
 		}
 		for _, obj := range egresses {
 			existing := obj.(*crdv1beta2.Egress)
-			if existing.Name == name || !partiallyOverlaps(existing) {
+			if existing.Name == name || !conflicts(existing) {
 				continue
 			}
 			// Recheck only a potential conflict so stale deletions and edits do not block reuse.
-			// Cache misses, including concurrent creates, are still guarded by Agent reservations.
+			// Concurrent creates can be absent from the index. Agent reservations reject partial overlaps.
 			current, err := c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), existing.Name, metav1.GetOptions{})
 			if apierrors.IsNotFound(err) {
 				continue
 			}
 			if err != nil {
-				return err
+				return nil, err
 			}
-			if partiallyOverlaps(current) {
-				return fmt.Errorf("Egress IPs partially overlap with Egress %s; only identical IP groups may be shared", existing.Name)
+			if conflicts(current) {
+				return current, nil
 			}
 		}
 	}
-	return nil
+	return nil, nil
 }
 
 func newAdmissionResponseForErr(err error) *admv1.AdmissionResponse {
