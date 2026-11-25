@@ -2356,6 +2356,16 @@ func startSNATRuleTestClient(t *testing.T, c *Client) {
 	t.Cleanup(func() { cancel(); <-runDone })
 }
 
+func TestRunAfterShutdown(t *testing.T) {
+	c := &Client{iptablesStopped: make(chan struct{})}
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	c.Run(ctx)
+	c.Run(ctx)
+	require.ErrorIs(t, c.DeleteSNATRules(1), context.Canceled)
+	assert.Empty(t, c.iptablesWaiters)
+}
+
 func TestSNATRuleDesiredState(t *testing.T) {
 	const mark = uint32(10)
 	ips := []net.IP{net.ParseIP("1.1.1.1"), net.ParseIP("2001:db8::1")}
@@ -2369,8 +2379,13 @@ func TestSNATRuleDesiredState(t *testing.T) {
 		assert.Equal(t, ips, value)
 	}
 	require.NoError(t, c.AddSNATRules(ips, mark+1))
+	ips[0][len(ips[0])-1] = 2
+	ips[1] = nil
+	value, exists := c.markToSNATIPs.Load(mark)
+	require.True(t, exists)
+	assert.Equal(t, []net.IP{net.ParseIP("1.1.1.1"), net.ParseIP("2001:db8::1")}, value)
 	require.NoError(t, c.DeleteSNATRules(mark))
-	_, exists := c.markToSNATIPs.Load(mark)
+	_, exists = c.markToSNATIPs.Load(mark)
 	assert.False(t, exists)
 	_, exists = c.markToSNATIPs.Load(mark + 1)
 	assert.True(t, exists, "cleanup must preserve other groups")

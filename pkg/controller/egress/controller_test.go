@@ -25,6 +25,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	admv1 "k8s.io/api/admission/v1"
 	v1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -207,6 +208,22 @@ func newController(objects, crdObjects []runtime.Object) *egressController {
 		crdInformerFactory,
 		groupingController,
 		externalIPAllocator,
+	}
+}
+
+func TestEgressIndexersRejectUnexpectedObjects(t *testing.T) {
+	controller := newController(nil, nil)
+	indexers := controller.egressIndexer.GetIndexers()
+	for _, name := range []string{externalIPPoolIndex, egressIPIndex} {
+		t.Run(name, func(t *testing.T) {
+			for _, obj := range []runtime.Object{&v1beta2.ExternalIPPool{}, (*v1beta2.Egress)(nil)} {
+				assert.NotPanics(t, func() {
+					keys, err := indexers[name](obj)
+					assert.Error(t, err)
+					assert.Empty(t, keys)
+				})
+			}
+		})
 	}
 }
 
@@ -1025,7 +1042,7 @@ func TestUpdateEgressAllocatedCondition(t *testing.T) {
 			},
 			expectedStatus: v1beta2.EgressStatus{
 				Conditions: []metav1.Condition{
-					{Type: v1beta2.IPAllocated, Status: metav1.ConditionTrue, Reason: "Allocated", Message: "EgressIPs are successfully allocated"},
+					{Type: v1beta2.IPAllocated, Status: metav1.ConditionTrue, Reason: "Allocated", Message: "EgressIP is successfully allocated"},
 				},
 			},
 		},
@@ -1040,7 +1057,7 @@ func TestUpdateEgressAllocatedCondition(t *testing.T) {
 			inputErr: fmt.Errorf("no available IP"),
 			expectedStatus: v1beta2.EgressStatus{
 				Conditions: []metav1.Condition{
-					{Type: v1beta2.IPAllocated, Status: metav1.ConditionFalse, Reason: "AllocationError", Message: "Cannot allocate EgressIPs from ExternalIPPool: no available IP"},
+					{Type: v1beta2.IPAllocated, Status: metav1.ConditionFalse, Reason: "AllocationError", Message: "Cannot allocate EgressIP from ExternalIPPool: no available IP"},
 				},
 			},
 		},
@@ -1056,7 +1073,7 @@ func TestUpdateEgressAllocatedCondition(t *testing.T) {
 			inputErr: fmt.Errorf("IP already used"),
 			expectedStatus: v1beta2.EgressStatus{
 				Conditions: []metav1.Condition{
-					{Type: v1beta2.IPAllocated, Status: metav1.ConditionFalse, Reason: "AllocationError", Message: "Cannot allocate EgressIPs from ExternalIPPool: IP already used"},
+					{Type: v1beta2.IPAllocated, Status: metav1.ConditionFalse, Reason: "AllocationError", Message: "Cannot allocate EgressIP from ExternalIPPool: IP already used"},
 				},
 			},
 		},
@@ -1076,7 +1093,7 @@ func TestUpdateEgressAllocatedCondition(t *testing.T) {
 			},
 			expectedStatus: v1beta2.EgressStatus{
 				Conditions: []metav1.Condition{
-					{Type: v1beta2.IPAllocated, Status: metav1.ConditionTrue, Reason: "Allocated", Message: "EgressIPs are successfully allocated"},
+					{Type: v1beta2.IPAllocated, Status: metav1.ConditionTrue, Reason: "Allocated", Message: "EgressIP is successfully allocated"},
 				},
 			},
 		},
@@ -1374,6 +1391,114 @@ func TestSyncEgressAllocatesDualStack(t *testing.T) {
 	assert.Equal(t, metav1.ConditionTrue, condition.Status)
 	assert.Equal(t, "Allocated", condition.Reason)
 	checkExternalIPPoolUsed(t, controller, pool.Name, 2)
+}
+
+func TestAutomaticEgressAllocationWithExistingIPGroup(t *testing.T) {
+	for _, tt := range []struct {
+		name     string
+		manual   []string
+		families []v1.IPFamily
+		expected []string
+		ranges   []v1beta2.IPRange
+	}{
+		{
+			name:     "dual-stack skips a manual single-stack IP",
+			manual:   []string{"10.10.10.1"},
+			families: []v1.IPFamily{v1.IPv6Protocol, v1.IPv4Protocol},
+			expected: []string{"2001:db8:10::1", "10.10.10.2"},
+		},
+		{
+			name:     "dual-stack skips a manual pair instead of looking for its partner",
+			manual:   []string{"10.10.10.1", "2001:db8:10::2"},
+			families: []v1.IPFamily{v1.IPv4Protocol, v1.IPv6Protocol},
+			expected: []string{"10.10.10.2", "2001:db8:10::1"},
+		},
+		{
+			name:     "dual-stack skips a manual pair even when both IPs are the first choices",
+			manual:   []string{"10.10.10.1", "2001:db8:10::1"},
+			families: []v1.IPFamily{v1.IPv6Protocol, v1.IPv4Protocol},
+			expected: []string{"2001:db8:10::2", "10.10.10.2"},
+		},
+		{
+			name:     "single-stack skips an IP from a manual pair",
+			manual:   []string{"10.10.10.1", "2001:db8:10::1"},
+			expected: []string{"10.10.10.2"},
+		},
+		{
+			name:     "single-stack skips a manual single-stack IP",
+			manual:   []string{"10.10.10.1"},
+			expected: []string{"10.10.10.2"},
+		},
+		{
+			name:     "exhausting the second family releases all reservations",
+			manual:   []string{"10.10.10.1"},
+			families: []v1.IPFamily{v1.IPv6Protocol, v1.IPv4Protocol},
+			ranges: []v1beta2.IPRange{
+				{Start: "10.10.10.1", End: "10.10.10.1"},
+				{Start: "2001:db8:10::1", End: "2001:db8:10::1"},
+			},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			pool := newDualStackExternalIPPool("pool")
+			if tt.ranges != nil {
+				pool.Spec.IPRanges = tt.ranges
+			}
+			manual := newDualStackEgress("manual", "", tt.manual)
+			egress := newDualStackEgress("automatic", pool.Name, nil)
+			egress.Spec.IPFamilies = tt.families
+			controller := startEgressIPController(t, pool, manual, egress)
+			controller.restoreIPAllocations(nil)
+			// Use a separate client for the admission lookup because the fake client holds
+			// its lock while running patch reactors.
+			validator := &EgressController{
+				crdClient:           fakeversioned.NewSimpleClientset(manual),
+				egressIndexer:       controller.egressIndexer,
+				externalIPAllocator: controller.externalIPAllocator,
+			}
+			client := controller.crdClient.(*fakeversioned.Clientset)
+			patches := 0
+			client.Lock()
+			client.PrependReactor("patch", "egresses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				patches++
+				var patch struct {
+					Spec v1beta2.EgressSpec `json:"spec"`
+				}
+				if err := json.Unmarshal(action.(k8stesting.PatchAction).GetPatch(), &patch); err != nil {
+					return true, nil, err
+				}
+				candidate := egress.DeepCopy()
+				candidate.Spec.EgressIPs = patch.Spec.EgressIPs
+				if allowed, reason := validator.validateV1beta2EgressRequest(admv1.Update, egress, candidate); !allowed {
+					return true, nil, errors.NewForbidden(v1beta2.Resource("egresses"), egress.Name, fmt.Errorf("%s", reason))
+				}
+				if patches == 1 {
+					return true, nil, errors.NewConflict(v1beta2.Resource("egresses"), egress.Name, fmt.Errorf("resource version changed"))
+				}
+				return false, nil, nil
+			})
+			client.Unlock()
+			if len(tt.expected) == 0 {
+				require.Error(t, controller.syncEgress(egress.Name))
+				assert.Zero(t, patches)
+				for _, ipRange := range tt.ranges {
+					ip := net.ParseIP(ipRange.Start)
+					require.NoError(t, controller.externalIPAllocator.UpdateIPAllocation(pool.Name, ip))
+					require.NoError(t, controller.externalIPAllocator.ReleaseIP(pool.Name, ip))
+				}
+				return
+			}
+			err := controller.syncEgress(egress.Name)
+			require.True(t, errors.IsConflict(err), "expected an injected patch conflict, got %v", err)
+			checkExternalIPPoolUsed(t, controller, pool.Name, 0)
+			require.NoError(t, controller.syncEgress(egress.Name))
+			stored, err := client.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, tt.expected, stored.Spec.EgressIPs)
+			assert.Equal(t, tt.families, stored.Spec.IPFamilies)
+			checkExternalIPPoolUsed(t, controller, pool.Name, len(tt.expected))
+		})
+	}
 }
 
 func TestRestoreEgressIPsAfterPoolChange(t *testing.T) {

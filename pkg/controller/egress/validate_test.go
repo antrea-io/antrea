@@ -1241,13 +1241,33 @@ func TestValidateEgressIPOverlapUsesIndex(t *testing.T) {
 		require.NoError(t, c.egressIndexer.Add(object))
 	}
 	client := c.crdClient.(*fakeversioned.Clientset)
-	require.NoError(t, c.validateEgressIPOverlap("new", []string{"192.0.2.1", "2001:db8::1"}))
-	require.NoError(t, c.validateEgressIPOverlap("shared", []string{"10.0.0.1"}))
+	require.NoError(t, c.validateEgressIPOverlap("new", "", []string{"192.0.2.1", "2001:db8::1"}, true))
+	require.NoError(t, c.validateEgressIPOverlap("shared", "", []string{"10.0.0.1"}, true))
 	assert.Empty(t, client.Actions(), "disjoint allocations and complete sharing must use only the index")
-	require.ErrorContains(t, c.validateEgressIPOverlap("overlap", []string{"10.0.0.1", "2001:db8::1"}), "partially overlap")
+	require.ErrorContains(t, c.validateEgressIPOverlap("overlap", "", []string{"10.0.0.1", "2001:db8::1"}, true), "partially overlap")
 	require.Len(t, client.Actions(), 1)
 	assert.Equal(t, "get", client.Actions()[0].GetVerb())
 	assert.Equal(t, "egress-0", client.Actions()[0].(k8stesting.GetAction).GetName())
+}
+
+func TestPoolChangeRejectsDuplicateEgressReservation(t *testing.T) {
+	pool := newDualStackExternalIPPool("pool")
+	ips := []string{"10.10.10.1"}
+	owner := newDualStackEgress("owner", pool.Name, ips)
+	c := startEgressIPController(t, pool, owner)
+	old := newDualStackEgress("second", "", ips)
+	next := old.DeepCopy()
+	next.Spec.ExternalIPPool = pool.Name
+	allowed, reason := c.validateV1beta2EgressRequest(admv1.Update, old, next)
+	require.False(t, allowed)
+	assert.Contains(t, reason, "pool reservations cannot be shared")
+
+	legacy := &crdv1beta1.Egress{ObjectMeta: old.ObjectMeta, Spec: crdv1beta1.EgressSpec{EgressIP: ips[0]}}
+	updated := legacy.DeepCopy()
+	updated.Spec.ExternalIPPool = pool.Name
+	allowed, reason = c.validateV1beta1EgressRequest(admv1.Update, legacy, updated)
+	require.False(t, allowed)
+	assert.Contains(t, reason, "pool reservations cannot be shared")
 }
 
 func TestValidateEgressIPOverlapStaleCandidate(t *testing.T) {
@@ -1260,7 +1280,57 @@ func TestValidateEgressIPOverlapStaleCandidate(t *testing.T) {
 			}
 			c := newController(nil, objects)
 			require.NoError(t, c.egressIndexer.Add(stale))
-			require.NoError(t, c.validateEgressIPOverlap("new", []string{"192.0.2.1", "2001:db8::1"}))
+			require.NoError(t, c.validateEgressIPOverlap("new", "", []string{"192.0.2.1", "2001:db8::1"}, true))
+		})
+	}
+}
+
+func TestPoolOnlyUpdateWithExistingPartialOverlap(t *testing.T) {
+	pool := newDualStackExternalIPPool("destination")
+	owner := newDualStackEgress("owner", "", []string{"10.10.10.1", "2001:db8:10::1"})
+	c := startEgressIPController(t, pool, owner)
+	old := newDualStackEgress("existing", "source", []string{"10.10.10.1"})
+	legacy := &crdv1beta1.Egress{ObjectMeta: old.ObjectMeta, Spec: crdv1beta1.EgressSpec{
+		EgressIP: old.Spec.EgressIPs[0], ExternalIPPool: old.Spec.ExternalIPPool,
+	}}
+	for _, destination := range []string{"", pool.Name} {
+		next := old.DeepCopy()
+		next.Spec.ExternalIPPool = destination
+		allowed, reason := c.validateV1beta2EgressRequest(admv1.Update, old, next)
+		updated := legacy.DeepCopy()
+		updated.Spec.ExternalIPPool = destination
+		legacyAllowed, legacyReason := c.validateV1beta1EgressRequest(admv1.Update, legacy, updated)
+		if destination == "" {
+			assert.True(t, allowed, reason)
+			assert.True(t, legacyAllowed, legacyReason)
+		} else {
+			assert.False(t, allowed)
+			assert.Contains(t, reason, "managed by an ExternalIPPool cannot be shared")
+			assert.False(t, legacyAllowed)
+			assert.Contains(t, legacyReason, "managed by an ExternalIPPool cannot be shared")
+		}
+	}
+}
+
+func TestValidateEgressIPOverlapWithPoolManagedIPs(t *testing.T) {
+	pool := newDualStackExternalIPPool("pool")
+	otherPool := newDualStackExternalIPPool("other-pool")
+	ips := []string{"10.10.10.1", "2001:db8:10::1"}
+	for _, tt := range []struct {
+		name, existingPool, newPool string
+	}{
+		{"manual with pool-managed", pool.Name, ""},
+		{"pool-managed with manual", "", pool.Name},
+		{"different pools", pool.Name, otherPool.Name},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			// The initial objects model pools with overlapping ranges already present in the API.
+			owner := newDualStackEgress("owner", tt.existingPool, ips)
+			c := startEgressIPController(t, pool, otherPool, owner)
+			request := newDualStackEgress("request", tt.newPool, []string{"2001:0db8:10::1", ips[0]})
+			allowed, reason := c.validateV1beta2EgressRequest(admv1.Create, &crdv1beta2.Egress{}, request)
+			assert.False(t, allowed)
+			assert.Contains(t, reason, "managed by an ExternalIPPool cannot be shared")
 		})
 	}
 }
