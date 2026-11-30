@@ -1,5 +1,23 @@
 # Changelog 2.6
 
+## 2.6.4 - 2026-12-11
+
+### Fixed
+
+- Update CNI plugins to v1.10.0. ([#8678](https://github.com/antrea-io/antrea/pull/8678), [@luolanzone])
+- Update `github.com/pkg/sftp` to v1.13.13 to address security vulnerabilities. ([#8732](https://github.com/antrea-io/antrea/pull/8732), [@renovatebot])
+- Update `golang.org/x/net` to v0.64.0 to address security vulnerabilities. ([#8733](https://github.com/antrea-io/antrea/pull/8733), [@renovatebot])
+- Retry failed OpenFlow replay after an OVS reconnection instead of leaving the datapath incompletely programmed. ([#8562](https://github.com/antrea-io/antrea/pull/8562), [@Dyanngg])
+- Update `github.com/pion/dtls/v3` to v3.1.14 to address security vulnerabilities. ([#8682](https://github.com/antrea-io/antrea/pull/8682) [#8688](https://github.com/antrea-io/antrea/pull/8688), [@renovatebot])
+- Fix missing priorities for egress rules mixing named and numeric ports, preventing policy ordering errors and Agent panics. ([#8551](https://github.com/antrea-io/antrea/pull/8551), [@Dyanngg])
+- Detect primary CNI configuration updates performed by atomic rename in chaining mode and avoid reprocessing unchanged configurations. ([#8554](https://github.com/antrea-io/antrea/pull/8554) [#8568](https://github.com/antrea-io/antrea/pull/8568), [@PetrMc])
+- Install hairpin SNAT flows for manually managed Endpoints in the local PodCIDR, preventing failures when Services reuse the same endpoint flows. ([#8517](https://github.com/antrea-io/antrea/pull/8517), [@hongliangl])
+- Restore reply routing for Egress connections to the Egress Node itself when WireGuard encryption is enabled. ([#8298](https://github.com/antrea-io/antrea/pull/8298), [@hongliangl])
+- Remove stale multicast remote receivers and OpenFlow state when a Node is deleted without sending IGMP Leave reports. ([#8275](https://github.com/antrea-io/antrea/pull/8275), [@wenyingd])
+- Correct the error message returned when Multi-cluster Gateway is enabled on an IPv6-only cluster. ([#8566](https://github.com/antrea-io/antrea/pull/8566), [@luolanzone])
+- Update `github.com/vmware/go-ipfix` to v0.18.0 to migrate to DTLS v3 and address CVE-2026-26014. ([#8326](https://github.com/antrea-io/antrea/pull/8326), [@antoninbas])
+- Update `github.com/gopacket/gopacket`, `github.com/andybalholm/brotli`, `github.com/klauspost/compress`, `github.com/google/cel-go`, `go.etcd.io/etcd/client/pkg/v3`, OpenTelemetry, `google.golang.org/grpc`, and `golang.org/x` dependencies to address security vulnerabilities. ([#8332](https://github.com/antrea-io/antrea/pull/8332) [#8333](https://github.com/antrea-io/antrea/pull/8333) [#8334](https://github.com/antrea-io/antrea/pull/8334) [#8335](https://github.com/antrea-io/antrea/pull/8335) [#8336](https://github.com/antrea-io/antrea/pull/8336) [#8369](https://github.com/antrea-io/antrea/pull/8369) [#8444](https://github.com/antrea-io/antrea/pull/8444) [#8508](https://github.com/antrea-io/antrea/pull/8508) [#8548](https://github.com/antrea-io/antrea/pull/8548) [#8594](https://github.com/antrea-io/antrea/pull/8594) [#8595](https://github.com/antrea-io/antrea/pull/8595) [#8609](https://github.com/antrea-io/antrea/pull/8609) [#8614](https://github.com/antrea-io/antrea/pull/8614) [#8629](https://github.com/antrea-io/antrea/pull/8629), [@renovatebot])
+
 ## 2.6.3 - 2026-08-15
 
 ### Changed
@@ -110,22 +128,23 @@
 - Generate self-signed certificates only when required to prevent conflicts in multi-replica flow-aggregator deployments. ([#7559](https://github.com/antrea-io/antrea/pull/7559), [@andrew-su])
 - Fix Helm chart to support installing to multiple namespaces without name conflicts for FlowAggregator. ([#7670](https://github.com/antrea-io/antrea/pull/7670), [@andrew-su])
 
-
 [@Ady0333]: https://github.com/Ady0333
-[@Denyme24]: https://github.com/Denyme24
-[@Dyanngg]: https://github.com/Dyanngg
-[@OmAmbole009]: https://github.com/OmAmbole009
-[@SharanRP]: https://github.com/SharanRP
 [@andrew-su]: https://github.com/andrew-su
 [@aniskhalfallah]: https://github.com/aniskhalfallah
 [@antoninbas]: https://github.com/antoninbas
+[@Denyme24]: https://github.com/Denyme24
+[@Dyanngg]: https://github.com/Dyanngg
 [@hangyan]: https://github.com/hangyan
 [@hongliangl]: https://github.com/hongliangl
 [@kartikangiras]: https://github.com/kartikangiras
 [@luolanzone]: https://github.com/luolanzone
 [@molegit9]: https://github.com/molegit9
+[@OmAmbole009]: https://github.com/OmAmbole009
 [@petertran-avgo]: https://github.com/petertran-avgo
+[@PetrMc]: https://github.com/PetrMc
 [@renovatebot]: https://github.com/renovatebot
+[@SharanRP]: https://github.com/SharanRP
 [@stroebs]: https://github.com/stroebs
 [@wenqiq]: https://github.com/wenqiq
+[@wenyingd]: https://github.com/wenyingd
 [@xliuxu]: https://github.com/xliuxu
