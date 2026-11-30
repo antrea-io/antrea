@@ -57,12 +57,13 @@ If no `fileServer` field is present in the CR, the captured packets file will be
 antrea-agent Pod (the one on the same Node with the source or destination Pod in the CR). The result
 path information will be available in `.status.FilePath`.
 
-SFTP uploads require `hostPublicKey`, the base64-encoded SSH wire-format public key.
+SFTP uploads require `hostPublicKey` starting with Antrea v2.8, the base64-encoded SSH
+wire-format public key.
 Obtain the key from a trusted server administrator or a verified `known_hosts` entry;
 the second field of an OpenSSH public key line is the required value. Before upgrading to
-a version that requires host key verification, update existing PacketCapture resources
-and manifests that use SFTP to include the verified key. Uploads without it will fail
-after the upgrade; recreate a capture with the key if it cannot be updated.
+Antrea v2.8, update existing PacketCapture resources and manifests that use SFTP to include
+the verified key. Uploads without it will fail after the upgrade; recreate a capture with
+the key if it cannot be updated.
 
 And here is an example of `PacketCapture` CR:
 

@@ -124,16 +124,17 @@ requires that permission as well. An update which leaves both fields untouched d
 kubectl create secret generic support-bundle-secret  --from-literal=username='your-sftp-username'  --from-literal=password='your-sftp-password'
 ```
 
-For SFTP uploads, set `hostPublicKey` to the base64-encoded public key in SSH wire
-format. Obtain it from a trusted server administrator or a verified `known_hosts` entry;
+SFTP uploads require `hostPublicKey` starting with Antrea v2.8, the base64-encoded SSH
+wire-format public key. Obtain it from a trusted server administrator or a verified
+`known_hosts` entry;
 the second field of an OpenSSH public key line is the required value. For example:
 
 ```bash
 SFTP_HOST_PUBLIC_KEY=$(awk '{print $2}' /path/to/verified/ssh_host_ed25519_key.pub)
 ```
 
-Before upgrading to a version that requires host key verification, update manifests and
-existing SFTP SupportBundleCollection resources to include the verified key. Started or
+Before upgrading to Antrea v2.8, update manifests and existing SFTP SupportBundleCollection
+resources to include the verified key. Started or
 completed collections cannot be updated; recreate them with the key if another collection
 is needed. Uploads without a key will fail after the upgrade.
 

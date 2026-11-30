@@ -91,8 +91,9 @@ func (data *TestData) waitForSupportBundleCollectionRealized(t *testing.T, name 
 
 func testExternalNodeSupportBundleCollection(t *testing.T, data *TestData, vmList []vmInfo) {
 	const sftpNodePort = 30010
-	deployment, _, _, err := data.deploySFTPServer(context.TODO(), 30010)
+	deployment, _, pubKeys, err := data.deploySFTPServer(t.Context(), sftpNodePort)
 	require.NoError(t, err, "failed to deploy SFTP server")
+	require.NotEmpty(t, pubKeys)
 	require.NoError(t, data.waitForDeploymentReady(t, deployment.Namespace, deployment.Name, defaultTimeout))
 
 	secretName := "support-bundle-secret"
@@ -127,7 +128,8 @@ func testExternalNodeSupportBundleCollection(t *testing.T, data *TestData, vmLis
 			},
 			ExpirationMinutes: 300,
 			FileServer: crdv1alpha1.BundleFileServer{
-				URL: fmt.Sprintf("%s:%d/%s", controlPlaneNodeIPv4(), sftpNodePort, sftpUploadDir),
+				URL:           fmt.Sprintf("%s:%d/%s", controlPlaneNodeIPv4(), sftpNodePort, sftpUploadDir),
+				HostPublicKey: pubKeys[0].Marshal(),
 			},
 			Authentication: crdv1alpha1.BundleServerAuthConfiguration{
 				AuthType: "BasicAuthentication",
