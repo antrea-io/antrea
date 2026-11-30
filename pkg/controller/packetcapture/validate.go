@@ -94,6 +94,9 @@ func (v *Validator) validate(pc, oldPC *crdv1alpha1.PacketCapture, userInfo auth
 	if oldPC != nil && reflect.DeepEqual(oldPC.Spec.FileServer, pc.Spec.FileServer) {
 		return nil
 	}
+	if len(pc.Spec.FileServer.HostPublicKey) == 0 {
+		return fmt.Errorf("host public key must be specified")
+	}
 	if _, err := ssh.ParsePublicKey(pc.Spec.FileServer.HostPublicKey); err != nil {
 		return fmt.Errorf("invalid host public key: %w", err)
 	}

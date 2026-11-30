@@ -31,6 +31,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/apis"
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
+	sftptesting "antrea.io/antrea/v2/pkg/util/sftp/testing"
 )
 
 const testNamespace = "kube-system"
@@ -81,13 +82,13 @@ func marshal(t *testing.T, object runtime.Object) []byte {
 	return raw
 }
 
-func newPacketCapture(fileServerURL string) *crdv1alpha1.PacketCapture {
+func newPacketCapture(fileServerURL string, hostPublicKey []byte) *crdv1alpha1.PacketCapture {
 	pc := &crdv1alpha1.PacketCapture{
 		ObjectMeta: metav1.ObjectMeta{Name: "pc"},
 		Spec:       crdv1alpha1.PacketCaptureSpec{},
 	}
 	if fileServerURL != "" {
-		pc.Spec.FileServer = &crdv1alpha1.PacketCaptureFileServer{URL: fileServerURL, HostPublicKey: append([]byte("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"), make([]byte, 32)...)}
+		pc.Spec.FileServer = &crdv1alpha1.PacketCaptureFileServer{URL: fileServerURL, HostPublicKey: hostPublicKey}
 	}
 	return pc
 }
@@ -98,6 +99,9 @@ const (
 )
 
 func TestValidate(t *testing.T) {
+	hostPublicKey, _, err := sftptesting.GenerateEd25519Key()
+	require.NoError(t, err)
+
 	unauthorizedResponse := &admv1.AdmissionResponse{
 		Result: &metav1.Status{
 			Message: `user "unauthorized-user" is not authorized to get Secret kube-system/antrea-packetcapture-fileserver-auth used to authenticate to the file server`,
@@ -121,7 +125,7 @@ func TestValidate(t *testing.T) {
 			name:             "no file server is allowed without authorization",
 			operation:        admv1.Create,
 			userInfo:         unauthorizedUserInfo,
-			pc:               newPacketCapture(""),
+			pc:               newPacketCapture("", hostPublicKey.Marshal()),
 			expectedResponse: &admv1.AdmissionResponse{Allowed: true},
 		},
 		{
@@ -130,7 +134,7 @@ func TestValidate(t *testing.T) {
 			pc: &crdv1alpha1.PacketCapture{Spec: crdv1alpha1.PacketCaptureSpec{
 				FileServer: &crdv1alpha1.PacketCaptureFileServer{URL: trustedURL},
 			}},
-			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "invalid host public key: ssh: short read"}},
+			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "host public key must be specified"}},
 		},
 		{
 			name:      "SFTP with malformed host public key is rejected",
@@ -144,7 +148,7 @@ func TestValidate(t *testing.T) {
 			name:             "file server with authorized user is allowed",
 			operation:        admv1.Create,
 			userInfo:         authorizedUserInfo,
-			pc:               newPacketCapture(attackerURL),
+			pc:               newPacketCapture(attackerURL, hostPublicKey.Marshal()),
 			expectedResponse: &admv1.AdmissionResponse{Allowed: true},
 			expectedSARSpec:  expectedSARSpecForUser(authorizedUserInfo),
 		},
@@ -152,7 +156,7 @@ func TestValidate(t *testing.T) {
 			name:             "file server with unauthorized user is rejected",
 			operation:        admv1.Create,
 			userInfo:         unauthorizedUserInfo,
-			pc:               newPacketCapture(attackerURL),
+			pc:               newPacketCapture(attackerURL, hostPublicKey.Marshal()),
 			expectedResponse: unauthorizedResponse,
 			expectedSARSpec:  expectedSARSpecForUser(unauthorizedUserInfo),
 		},
@@ -160,8 +164,8 @@ func TestValidate(t *testing.T) {
 			name:             "update adding a file server with unauthorized user is rejected",
 			operation:        admv1.Update,
 			userInfo:         unauthorizedUserInfo,
-			oldPC:            newPacketCapture(""),
-			pc:               newPacketCapture(attackerURL),
+			oldPC:            newPacketCapture("", hostPublicKey.Marshal()),
+			pc:               newPacketCapture(attackerURL, hostPublicKey.Marshal()),
 			expectedResponse: unauthorizedResponse,
 			expectedSARSpec:  expectedSARSpecForUser(unauthorizedUserInfo),
 		},
@@ -171,8 +175,8 @@ func TestValidate(t *testing.T) {
 			name:             "update repointing the file server with unauthorized user is rejected",
 			operation:        admv1.Update,
 			userInfo:         unauthorizedUserInfo,
-			oldPC:            newPacketCapture(trustedURL),
-			pc:               newPacketCapture(attackerURL),
+			oldPC:            newPacketCapture(trustedURL, hostPublicKey.Marshal()),
+			pc:               newPacketCapture(attackerURL, hostPublicKey.Marshal()),
 			expectedResponse: unauthorizedResponse,
 			expectedSARSpec:  expectedSARSpecForUser(unauthorizedUserInfo),
 		},
@@ -183,9 +187,31 @@ func TestValidate(t *testing.T) {
 			name:             "update leaving the file server unchanged",
 			operation:        admv1.Update,
 			userInfo:         unauthorizedUserInfo,
-			oldPC:            newPacketCapture(trustedURL),
-			pc:               newPacketCapture(trustedURL),
+			oldPC:            newPacketCapture(trustedURL, hostPublicKey.Marshal()),
+			pc:               newPacketCapture(trustedURL, hostPublicKey.Marshal()),
 			expectedResponse: &admv1.AdmissionResponse{Allowed: true},
+		},
+		{
+			name:      "update legacy file server without host public key unchanged",
+			operation: admv1.Update,
+			userInfo:  unauthorizedUserInfo,
+			oldPC:     newPacketCapture(trustedURL, nil),
+			pc: func() *crdv1alpha1.PacketCapture {
+				pc := newPacketCapture(trustedURL, nil)
+				pc.Labels = map[string]string{"updated": "true"}
+				return pc
+			}(),
+			expectedResponse: &admv1.AdmissionResponse{Allowed: true},
+		},
+		{
+			name:      "update legacy file server URL without host public key is rejected",
+			operation: admv1.Update,
+			userInfo:  authorizedUserInfo,
+			oldPC:     newPacketCapture(trustedURL, nil),
+			pc:        newPacketCapture(attackerURL, nil),
+			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{
+				Message: "host public key must be specified",
+			}},
 		},
 		{
 			// The check is fail-closed: when the SubjectAccessReview cannot be completed
@@ -194,7 +220,7 @@ func TestValidate(t *testing.T) {
 			name:      "create when the SubjectAccessReview fails",
 			operation: admv1.Create,
 			userInfo:  authorizedUserInfo,
-			pc:        newPacketCapture(attackerURL),
+			pc:        newPacketCapture(attackerURL, hostPublicKey.Marshal()),
 			sarError:  errors.New("etcdserver: request timed out"),
 			expectedResponse: &admv1.AdmissionResponse{
 				Result: &metav1.Status{

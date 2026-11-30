@@ -82,6 +82,9 @@ func (c *Controller) Validate(review *admv1.AdmissionReview) *admv1.AdmissionRes
 		fileServerChanged := oldBundle == nil || !reflect.DeepEqual(oldBundle.Spec.FileServer, bundle.Spec.FileServer)
 		if bundle.Spec.FileServer.HostPublicKey != nil ||
 			(fileServerChanged && !strings.HasPrefix(strings.ToLower(bundle.Spec.FileServer.URL), "https://")) {
+			if len(bundle.Spec.FileServer.HostPublicKey) == 0 {
+				return fmt.Errorf("host public key must be specified")
+			}
 			if _, err := ssh.ParsePublicKey(bundle.Spec.FileServer.HostPublicKey); err != nil {
 				return fmt.Errorf("invalid host public key: %w", err)
 			}

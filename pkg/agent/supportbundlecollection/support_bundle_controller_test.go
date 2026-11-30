@@ -204,6 +204,13 @@ func TestSupportBundleCollectionAdd(t *testing.T) {
 			expectedSyncErr: "failed to generate support bundle: failed to generate SSH client config: invalid host public key",
 		},
 		{
+			name:                    "Add SupportBundleCollection without host key",
+			supportBundleCollection: generateSupportbundleCollection("missing-host-key", "sftp://example.com:22/upload", nil),
+			agentDumper:             &mockAgentDumper{},
+			uploader:                &testUploader{},
+			expectedSyncErr:         "failed to generate SSH client config: host public key must be specified",
+		},
+		{
 			name: "Add SupportBundleCollection with missing basic authentication",
 			supportBundleCollection: func() *cpv1b2.SupportBundleCollection {
 				bundle := generateSupportbundleCollection("supportBundle16", "sftp://10.220.175.92:22/root/supportbundle", nil)

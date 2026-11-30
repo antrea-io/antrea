@@ -39,6 +39,9 @@ func getAlgorithmsForHostKey(key ssh.PublicKey) []string {
 // GetSSHClientConfig returns an SSH client configuration for SFTP uploads.
 // hostKey must contain the server's SSH public key in wire format.
 func GetSSHClientConfig(user string, password string, hostKey []byte) (*ssh.ClientConfig, error) {
+	if len(hostKey) == 0 {
+		return nil, fmt.Errorf("host public key must be specified")
+	}
 	key, err := ssh.ParsePublicKey(hostKey)
 	if err != nil {
 		return nil, fmt.Errorf("invalid host public key: %w", err)

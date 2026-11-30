@@ -50,12 +50,12 @@ func TestGetSSHClientConfig(t *testing.T) {
 		{
 			name:        "missing host key",
 			hostKey:     nil,
-			expectedErr: "invalid host public key",
+			expectedErr: "host public key must be specified",
 		},
 		{
 			name:        "empty host key",
 			hostKey:     []byte{},
-			expectedErr: "invalid host public key",
+			expectedErr: "host public key must be specified",
 		},
 		{
 			name:                      "rsa key only",

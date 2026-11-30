@@ -126,8 +126,9 @@ kubectl create secret generic support-bundle-secret  --from-literal=username='yo
 
 SFTP uploads require `hostPublicKey` starting with Antrea v2.8, the base64-encoded SSH
 wire-format public key. Obtain it from a trusted server administrator or a verified
-`known_hosts` entry;
-the second field of an OpenSSH public key line is the required value. For example:
+`known_hosts` entry.
+Use the second field of an OpenSSH `.pub` file, or the third field of a
+`known_hosts` entry. For example:
 
 ```bash
 SFTP_HOST_PUBLIC_KEY=$(awk '{print $2}' /path/to/verified/ssh_host_ed25519_key.pub)

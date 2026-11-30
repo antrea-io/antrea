@@ -125,11 +125,15 @@ var (
 	}
 )
 
-func testHostPublicKey() []byte {
-	return append([]byte("\x00\x00\x00\x0bssh-ed25519\x00\x00\x00\x20"), make([]byte, 32)...)
+func testHostPublicKey(t *testing.T) []byte {
+	t.Helper()
+	key, _, err := sftptesting.GenerateEd25519Key()
+	require.NoError(t, err)
+	return key.Marshal()
 }
 
-func genTestCR(name string, num int32) *crdv1alpha1.PacketCapture {
+func genTestCR(t *testing.T, name string, num int32) *crdv1alpha1.PacketCapture {
+	t.Helper()
 	result := &crdv1alpha1.PacketCapture{
 		ObjectMeta: metav1.ObjectMeta{Name: name, UID: types.UID(fmt.Sprintf("uid-%s", name))},
 		Spec: crdv1alpha1.PacketCaptureSpec{
@@ -155,7 +159,7 @@ func genTestCR(name string, num int32) *crdv1alpha1.PacketCapture {
 			},
 			FileServer: &crdv1alpha1.PacketCaptureFileServer{
 				URL:           testFTPUrl,
-				HostPublicKey: testHostPublicKey(),
+				HostPublicKey: testHostPublicKey(t),
 			},
 			Timeout:      &testCaptureTimeout,
 			CapturePoint: crdv1alpha1.CapturePointDestination,
@@ -307,7 +311,7 @@ func TestMultiplePacketCaptures(t *testing.T) {
 	}
 	var objs []runtime.Object
 	for i := 0; i < 20; i++ {
-		objs = append(objs, genTestCR(nameFunc(i), testCaptureNum))
+		objs = append(objs, genTestCR(t, nameFunc(i), testCaptureNum))
 	}
 	pcc := newFakePacketCaptureController(t, nil, objs)
 	pcc.sftpUploader = &testUploader{url: testFTPUrl}
@@ -363,6 +367,7 @@ func TestPacketCaptureControllerRun(t *testing.T) {
 		expectStartedStatus  metav1.ConditionStatus
 		expectCompleteStatus metav1.ConditionStatus
 		expectUploadStatus   metav1.ConditionStatus
+		expectUploadError    string
 	}{
 		{
 			name:                 "pod-to-pod with file server",
@@ -394,7 +399,7 @@ func TestPacketCaptureControllerRun(t *testing.T) {
 					},
 					FileServer: &crdv1alpha1.PacketCaptureFileServer{
 						URL:           "sftp://127.0.0.1:22/aaa",
-						HostPublicKey: testHostPublicKey(),
+						HostPublicKey: testHostPublicKey(t),
 					},
 					Timeout:      &testCaptureTimeout,
 					CapturePoint: crdv1alpha1.CapturePointDestination,
@@ -461,7 +466,7 @@ func TestPacketCaptureControllerRun(t *testing.T) {
 					},
 					FileServer: &crdv1alpha1.PacketCaptureFileServer{
 						URL:           "sftp://127.0.0.1:22/aaa",
-						HostPublicKey: testHostPublicKey(),
+						HostPublicKey: testHostPublicKey(t),
 					},
 					Timeout: &testCaptureTimeout,
 				},
@@ -618,6 +623,7 @@ func TestPacketCaptureControllerRun(t *testing.T) {
 		},
 		{
 			name:                 "upload failed",
+			expectUploadError:    "expected url: sftp://127.0.0.1:22/aaa for uploader, got: sftp://127.0.0.1:22/aaa-invalid",
 			expectStartedStatus:  metav1.ConditionTrue,
 			expectCompleteStatus: metav1.ConditionTrue,
 			expectUploadStatus:   metav1.ConditionFalse,
@@ -645,7 +651,8 @@ func TestPacketCaptureControllerRun(t *testing.T) {
 						Protocol: &icmpProto,
 					},
 					FileServer: &crdv1alpha1.PacketCaptureFileServer{
-						URL: "sftp://127.0.0.1:22/aaa-invalid",
+						URL:           "sftp://127.0.0.1:22/aaa-invalid",
+						HostPublicKey: testHostPublicKey(t),
 					},
 					Timeout: &testCaptureTimeout,
 				},
@@ -682,6 +689,9 @@ func TestPacketCaptureControllerRun(t *testing.T) {
 					}
 					if cond.Type == crdv1alpha1.PacketCaptureFileUploaded {
 						uploadStatus = cond.Status
+						if item.expectUploadError != "" {
+							assert.Contains(c, cond.Message, item.expectUploadError)
+						}
 					}
 				}
 				assert.Equal(c, item.expectStartedStatus, startedStatus)
@@ -1008,7 +1018,7 @@ func TestUploadPackets(t *testing.T) {
 			name:            "missing host key",
 			serverHostKey:   hostKey1,
 			expectedHostKey: nil,
-			expectedErr:     "invalid host public key",
+			expectedErr:     "host public key must be specified",
 		},
 		{
 			name:            "invalid key format",
@@ -1020,7 +1030,7 @@ func TestUploadPackets(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			pc := genTestCR("foo", testCaptureNum)
+			pc := genTestCR(t, "foo", testCaptureNum)
 			pcc := newFakePacketCaptureController(t, nil, nil)
 			pcc.sftpUploader = &testUploader{
 				url:      testFTPUrl,

@@ -59,8 +59,9 @@ path information will be available in `.status.FilePath`.
 
 SFTP uploads require `hostPublicKey` starting with Antrea v2.8, the base64-encoded SSH
 wire-format public key.
-Obtain the key from a trusted server administrator or a verified `known_hosts` entry;
-the second field of an OpenSSH public key line is the required value. Before upgrading to
+Obtain the key from a trusted server administrator or a verified `known_hosts` entry.
+Use the second field of an OpenSSH `.pub` file, or the third field of a
+`known_hosts` entry. Before upgrading to
 Antrea v2.8, update existing PacketCapture resources and manifests that use SFTP to include
 the verified key. Uploads without it will fail after the upgrade; recreate a capture with
 the key if it cannot be updated.
