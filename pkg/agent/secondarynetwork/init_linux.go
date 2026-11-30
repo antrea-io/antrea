@@ -291,18 +291,15 @@ func (c *Controller) syncBridge() (syncErr error) {
 	var desired *agenttypes.OVSBridgeConfig
 	defer func() { c.updateSecondaryNetworkStatus(snap, desired, syncErr) }()
 
+	staticConfig := c.secNetConfig != nil && len(c.secNetConfig.OVSBridges) > 0
 	// When the AntreaNodeConfig lister returns an error, skip reconciliation
 	// instead of deleting the current bridge. A transient error should not tear
 	// down a working secondary network. The static config does not depend on the
 	// AntreaNodeConfig lister and takes precedence over it, so a static bridge
 	// must still be reconciled when the lister is unavailable.
-	if c.dynamicBridgeReconcile {
-		if snap != nil && snap.AntreaNodeConfigListError != "" {
-			if c.secNetConfig == nil || len(c.secNetConfig.OVSBridges) == 0 {
-				klog.ErrorS(errors.New(snap.AntreaNodeConfigListError), "Skipping secondary bridge reconciliation due to AntreaNodeConfig list error")
-				return nil
-			}
-		}
+	if c.dynamicBridgeReconcile && !staticConfig && snap != nil && snap.AntreaNodeConfigListError != "" {
+		klog.ErrorS(errors.New(snap.AntreaNodeConfigListError), "Skipping secondary bridge reconciliation due to AntreaNodeConfig list error")
+		return nil
 	}
 
 	if c.dynamicBridgeReconcile {
@@ -315,6 +312,12 @@ func (c *Controller) syncBridge() (syncErr error) {
 		}
 	} else {
 		desired = c.effectiveOVSBridge()
+	}
+	if c.dynamicBridgeReconcile && !staticConfig {
+		c.statusMutex.Lock()
+		c.bridgeReconcileInProgress = true
+		c.statusMutex.Unlock()
+		c.notifySecondaryNetworkStatusUpdate()
 	}
 	if err := c.initializeBridgeState(desired); err != nil {
 		return err

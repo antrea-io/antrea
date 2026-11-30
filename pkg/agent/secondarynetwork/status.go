@@ -26,15 +26,26 @@ import (
 )
 
 // GetSecondaryNetworkStatus returns an independent copy of the latest reconciliation result.
+// It returns nil while AntreaNodeConfig-driven bridge reconciliation is in progress.
 func (c *Controller) GetSecondaryNetworkStatus() *agenttypes.SecondaryNetworkStatus {
 	c.statusMutex.RLock()
 	defer c.statusMutex.RUnlock()
+	if c.bridgeReconcileInProgress {
+		return nil
+	}
 	return c.secondaryNetworkStatus.DeepCopy()
 }
 
-// SecondaryNetworkStatusUpdates signals that a new reconciliation result is available.
+// SecondaryNetworkStatusUpdates signals changes in reconciliation status.
 func (c *Controller) SecondaryNetworkStatusUpdates() <-chan struct{} {
 	return c.statusUpdates
+}
+
+func (c *Controller) notifySecondaryNetworkStatusUpdate() {
+	select {
+	case c.statusUpdates <- struct{}{}:
+	default:
+	}
 }
 
 func (c *Controller) updateSecondaryNetworkStatus(snap *antreanodeconfig.Snapshot, desired *agenttypes.OVSBridgeConfig, err error) {
@@ -82,9 +93,7 @@ func (c *Controller) updateSecondaryNetworkStatus(snap *antreanodeconfig.Snapsho
 	}
 	meta.SetStatusCondition(&report.Conditions, condition)
 	c.secondaryNetworkStatus = report
+	c.bridgeReconcileInProgress = false
 	c.statusMutex.Unlock()
-	select {
-	case c.statusUpdates <- struct{}{}:
-	default:
-	}
+	c.notifySecondaryNetworkStatusUpdate()
 }

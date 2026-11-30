@@ -1425,7 +1425,7 @@ func TestSyncBridgeReconcilesStaticBridgeOnANCListError(t *testing.T) {
 
 	mockNewOVSBridge(t, bridgeClient)
 	bridgeClient.EXPECT().Create().Return(nil)
-	bridgeClient.EXPECT().GetBridgeName().Return(brOld)
+	bridgeClient.EXPECT().GetBridgeName().Return(brOld).AnyTimes()
 	bridgeClient.EXPECT().SetMcastSnooping(false).Return(nil)
 	bridgeClient.EXPECT().GetPortList().Return([]ovsconfig.OVSPortData{}, nil)
 
@@ -1445,6 +1445,18 @@ func TestSyncBridgeReconcilesStaticBridgeOnANCListError(t *testing.T) {
 	assert.Equal(t, desired, c.effectiveBridgeCfg)
 	assert.Equal(t, []ovsconfig.OVSBridgeClient{bridgeClient}, fakePc.setBridgeCalls)
 	assert.Equal(t, 1, findCalls)
+
+	c.latestANCSnapshot.Store(statusSnapshot("config-a"))
+	bridgeClient.EXPECT().GetExternalIDs().DoAndReturn(func() (map[string]string, error) {
+		report := c.GetSecondaryNetworkStatus()
+		if assert.NotNil(t, report, "static bridge status must remain available during revalidation") {
+			assert.Equal(t, crdv1beta1.SecondaryNetworkConfigSourceAgentConfig, report.ConfigSource)
+			assert.True(t, meta.IsStatusConditionTrue(report.Conditions, "Ready"))
+		}
+		return nil, nil
+	})
+	bridgeClient.EXPECT().GetPortList().Return(nil, nil)
+	require.NoError(t, c.syncBridge())
 }
 
 func mockInterfaceByName(t *testing.T) {

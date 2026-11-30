@@ -94,6 +94,104 @@ func TestReconcileDoesNotWaitForStatusPublication(t *testing.T) {
 	assert.Zero(t, c.queue.Len())
 }
 
+func TestReselectedConfigurationWaitsForBridgeReconciliation(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bridgeA := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	bridgeB := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	mockNewOVSBridgeByName(t, map[string]ovsconfig.OVSBridgeClient{brNew: bridgeA, brOld: bridgeB})
+	mockStartupSecondaryBridge(t, "")
+	bridgeA.EXPECT().GetBridgeName().Return(brNew).AnyTimes()
+	bridgeB.EXPECT().GetBridgeName().Return(brOld).AnyTimes()
+	bridgeA.EXPECT().SetMcastSnooping(false).Return(nil).AnyTimes()
+	bridgeB.EXPECT().SetMcastSnooping(false).Return(nil).AnyTimes()
+	bridgeA.EXPECT().GetPortList().Return(nil, nil).AnyTimes()
+	bridgeB.EXPECT().GetPortList().Return(nil, nil).AnyTimes()
+	bridgeA.EXPECT().Create().Return(nil).Times(2)
+	bridgeB.EXPECT().Delete().Return(nil)
+
+	createBStarted := make(chan struct{})
+	releaseB, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	deleteA := bridgeA.EXPECT().Delete().Return(nil)
+	bridgeB.EXPECT().Create().After(deleteA).DoAndReturn(func() error {
+		close(createBStarted)
+		<-releaseB.Done()
+		return nil
+	})
+	c, _ := newStatusTestController(t)
+	snapA := statusSnapshot("config-a")
+	snapB := statusSnapshot("config-b")
+	snapB.AntreaNodeConfig.Spec.SecondaryNetwork.OVSBridges[0].BridgeName = brOld
+	c.latestANCSnapshot.Store(snapA)
+	require.NoError(t, c.syncBridge())
+	report := c.GetSecondaryNetworkStatus()
+	require.NotNil(t, report)
+	require.Equal(t, snapA.AntreaNodeConfig.UID, report.ConfigUID)
+	require.True(t, meta.IsStatusConditionTrue(report.Conditions, "Ready"))
+	select {
+	case <-c.SecondaryNetworkStatusUpdates():
+	default:
+		t.Fatal("initial bridge reconciliation did not signal status availability")
+	}
+
+	c.latestANCSnapshot.Store(snapB)
+	reconcileDone := make(chan struct{})
+	var reconcileErr error
+	go func() {
+		defer close(reconcileDone)
+		reconcileErr = c.syncBridge()
+	}()
+	t.Cleanup(func() {
+		cancel()
+		select {
+		case <-reconcileDone:
+		case <-time.After(time.Second):
+			t.Error("bridge B reconciliation did not stop after release")
+		}
+	})
+	select {
+	case <-createBStarted:
+	case <-time.After(time.Second):
+		t.Fatal("bridge B creation did not start after deleting bridge A")
+	}
+	select {
+	case <-c.SecondaryNetworkStatusUpdates():
+	default:
+		t.Error("bridge B reconciliation did not signal the change in status availability")
+	}
+
+	c.latestANCSnapshot.Store(snapA.DeepCopy())
+	readyWhileReplacingBridge := make(chan bool, 1)
+	go func() {
+		report := c.GetSecondaryNetworkStatus()
+		readyWhileReplacingBridge <- report != nil && report.ConfigUID == snapA.AntreaNodeConfig.UID &&
+			meta.IsStatusConditionTrue(report.Conditions, "Ready")
+	}()
+	select {
+	case ready := <-readyWhileReplacingBridge:
+		assert.False(t, ready, "reselected config A reports Ready=True after its bridge was deleted")
+	case <-time.After(time.Second):
+		t.Error("secondary network status read blocked on bridge reconciliation")
+	}
+
+	cancel()
+	select {
+	case <-reconcileDone:
+		require.NoError(t, reconcileErr)
+	case <-time.After(time.Second):
+		t.Fatal("bridge B reconciliation did not complete")
+	}
+	require.NoError(t, c.syncBridge())
+	report = c.GetSecondaryNetworkStatus()
+	require.NotNil(t, report)
+	assert.Equal(t, snapA.AntreaNodeConfig.UID, report.ConfigUID)
+	assert.Equal(t, brNew, report.CurrentBridge)
+	ready := meta.FindStatusCondition(report.Conditions, "Ready")
+	require.NotNil(t, ready)
+	assert.Equal(t, snapA.AntreaNodeConfig.Generation, ready.ObservedGeneration)
+	assert.Equal(t, metav1.ConditionTrue, ready.Status)
+}
+
 func TestRetainedEmptyConfigurationReportsDrainCompletion(t *testing.T) {
 	bridge := ovsconfigtest.NewMockOVSBridgeClient(gomock.NewController(t))
 	mockNewOVSBridge(t, bridge)
