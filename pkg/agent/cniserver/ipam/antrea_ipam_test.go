@@ -1181,16 +1181,13 @@ func TestSecondaryNetworkAllocateAtMostOneIPv4(t *testing.T) {
 	}
 	require.Equal(t, 1, ipv4Count, "expected at most one IPv4 from multiple same-family pools")
 
-	err = wait.PollUntilContextTimeout(context.Background(), time.Millisecond*200, time.Second, false, func(ctx context.Context) (bool, error) {
-		ipPool, _ := antreaIPAMController.ipPoolLister.Get("multiv4-pool-b")
-		for _, ipAddress := range ipPool.Status.IPAddresses {
-			if ipAddress.Owner.Pod != nil && ipAddress.Owner.Pod.ContainerID == podOwner.ContainerID {
-				return false, nil
-			}
+	ipPoolB, err := crdClient.CrdV1beta1().IPPools().Get(context.Background(), "multiv4-pool-b", metav1.GetOptions{})
+	require.NoError(t, err)
+	for _, ipAddress := range ipPoolB.Status.IPAddresses {
+		if ipAddress.Owner.Pod != nil && ipAddress.Owner.Pod.ContainerID == podOwner.ContainerID {
+			require.Fail(t, "multiv4-pool-b should not have any allocation for secondary multiv4 pod")
 		}
-		return true, nil
-	})
-	require.NoError(t, err, "multiv4-pool-b should not have any allocation for secondary multiv4 pod")
+	}
 }
 
 func TestGetIPPoolsByPod_SkipEmptyIPTokens(t *testing.T) {
