@@ -1,5 +1,35 @@
 # Changelog 2.7
 
+## 2.7.1 - 2026-12-11
+
+> **Important:** This release no longer publishes 32-bit Arm (`linux/arm/v7`) images
+> or binaries. Antrea v2.7.0 is also affected by an OVSDB compatibility issue on
+> 32-bit platforms. Antrea v2.6 is the last minor release with working support.
+> See [#8538](https://github.com/antrea-io/antrea/pull/8538).
+
+### Changed
+
+- Remove `linux/arm/v7` images and binaries. Antrea v2.6 is the last minor release with working 32-bit Arm support. ([#8538](https://github.com/antrea-io/antrea/pull/8538), [@antoninbas])
+- Disable IPv6 Router Advertisement processing and SLAAC on container interfaces to prevent unwanted IPv6 addresses alongside IPAM-assigned addresses. ([#8302](https://github.com/antrea-io/antrea/pull/8302), [@wenqiq])
+
+### Fixed
+
+- Update CNI plugins to v1.10.0. ([#8678](https://github.com/antrea-io/antrea/pull/8678), [@luolanzone])
+- Retry failed OpenFlow replay after an OVS reconnection instead of leaving the datapath incompletely programmed. ([#8562](https://github.com/antrea-io/antrea/pull/8562), [@Dyanngg])
+- Update `github.com/pkg/sftp` to v1.13.13 to address security vulnerabilities. ([#8730](https://github.com/antrea-io/antrea/pull/8730), [@renovatebot])
+- Update `golang.org/x/net` to v0.64.0 to address security vulnerabilities. ([#8731](https://github.com/antrea-io/antrea/pull/8731), [@renovatebot])
+- Update libovsdb to prevent dropped OVSDB cache updates when the server schema contains columns missing from the client model. ([#8694](https://github.com/antrea-io/antrea/pull/8694), [@hongliangl])
+- Update `github.com/pion/dtls/v3` to v3.1.14 to address security vulnerabilities. ([#8681](https://github.com/antrea-io/antrea/pull/8681) [#8687](https://github.com/antrea-io/antrea/pull/8687), [@renovatebot])
+- Fix missing priorities for egress rules mixing named and numeric ports, preventing policy ordering errors and Agent panics. ([#8551](https://github.com/antrea-io/antrea/pull/8551), [@Dyanngg])
+- Detect primary CNI configuration updates performed by atomic rename in chaining mode and avoid reprocessing unchanged configurations. ([#8554](https://github.com/antrea-io/antrea/pull/8554) [#8568](https://github.com/antrea-io/antrea/pull/8568), [@PetrMc])
+- Install hairpin SNAT flows for manually managed Endpoints in the local PodCIDR, preventing failures when Services reuse the same endpoint flows. ([#8517](https://github.com/antrea-io/antrea/pull/8517), [@hongliangl])
+- Reload OVS after port trunk updates so runtime VLAN forwarding reflects the committed OVSDB configuration. ([#8353](https://github.com/antrea-io/antrea/pull/8353), [@luolanzone])
+- Restore reply routing for Egress connections to the Egress Node itself when WireGuard encryption is enabled. ([#8298](https://github.com/antrea-io/antrea/pull/8298), [@hongliangl])
+- Remove stale multicast remote receivers and OpenFlow state when a Node is deleted without sending IGMP Leave reports. ([#8275](https://github.com/antrea-io/antrea/pull/8275), [@wenyingd])
+- Correct the error message returned when Multi-cluster Gateway is enabled on an IPv6-only cluster. ([#8566](https://github.com/antrea-io/antrea/pull/8566), [@luolanzone])
+- Update `github.com/vmware/go-ipfix` to v0.18.0 to migrate to DTLS v3 and address CVE-2026-26014. ([#8326](https://github.com/antrea-io/antrea/pull/8326), [@antoninbas])
+- Update `github.com/gopacket/gopacket`, `github.com/andybalholm/brotli`, `github.com/klauspost/compress`, `github.com/google/cel-go`, `go.etcd.io/etcd/client/pkg/v3`, OpenTelemetry, `google.golang.org/grpc`, and `golang.org/x` dependencies to address security vulnerabilities. ([#8327](https://github.com/antrea-io/antrea/pull/8327) [#8328](https://github.com/antrea-io/antrea/pull/8328) [#8329](https://github.com/antrea-io/antrea/pull/8329) [#8351](https://github.com/antrea-io/antrea/pull/8351) [#8368](https://github.com/antrea-io/antrea/pull/8368) [#8441](https://github.com/antrea-io/antrea/pull/8441) [#8507](https://github.com/antrea-io/antrea/pull/8507) [#8547](https://github.com/antrea-io/antrea/pull/8547) [#8592](https://github.com/antrea-io/antrea/pull/8592) [#8593](https://github.com/antrea-io/antrea/pull/8593) [#8608](https://github.com/antrea-io/antrea/pull/8608) [#8613](https://github.com/antrea-io/antrea/pull/8613) [#8627](https://github.com/antrea-io/antrea/pull/8627), [@renovatebot])
+
 ## 2.7.0 - 2026-08-15
 
 > **Important:** this release authenticates and encrypts Antrea Agent gossip
@@ -111,9 +141,12 @@
 [@magic-peach]: https://github.com/magic-peach
 [@mail2sudheerobbu-oss]: https://github.com/mail2sudheerobbu-oss
 [@OmAmbole009]: https://github.com/OmAmbole009
+[@PetrMc]: https://github.com/PetrMc
+[@renovatebot]: https://github.com/renovatebot
 [@SAY-5]: https://github.com/SAY-5
 [@SharanRP]: https://github.com/SharanRP
 [@stroebs]: https://github.com/stroebs
 [@wenqiq]: https://github.com/wenqiq
+[@wenyingd]: https://github.com/wenyingd
 [@XinShuYang]: https://github.com/XinShuYang
 [@xliuxu]: https://github.com/xliuxu
