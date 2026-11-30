@@ -58,8 +58,10 @@ var (
 	errStaleBridgeInUse = errors.New("secondary OVS bridge is in use")
 
 	// Funcs which will be overridden with mock funcs in tests.
-	interfaceByNameFn = net.InterfaceByName
-	renameInterfaceFn = util.RenameInterface
+	interfaceByNameFn               = net.InterfaceByName
+	interfaceAliasFn                = util.GetInterfaceAlias
+	renameInterfaceFn               = util.RenameInterface
+	clearHostInterfaceRenameAliasFn = util.ClearHostInterfaceRenameAlias
 	// func(bridge, ifName, ifOFPort, externalIDs, mtu) (bridgedName, alreadyExists, error)
 	prepareHostInterfaceConnectionFn = util.PrepareHostInterfaceConnection
 	restoreHostInterfaceConfigFn     = util.RestoreHostInterfaceConfiguration // func(brName, ifName string) error

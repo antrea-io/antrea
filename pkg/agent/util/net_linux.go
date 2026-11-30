@@ -51,6 +51,40 @@ var (
 	execCommand        = exec.Command
 )
 
+// HostInterfaceRenameAlias marks a physical interface while Antrea is renaming it
+// for a host connection.
+const HostInterfaceRenameAlias = "antrea-host-interface-rename"
+
+// GetInterfaceAlias returns the Linux alias for the named interface.
+func GetInterfaceAlias(name string) (string, error) {
+	link, err := netlinkUtil.LinkByName(name)
+	if err != nil {
+		return "", err
+	}
+	return link.Attrs().Alias, nil
+}
+
+// SetInterfaceAlias sets the Linux alias for the named interface.
+func SetInterfaceAlias(name, alias string) error {
+	link, err := netlinkUtil.LinkByName(name)
+	if err != nil {
+		return err
+	}
+	return netlinkUtil.LinkSetAlias(link, alias)
+}
+
+// ClearHostInterfaceRenameAlias clears the rename marker if Antrea still owns it.
+func ClearHostInterfaceRenameAlias(name string) error {
+	alias, err := GetInterfaceAlias(name)
+	if err != nil {
+		return err
+	}
+	if alias != HostInterfaceRenameAlias {
+		return nil
+	}
+	return SetInterfaceAlias(name, "")
+}
+
 // GetNSPeerDevBridge returns peer device and its attached bridge (if applicable)
 // for device dev in network space indicated by nsPath
 func GetNSPeerDevBridge(nsPath, dev string) (*net.Interface, string, error) {
@@ -444,8 +478,27 @@ func PrepareHostInterfaceConnection(
 	if err != nil {
 		return "", false, err
 	}
+	alias, err := GetInterfaceAlias(ifaceName)
+	if err != nil {
+		return "", false, fmt.Errorf("failed to get alias of interface %s: %w", ifaceName, err)
+	}
+	if alias != "" && alias != HostInterfaceRenameAlias {
+		return "", false, fmt.Errorf("interface %s has an existing alias %q", ifaceName, alias)
+	}
+	if alias != HostInterfaceRenameAlias {
+		if err = SetInterfaceAlias(ifaceName, HostInterfaceRenameAlias); err != nil {
+			return "", false, fmt.Errorf("failed to mark interface %s for rename: %w", ifaceName, err)
+		}
+	}
 
 	if err = RenameInterface(ifaceName, bridgedName); err != nil {
+		// RenameInterface can fail after the kernel rename if its follow-up
+		// AltName cleanup fails. Clear the marker only if the original interface
+		// still exists and still carries our marker; otherwise preserve it for
+		// recovery because ownership or rename state is uncertain.
+		if cleanupErr := ClearHostInterfaceRenameAlias(ifaceName); cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "Failed to clear rename marker after interface rename failure", "interface", ifaceName)
+		}
 		return "", false, err
 	}
 	if _, err = bridge.CreateInternalPort(ifaceName, ifaceOFPort, iface.HardwareAddr.String(), externalIDs); err != nil {
@@ -550,6 +603,9 @@ func RestoreHostInterfaceConfiguration(brName string, interfaceName string) erro
 		klog.ErrorS(err, "Failed to restore physical interface name",
 			"bridge", brName, "oldName", bridgedName, "newName", interfaceName)
 		return nil
+	}
+	if err = ClearHostInterfaceRenameAlias(interfaceName); err != nil {
+		klog.ErrorS(err, "Failed to clear host interface rename marker", "interface", interfaceName)
 	}
 	klog.InfoS("Restored physical interface name",
 		"bridge", brName, "oldName", bridgedName, "newName", interfaceName)

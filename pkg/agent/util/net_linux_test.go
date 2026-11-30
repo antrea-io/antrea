@@ -59,6 +59,7 @@ type mockLink struct {
 	masterIndex  int
 	hardwareAddr net.HardwareAddr
 	altNames     []string
+	alias        string
 }
 
 func (l mockLink) Attrs() *netlink.LinkAttrs {
@@ -68,7 +69,18 @@ func (l mockLink) Attrs() *netlink.LinkAttrs {
 		MasterIndex:  l.masterIndex,
 		HardwareAddr: l.hardwareAddr,
 		AltNames:     l.altNames,
+		Alias:        l.alias,
 	}
+}
+
+func TestClearHostInterfaceRenameAliasPreservesUnrelatedAlias(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	link := mockLink{name: "eth1", alias: "managed-by-another-process"}
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(link, nil)
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
 }
 
 func (l mockLink) Type() string {
