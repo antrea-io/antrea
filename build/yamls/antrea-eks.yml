@@ -5560,6 +5560,9 @@ data:
     # This feature requires the AntreaPolicy feature gate to be enabled.
     #  ClusterNetworkPolicy: false
 
+    # Aggregate Antrea Agent reports into AntreaNodeConfig status.
+    #  AntreaNodeConfig: true
+
     # The port for the antrea-controller APIServer to serve on.
     # Note that if it's set to another value, the `containerPort` of the `api` port of the
     # `antrea-controller` container must be set to the same value.
@@ -6552,7 +6555,7 @@ spec:
         kubectl.kubernetes.io/default-container: antrea-agent
         # Automatically restart Pods with a RollingUpdate if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: 78c64d68589a745303e1738ef7c0a29dd7f4c83c3e04d263df4eb5b6344f06b3
+        checksum/config: bf8ea2f24087ed38275dfdff8d0bf51a997a390936079b7caf6c6719035330f1
       labels:
         app: antrea
         component: antrea-agent
@@ -6801,7 +6804,7 @@ spec:
       annotations:
         # Automatically restart Pod if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: 78c64d68589a745303e1738ef7c0a29dd7f4c83c3e04d263df4eb5b6344f06b3
+        checksum/config: bf8ea2f24087ed38275dfdff8d0bf51a997a390936079b7caf6c6719035330f1
       labels:
         app: antrea
         component: antrea-controller
