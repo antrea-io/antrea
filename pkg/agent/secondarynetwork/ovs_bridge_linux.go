@@ -245,11 +245,11 @@ func updatePhysicalInterfaces(client ovsconfig.OVSBridgeClient, desired *agentty
 		// uplink port proves that this kernel interface was attached as intended.
 		if port.IFType != "internal" &&
 			port.ExternalIDs[interfacestore.AntreaInterfaceTypeKey] == interfacestore.AntreaUplink {
-			alias, err := interfaceAliasFn(pi.Name)
+			marked, err := interfaceRenameMarkerFn(pi.Name)
 			if err != nil {
 				return fmt.Errorf("failed to get alias of existing uplink interface %s: %w", pi.Name, err)
 			}
-			if alias == util.HostInterfaceRenameAlias {
+			if marked {
 				toConnect = append(toConnect, pi)
 			}
 		}
@@ -340,16 +340,20 @@ func prepareBridgePhysicalInterfaces(
 			if _, uplinkPortExists := existingPorts[bridgedName]; !uplinkPortExists {
 				if _, err := interfaceByNameFn(iface.Name); err != nil && isInterfaceNotFoundError(err) {
 					if _, err := interfaceByNameFn(bridgedName); err == nil {
-						alias, err := interfaceAliasFn(bridgedName)
+						marked, err := interfaceRenameMarkerFn(bridgedName)
 						if err != nil {
 							return nil, fmt.Errorf("failed to get alias of candidate interface %s: %w", bridgedName, err)
 						}
-						if alias == util.HostInterfaceRenameAlias {
+						if marked {
 							klog.InfoS("Recovering stale renamed host interface",
 								"bridge", desired.BridgeName,
 								"interface", iface.Name,
 								"uplink", bridgedName,
 							)
+							if err := removeInterfaceAltNameFn(bridgedName, iface.Name); err != nil {
+								return nil, fmt.Errorf("failed to remove conflicting alternate name %s from %s: %w",
+									iface.Name, bridgedName, err)
+							}
 							if err := renameInterfaceFn(bridgedName, iface.Name); err != nil {
 								return nil, fmt.Errorf("failed to restore host interface %s from %s: %w",
 									iface.Name, bridgedName, err)

@@ -59,8 +59,9 @@ var (
 
 	// Funcs which will be overridden with mock funcs in tests.
 	interfaceByNameFn               = net.InterfaceByName
-	interfaceAliasFn                = util.GetInterfaceAlias
+	interfaceRenameMarkerFn         = util.HasHostInterfaceRenameMarker
 	renameInterfaceFn               = util.RenameInterface
+	removeInterfaceAltNameFn        = util.RemoveInterfaceAltName
 	clearHostInterfaceRenameAliasFn = util.ClearHostInterfaceRenameAlias
 	// func(bridge, ifName, ifOFPort, externalIDs, mtu) (bridgedName, alreadyExists, error)
 	prepareHostInterfaceConnectionFn = util.PrepareHostInterfaceConnection
