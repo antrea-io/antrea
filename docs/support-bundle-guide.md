@@ -104,8 +104,19 @@ Assume we have a cluster with Nodes named "worker1" and "worker2". In addition,
 we have set up two external Nodes named "vm1" and "vm2" in the "vm-ns" Namespace
 by following the instruction of the [VM installation guide](external-node.md#install-antrea-agent-on-vm).
 In addition, an SFTP server needs to be provided in advance to collect the bundle.
-You can host the SFTP server by applying YAML `hack/externalnode/sftp-deployment.yml`
-or deploy one by yourself.
+You can use your own SFTP server or deploy the sample server. For the sample, create a
+dedicated Ed25519 host key once and store it in a Secret in the same Namespace as the
+Deployment. Replacement Pods will use the same key, so existing collections can still
+verify the server.
+
+```bash
+mkdir -p -m 700 ~/.ssh
+key_file=~/.ssh/antrea-sftp-host-ed25519
+ssh-keygen -q -t ed25519 -N '' -f "$key_file"
+kubectl create secret generic sftp-host-key --from-file=ssh_host_ed25519_key="$key_file"
+kubectl apply -f hack/externalnode/sftp-deployment.yml
+SFTP_HOST_PUBLIC_KEY=$(awk '{print $2}' "$key_file.pub")
+```
 
 A Secret needs to be created in advance with the username and password of the SFTP
 Server. The Secret will be referred as `authSecret` in the following YAML examples.
@@ -125,7 +136,8 @@ kubectl create secret generic support-bundle-secret  --from-literal=username='yo
 ```
 
 SFTP uploads require `hostPublicKey` starting with Antrea v2.8, the base64-encoded SSH
-wire-format public key. Obtain it from a trusted server administrator or a verified
+wire-format public key. The sample setup above sets `SFTP_HOST_PUBLIC_KEY` from the matching
+public key. For your own server, obtain the key from a trusted server administrator or a verified
 `known_hosts` entry.
 Use the second field of an OpenSSH `.pub` file, or the third field of a
 `known_hosts` entry. For example:
