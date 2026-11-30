@@ -59,10 +59,15 @@ const HostInterfaceRenameAlias = "antrea-host-interface-rename"
 const (
 	hostInterfaceRenameAliasPrefix = HostInterfaceRenameAlias + ":v1:"
 	// hostInterfaceRenameAltName is reserved for Antrea's long-alias rename marker.
-	// Its presence is treated as Antrea-owned so retries after interruption are idempotent.
-	hostInterfaceRenameAltName   = "antrea-host-rename-marker"
-	maxLinuxInterfaceAliasLength = 255
+	// Its presence is treated as Antrea-managed so retries after interruption are idempotent.
+	hostInterfaceRenameAltName       = "antrea-rename-marker"
+	legacyHostInterfaceRenameAltName = "antrea-host-rename-marker"
+	maxLinuxInterfaceAliasLength     = 255
 )
+
+func isHostInterfaceRenameAltName(name string) bool {
+	return name == hostInterfaceRenameAltName || name == legacyHostInterfaceRenameAltName
+}
 
 // GetInterfaceAlias returns the Linux alias for the named interface.
 func GetInterfaceAlias(name string) (string, error) {
@@ -103,7 +108,7 @@ func HasHostInterfaceRenameMarker(name string) (bool, error) {
 		return true, nil
 	}
 	for _, altName := range link.Attrs().AltNames {
-		if altName == hostInterfaceRenameAltName {
+		if isHostInterfaceRenameAltName(altName) {
 			return true, nil
 		}
 	}
@@ -141,7 +146,7 @@ func setHostInterfaceRenameMarker(name string) error {
 		return nil
 	}
 	for _, altName := range link.Attrs().AltNames {
-		if altName == hostInterfaceRenameAltName {
+		if isHostInterfaceRenameAltName(altName) {
 			return nil
 		}
 	}
@@ -172,8 +177,8 @@ func ClearHostInterfaceRenameAlias(name string) error {
 		return netlinkUtil.LinkSetAlias(link, originalAlias)
 	}
 	for _, altName := range link.Attrs().AltNames {
-		if altName == hostInterfaceRenameAltName {
-			return netlinkUtil.LinkDelAltName(link, hostInterfaceRenameAltName)
+		if isHostInterfaceRenameAltName(altName) {
+			return netlinkUtil.LinkDelAltName(link, altName)
 		}
 	}
 	return nil
