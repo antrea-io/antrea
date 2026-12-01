@@ -299,6 +299,58 @@ func TestReleaseStaleAddresses(t *testing.T) {
 	require.NoError(t, err)
 }
 
+func TestCleanUpStaleSecondaryIPAddresses(t *testing.T) {
+	namespace, pool, statefulSet := initTestObjects(false, false, 0)
+	localPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "local-pod", Namespace: namespace.Name},
+		Spec:       corev1.PodSpec{NodeName: "local-node"},
+	}
+	remotePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "remote-pod", Namespace: namespace.Name},
+		Spec:       corev1.PodSpec{NodeName: "remote-node"},
+	}
+	terminatedPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "terminated-pod", Namespace: namespace.Name},
+		Spec:       corev1.PodSpec{NodeName: "remote-node"},
+		Status:     corev1.PodStatus{Phase: corev1.PodSucceeded},
+	}
+	for i, owner := range []crdv1b1.PodOwner{
+		{Name: localPod.Name, Namespace: namespace.Name, ContainerID: "local-container", IFName: "eth1"},
+		{Name: remotePod.Name, Namespace: namespace.Name, ContainerID: "remote-container", IFName: "eth1"},
+		{Name: remotePod.Name, Namespace: namespace.Name, ContainerID: "remote-container", IFName: "eth2"},
+		{Name: "deleted-pod", Namespace: namespace.Name, ContainerID: "deleted-container", IFName: "eth1"},
+		{Name: terminatedPod.Name, Namespace: namespace.Name, ContainerID: "terminated-container", IFName: "eth1"},
+	} {
+		pool.Status.IPAddresses = append(pool.Status.IPAddresses, crdv1b1.IPAddressState{
+			IPAddress: fmt.Sprintf("10.2.2.%d", 100+i),
+			Phase:     crdv1b1.IPAddressPhaseAllocated,
+			Owner:     crdv1b1.IPAddressOwner{Pod: &owner},
+		})
+	}
+	c := newFakeAntreaIPAMController(pool, namespace, statefulSet)
+	poolStore := c.ipPoolInformer.Informer().GetIndexer()
+	require.NoError(t, poolStore.Add(pool))
+	podStore := c.informerFactory.Core().V1().Pods().Informer().GetIndexer()
+	for _, pod := range []*corev1.Pod{localPod, remotePod, terminatedPod} {
+		require.NoError(t, podStore.Add(pod))
+	}
+
+	// The Controller's global cache preserves live Pods on every Node, and
+	// reclaims secondary allocations for deleted or terminated Pods.
+	c.cleanUpStaleIPAddresses()
+	updated, err := c.fakeCRDClient.CrdV1beta1().IPPools().Get(context.Background(), pool.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, pool.Status.IPAddresses[:3], updated.Status.IPAddresses)
+
+	require.NoError(t, poolStore.Update(updated))
+	require.NoError(t, podStore.Delete(remotePod))
+	c.cleanUpStaleIPAddresses()
+	updated, err = c.fakeCRDClient.CrdV1beta1().IPPools().Get(context.Background(), pool.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, pool.Status.IPAddresses[:1], updated.Status.IPAddresses)
+	assert.Empty(t, c.fakeK8sClient.Actions(), "global Pod cleanup must use the informer cache")
+}
+
 func TestAntreaIPAMController_getIPPoolsForStatefulSet(t *testing.T) {
 	tests := []struct {
 		name          string
