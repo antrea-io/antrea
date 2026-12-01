@@ -28,7 +28,7 @@ import (
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 )
 
-// MatchingConfigs returns non-terminating configurations selecting node,
+// MatchingConfigs returns non-terminating configurations selecting the Node,
 // ordered by creation time and then name, with the effective configuration first.
 func MatchingConfigs(node *corev1.Node, configs []*crdv1alpha1.AntreaNodeConfig) []*crdv1alpha1.AntreaNodeConfig {
 	if node == nil {

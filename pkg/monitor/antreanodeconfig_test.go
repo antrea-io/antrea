@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"errors"
 	"os"
+	"runtime"
 	"sync"
 	"testing"
 	"time"
@@ -93,6 +94,7 @@ func TestAggregateFeatureConditions(t *testing.T) {
 }
 
 func TestAntreaNodeConfigPublication(t *testing.T) {
+	requireSecondaryNetworkSupport(t)
 	for _, tt := range []struct {
 		name          string
 		change        func(*testANCProvider, *testSecondaryNetworkProvider, *corev1.Node)
@@ -140,9 +142,6 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 			p.report.Conditions[0].Status = metav1.ConditionFalse
 		}, status: metav1.ConditionFalse, reason: "OverriddenByStaticConfig", featureStatus: metav1.ConditionFalse},
 		{name: "disabled", disabled: true, status: metav1.ConditionFalse, reason: "FeaturesNotReady", featureStatus: metav1.ConditionFalse},
-		{name: "unsupported", change: func(_ *testANCProvider, _ *testSecondaryNetworkProvider, n *corev1.Node) {
-			n.Labels = map[string]string{corev1.LabelOSStable: "windows"}
-		}, status: metav1.ConditionFalse, reason: "FeaturesNotReady", featureStatus: metav1.ConditionFalse},
 		{name: "ANC deleted", change: func(p *testANCProvider, _ *testSecondaryNetworkProvider, _ *corev1.Node) {
 			p.snapshot = antreanodeconfig.NewSnapshot(nil, nil)
 		}, noTarget: true, featureStatus: metav1.ConditionUnknown},
@@ -166,9 +165,9 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 				AgentQuerier: monitor.querier,
 				nodeLister:   corelisters.NewNodeLister(indexer),
 			}
-			monitor.SetAntreaNodeConfigSnapshotProvider(target)
+			monitor.antreaNodeConfigSnapshotProvider = target
 			if !tt.disabled {
-				monitor.SetSecondaryNetworkStatusProvider(feature)
+				monitor.secondaryNetworkStatusProvider = feature
 			}
 			original := feature.report.DeepCopy()
 			monitor.syncAgentCRD(context.Background())
@@ -203,12 +202,13 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 }
 
 func TestSelectionUpdatePublishesBeforeFeatureCompletion(t *testing.T) {
+	requireSecondaryNetworkSupport(t)
 	info := &v1beta1.AntreaAgentInfo{ObjectMeta: metav1.ObjectMeta{Name: "testAgentCRD"}}
 	client := fakeclientset.NewSimpleClientset(info)
 	monitor := newAgentMonitor(client, t)
 	target := &testANCProvider{snapshot: currentANCSnapshot(), updates: make(chan struct{}, 1)}
-	monitor.SetAntreaNodeConfigSnapshotProvider(target)
-	monitor.SetSecondaryNetworkStatusProvider(&testSecondaryNetworkProvider{report: readySecondaryNetworkReport()})
+	monitor.antreaNodeConfigSnapshotProvider = target
+	monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: readySecondaryNetworkReport()}
 	stop, done := make(chan struct{}), make(chan struct{})
 	go func() { defer close(done); monitor.Run(stop) }()
 	defer func() { close(stop); <-done }()
@@ -228,6 +228,7 @@ func TestSelectionUpdatePublishesBeforeFeatureCompletion(t *testing.T) {
 }
 
 func TestStaleFeatureResultDoesNotResetUnknownTransitionTime(t *testing.T) {
+	requireSecondaryNetworkSupport(t)
 	ctx := context.Background()
 	lastTransition := metav1.NewTime(time.Now().Add(-time.Minute))
 	info := &v1beta1.AntreaAgentInfo{
@@ -247,10 +248,10 @@ func TestStaleFeatureResultDoesNotResetUnknownTransitionTime(t *testing.T) {
 		AgentQuerier: monitor.querier,
 		nodeLister:   corelisters.NewNodeLister(indexer),
 	}
-	monitor.SetAntreaNodeConfigSnapshotProvider(&testANCProvider{snapshot: currentANCSnapshot()})
+	monitor.antreaNodeConfigSnapshotProvider = &testANCProvider{snapshot: currentANCSnapshot()}
 	stale := readySecondaryNetworkReport()
 	stale.Conditions[0].ObservedGeneration = 1
-	monitor.SetSecondaryNetworkStatusProvider(&testSecondaryNetworkProvider{report: stale})
+	monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: stale}
 
 	monitor.syncAgentCRD(ctx)
 	firstTransition := meta.FindStatusCondition(monitor.agentCRD.SecondaryNetwork.Conditions, "Ready").LastTransitionTime
@@ -286,6 +287,7 @@ func TestAntreaNodeConfigSchema(t *testing.T) {
 }
 
 func TestReviewNodeRecreation(t *testing.T) {
+	wantReady := runtime.GOOS != "windows"
 	for _, tt := range []struct {
 		name            string
 		startupUID      types.UID
@@ -307,14 +309,14 @@ func TestReviewNodeRecreation(t *testing.T) {
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			require.NoError(t, indexer.Add(node))
 			monitor.querier = &testSecondaryNetworkQuerier{AgentQuerier: monitor.querier, nodeLister: corelisters.NewNodeLister(indexer)}
-			monitor.SetAntreaNodeConfigSnapshotProvider(&testANCProvider{snapshot: currentANCSnapshot()})
-			monitor.SetSecondaryNetworkStatusProvider(&testSecondaryNetworkProvider{report: readySecondaryNetworkReport()})
+			monitor.antreaNodeConfigSnapshotProvider = &testANCProvider{snapshot: currentANCSnapshot()}
+			monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: readySecondaryNetworkReport()}
 			if tt.publishBefore {
 				monitor.syncAgentCRD(ctx)
 				first, err := client.CrdV1beta1().AntreaAgentInfos().Get(ctx, info.Name, metav1.GetOptions{})
 				require.NoError(t, err)
 				require.Equal(t, tt.startupUID, first.NodeRef.UID)
-				require.True(t, meta.IsStatusConditionTrue(first.AntreaNodeConfig.Conditions, "Ready"))
+				require.Equal(t, wantReady, meta.IsStatusConditionTrue(first.AntreaNodeConfig.Conditions, "Ready"))
 			}
 
 			replacement := node.DeepCopy()
@@ -333,18 +335,18 @@ func TestReviewNodeRecreation(t *testing.T) {
 			require.NoError(t, err)
 			require.Equal(t, tt.startupUID, published.NodeRef.UID,
 				"the original Agent must retain its startup Node identity")
-			require.True(t, meta.IsStatusConditionTrue(published.AntreaNodeConfig.Conditions, "Ready"))
+			require.Equal(t, wantReady, meta.IsStatusConditionTrue(published.AntreaNodeConfig.Conditions, "Ready"))
 
 			replacementMonitor := newAgentMonitor(client, t)
 			replacementMonitor.querier.GetNodeConfig().UID = replacement.UID
 			replacementMonitor.querier = &testSecondaryNetworkQuerier{AgentQuerier: replacementMonitor.querier, nodeLister: corelisters.NewNodeLister(indexer)}
-			replacementMonitor.SetAntreaNodeConfigSnapshotProvider(&testANCProvider{snapshot: currentANCSnapshot()})
-			replacementMonitor.SetSecondaryNetworkStatusProvider(&testSecondaryNetworkProvider{report: readySecondaryNetworkReport()})
+			replacementMonitor.antreaNodeConfigSnapshotProvider = &testANCProvider{snapshot: currentANCSnapshot()}
+			replacementMonitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: readySecondaryNetworkReport()}
 			replacementMonitor.syncAgentCRD(ctx)
 			published, err = client.CrdV1beta1().AntreaAgentInfos().Get(ctx, info.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			require.Equal(t, replacement.UID, published.NodeRef.UID)
-			require.True(t, meta.IsStatusConditionTrue(published.AntreaNodeConfig.Conditions, "Ready"))
+			require.Equal(t, wantReady, meta.IsStatusConditionTrue(published.AntreaNodeConfig.Conditions, "Ready"))
 		})
 	}
 }

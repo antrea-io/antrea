@@ -68,7 +68,7 @@ func TestAgentPublicationCancel(t *testing.T) {
 	require.NoError(t, err)
 	provider := &testSecondaryNetworkProvider{report: &v1beta1.SecondaryNetworkStatus{ConfigSource: v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig}}
 	monitor := newAgentMonitor(fakeclientset.NewSimpleClientset(), t)
-	monitor.SetSecondaryNetworkStatusProvider(provider)
+	monitor.secondaryNetworkStatusProvider = provider
 	monitor.client = client
 	stopCh, done := make(chan struct{}), make(chan struct{})
 	go func() {

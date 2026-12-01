@@ -15,7 +15,6 @@
 package secondarynetwork
 
 import (
-	"errors"
 	"fmt"
 
 	"k8s.io/klog/v2"
@@ -34,35 +33,39 @@ import (
 // it is returned. Otherwise, the oldest matching AntreaNodeConfig specifying secondary network
 // settings is used.
 //
-// When snap is nil, nil is returned (no bridge from this snapshot).
+// When snap is nil, no desired bridge is returned. Invalid ANC configuration
+// returns an error so callers do not confuse it with a request to remove the bridge.
 //
 // Callers must check snap.AntreaNodeConfigListError before calling this function. When the list
 // failed, this function receives a nil AntreaNodeConfig (since the controller clears the ANC on
 // errors to avoid acting on a partial view) and returns nil unless the static config provides a
 // bridge — which the caller may interpret as "delete the bridge." To prevent that, callers should
 // skip reconciliation when AntreaNodeConfigListError is non-empty and there is no static bridge.
-func effectiveSecondaryOVSBridgeFromSnapshot(snap *antreanodeconfig.Snapshot, staticCfg *agentconfig.SecondaryNetworkConfig, primaryOVSBridgeName string) *agenttypes.OVSBridgeConfig {
+func effectiveSecondaryOVSBridgeFromSnapshot(
+	snap *antreanodeconfig.Snapshot,
+	staticCfg *agentconfig.SecondaryNetworkConfig,
+	primaryOVSBridgeName string,
+) (*agenttypes.OVSBridgeConfig, error) {
 	if staticCfg != nil && len(staticCfg.OVSBridges) > 0 {
-		return ovsBridgeFromStatic(staticCfg)
+		return ovsBridgeFromStatic(staticCfg), nil
 	}
 	if snap == nil || snap.AntreaNodeConfig == nil {
-		return nil
+		return nil, nil
 	}
 	cfg := snap.AntreaNodeConfig
 	if cfg.Spec.SecondaryNetwork == nil {
-		return nil
+		return nil, nil
 	}
-	effective := convertCRDSecondaryNetwork(cfg.Spec.SecondaryNetwork, cfg.ObjectMeta.Name)
-	if effective == nil {
-		return nil
+	effective, err := convertCRDSecondaryNetwork(cfg.Spec.SecondaryNetwork, cfg.Name)
+	if err != nil || effective == nil {
+		return effective, err
 	}
 	if primaryOVSBridgeName != "" && effective.BridgeName == primaryOVSBridgeName {
-		klog.ErrorS(fmt.Errorf("secondary OVS bridge %q conflicts with primary OVS bridge", effective.BridgeName),
-			"Ignoring AntreaNodeConfig secondary network config with invalid bridge name", "antreaNodeConfig", cfg.ObjectMeta.Name)
-		return nil
+		return nil, fmt.Errorf("AntreaNodeConfig %q secondary OVS bridge %q conflicts with primary OVS bridge",
+			cfg.Name, effective.BridgeName)
 	}
 	klog.V(2).InfoS("Using AntreaNodeConfig secondary network config", "bridge", effective.BridgeName)
-	return effective
+	return effective, nil
 }
 
 func ovsBridgeFromStatic(staticCfg *agentconfig.SecondaryNetworkConfig) *agenttypes.OVSBridgeConfig {
@@ -85,17 +88,19 @@ func ovsBridgeFromStatic(staticCfg *agentconfig.SecondaryNetworkConfig) *agentty
 }
 
 // convertCRDSecondaryNetwork converts from the CRD type to the effective bridge
-// config. It returns nil when the CRD config does not specify a valid OVS bridge
-// (the list is empty or the sole bridge has an empty name, both treated as
-// unspecified).
-func convertCRDSecondaryNetwork(in *crdv1alpha1.SecondaryNetworkConfig, antreaNodeConfigName string) *agenttypes.OVSBridgeConfig {
+// config. An empty bridge list means no desired bridge; an empty bridge name is
+// invalid and returns an error.
+func convertCRDSecondaryNetwork(
+	in *crdv1alpha1.SecondaryNetworkConfig,
+	antreaNodeConfigName string,
+) (*agenttypes.OVSBridgeConfig, error) {
 	if len(in.OVSBridges) == 0 {
-		return nil
+		return nil, nil
 	}
 	b := in.OVSBridges[0]
 	if b.BridgeName == "" {
-		klog.ErrorS(errors.New("empty OVS bridge name"), "Ignoring AntreaNodeConfig secondary network config with empty bridge name", "antreaNodeConfig", antreaNodeConfigName)
-		return nil
+		return nil, fmt.Errorf("AntreaNodeConfig %q spec.secondaryNetwork.ovsBridges[0].bridgeName is empty",
+			antreaNodeConfigName)
 	}
 	bridge := &agenttypes.OVSBridgeConfig{
 		BridgeName:              b.BridgeName,
@@ -108,5 +113,5 @@ func convertCRDSecondaryNetwork(in *crdv1alpha1.SecondaryNetworkConfig, antreaNo
 		}
 		bridge.PhysicalInterfaces = append(bridge.PhysicalInterfaces, pi)
 	}
-	return bridge
+	return bridge, nil
 }

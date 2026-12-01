@@ -22,6 +22,7 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -147,21 +148,48 @@ func TestAntreaNodeConfigStatus(t *testing.T) {
 	}
 
 	if !t.Run("MissingBridge", func(t *testing.T) {
-		_, _, err := e2eData.RunCommandFromAntreaPodOnNode(nodeName, []string{"ovs-vsctl", "del-br", bridge})
+		info, err := e2eData.CRDClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, nodeName, metav1.GetOptions{})
 		require.NoError(t, err)
-		waitBridgeAbsent(t, nodeName)
+		pods := k8sClient.CoreV1().Pods(info.PodRef.Namespace)
+		getAgentPod := func() (*corev1.Pod, corev1.ContainerStatus) {
+			t.Helper()
+			pod, err := pods.Get(ctx, info.PodRef.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			for _, status := range pod.Status.ContainerStatuses {
+				if status.Name == "antrea-agent" {
+					return pod, status
+				}
+			}
+			t.Fatalf("Pod %s has no antrea-agent container status", pod.Name)
+			return nil, corev1.ContainerStatus{}
+		}
+		bridgeUUID := func() string {
+			t.Helper()
+			stdout, _, err := e2eData.RunCommandFromAntreaPodOnNode(nodeName, []string{"ovs-vsctl", "get", "Bridge", bridge, "_uuid"})
+			require.NoError(t, err)
+			uuid := strings.TrimSpace(stdout)
+			require.NotEmpty(t, uuid)
+			return uuid
+		}
+		beforePod, beforeContainer := getAgentPod()
+		require.NotEmpty(t, beforeContainer.ContainerID)
+		beforeBridgeUUID := bridgeUUID()
+
+		_, _, err = e2eData.RunCommandFromAntreaPodOnNode(nodeName, []string{"ovs-vsctl", "del-br", bridge})
+		require.NoError(t, err)
 		cfg = update(t, func(current *crdv1alpha1.AntreaNodeConfig) {
 			current.Spec.NodeSelector.MatchExpressions = []metav1.LabelSelectorRequirement{{
 				Key: "kubernetes.io/hostname", Operator: metav1.LabelSelectorOpExists,
 			}}
 		})
-		failed := waitStatus(t, cfg.Generation, metav1.ConditionFalse, "FeaturesNotReady")
-		assert.Equal(t, int32(1), failed.Status.DesiredNodes)
-		assert.Zero(t, failed.Status.RealizedNodes)
-		require.NoError(t, e2eData.RestartAntreaAgentPods(60*time.Second))
 		cfg = waitStatus(t, cfg.Generation, metav1.ConditionTrue, "Reconciled")
 		require.NoError(t, data.waitForOVSBridge(nodeName, bridge))
 		verifyReport(t, nodeName, cfg)
+		assert.NotEqual(t, beforeBridgeUUID, bridgeUUID(), "the bridge must be recreated")
+		afterPod, afterContainer := getAgentPod()
+		assert.Equal(t, beforePod.UID, afterPod.UID)
+		assert.Equal(t, beforeContainer.ContainerID, afterContainer.ContainerID)
+		assert.Equal(t, beforeContainer.RestartCount, afterContainer.RestartCount)
 	}) {
 		return
 	}

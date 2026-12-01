@@ -22,6 +22,7 @@ import (
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"antrea.io/antrea/v2/pkg/agent/antreanodeconfig"
@@ -77,6 +78,7 @@ func TestEffectiveSecondaryOVSBridge(t *testing.T) {
 		snapshot   *antreanodeconfig.Snapshot
 		staticCfg  *agentconfig.SecondaryNetworkConfig
 		wantBridge *agenttypes.OVSBridgeConfig
+		wantError  string
 	}{
 		{
 			name:      "empty static config and no ANC in snapshot",
@@ -118,7 +120,8 @@ func TestEffectiveSecondaryOVSBridge(t *testing.T) {
 			staticCfg: emptyCfg,
 		},
 		{
-			name:      "ANC bridge conflicting with primary OVS bridge is ignored",
+			name:      "ANC bridge conflicting with primary OVS bridge is rejected",
+			wantError: "conflicts with primary OVS bridge",
 			snapshot:  antreanodeconfig.NewSnapshot(ancConflictingBridge, nil),
 			staticCfg: emptyCfg,
 		},
@@ -126,7 +129,12 @@ func TestEffectiveSecondaryOVSBridge(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := effectiveSecondaryOVSBridgeFromSnapshot(tc.snapshot, tc.staticCfg, "br-int")
+			got, err := effectiveSecondaryOVSBridgeFromSnapshot(tc.snapshot, tc.staticCfg, "br-int")
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tc.wantBridge, got)
 		})
 	}
@@ -223,7 +231,12 @@ func TestConvertCRDSecondaryNetwork(t *testing.T) {
 					SecondaryNetwork: tc.in,
 				},
 			}
-			got := convertCRDSecondaryNetwork(cfg.Spec.SecondaryNetwork, cfg.ObjectMeta.Name)
+			got, err := convertCRDSecondaryNetwork(cfg.Spec.SecondaryNetwork, cfg.ObjectMeta.Name)
+			if len(tc.in.OVSBridges) > 0 && tc.in.OVSBridges[0].BridgeName == "" {
+				require.ErrorContains(t, err, "spec.secondaryNetwork.ovsBridges[0].bridgeName is empty")
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tc.want, got)
 		})
 	}

@@ -251,9 +251,7 @@ func (monitor *controllerMonitor) deleteStaleAgentCRDs() {
 	for _, name := range sets.List(staleSet) {
 		if err := monitor.deleteAgentCRD(name); err != nil {
 			klog.ErrorS(err, "Failed to delete stale agent monitoring CRD", "name", name)
-			if !monitor.externalNodeEnabled {
-				monitor.nodeQueue.AddRateLimited(name)
-			}
+			monitor.nodeQueue.AddRateLimited(name)
 		}
 	}
 }
@@ -350,15 +348,47 @@ func (c *controllerMonitor) syncNode(key string) error {
 		return err
 	}
 	_, err = c.nodeLister.Get(name)
+	if err == nil {
+		return c.createAgentCRD(name)
+	}
+	if !errors.IsNotFound(err) {
+		return err
+	}
+	if node, err := c.externalNodeForName(name); err != nil {
+		return err
+	} else if node != nil {
+		c.enqueueExternalNode(node)
+		return nil
+	}
+	if err := c.deleteAgentCRD(name); err != nil {
+		return err
+	}
+	// An ExternalNode worker may have observed the old report before deletion.
+	// Recheck its ownership through the ExternalNode queue, which serializes
+	// creation with deletion if the owner changes during this cleanup.
+	if node, err := c.externalNodeForName(name); err != nil {
+		return err
+	} else if node != nil {
+		c.enqueueExternalNode(node)
+		return nil
+	}
+	return nil
+}
+
+func (c *controllerMonitor) externalNodeForName(name string) (*v1alpha1.ExternalNode, error) {
+	if !c.externalNodeEnabled {
+		return nil, nil
+	}
+	externalNodes, err := c.externalNodeLister.List(labels.Everything())
 	if err != nil {
-		if errors.IsNotFound(err) {
-			return c.deleteAgentCRD(name)
-		} else {
-			return err
+		return nil, err
+	}
+	for _, node := range externalNodes {
+		if node.Name == name {
+			return node, nil
 		}
 	}
-	return c.createAgentCRD(name)
-
+	return nil, nil
 }
 
 func (c *controllerMonitor) syncExternalNode(key string) error {

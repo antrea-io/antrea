@@ -211,6 +211,11 @@ effective bridge configuration changes, existing Pods are not automatically
 migrated to the new bridge. Recreate the affected Pods so their secondary
 network interfaces can connect to the new bridge.
 
+If a managed bridge is removed externally and is still required by the desired configuration,
+the Agent attempts to recreate it during the next bridge reconciliation. The Agent does not
+continuously poll for missing bridges. Recreating the bridge does not restore existing Pods'
+secondary ports. Recreate the affected Pods to restore their secondary network connectivity.
+
 Antrea Controller watches AgentInfo reports and writes their aggregate realization
 into the `AntreaNodeConfig.status` subresource.
 Use `kubectl get anc` to see readiness and Node counts. For each Node's actual result,
@@ -430,7 +435,10 @@ The AntreaNodeConfig CRD spec includes the following fields:
 
 **Selection precedence**: if multiple AntreaNodeConfig CRs match a Node, the
 oldest one (determined by `creationTimestamp`, with `name` as a tiebreaker)
-takes effect.
+takes effect. Configurations with a `deletionTimestamp` are excluded, even if a finalizer
+keeps the object present. When deletion starts, the Agent selects the next matching
+configuration, or removes the ANC-managed bridge if none remains. Static configuration
+continues to take precedence.
 
 **Example 1** — apply a single-interface bridge to all Linux Nodes:
 

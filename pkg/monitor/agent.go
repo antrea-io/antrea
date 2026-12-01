@@ -16,9 +16,9 @@ package monitor
 
 import (
 	"context"
+	"runtime"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
@@ -35,7 +35,6 @@ import (
 type agentMonitor struct {
 	secondaryNetworkStatusProvider   SecondaryNetworkStatusProvider
 	antreaNodeConfigSnapshotProvider AntreaNodeConfigSnapshotProvider
-	secondaryNetworkReportingEnabled bool
 	client                           clientset.Interface
 	querier                          agentquerier.AgentQuerier
 	// apiCertData is not provided by the querier to avoid a circular dependency between
@@ -57,25 +56,21 @@ type AntreaNodeConfigSnapshotProvider interface {
 	AntreaNodeConfigSnapshotUpdates() <-chan struct{}
 }
 
-// SetAntreaNodeConfigSnapshotProvider enables selected configuration reporting before Run starts.
-func (monitor *agentMonitor) SetAntreaNodeConfigSnapshotProvider(provider AntreaNodeConfigSnapshotProvider) {
-	monitor.antreaNodeConfigSnapshotProvider = provider
-}
-
-// SetSecondaryNetworkStatusProvider enables secondary network status reporting before Run starts.
-// Call it when SecondaryNetwork is enabled, even if the provider is unavailable.
-func (monitor *agentMonitor) SetSecondaryNetworkStatusProvider(provider SecondaryNetworkStatusProvider) {
-	monitor.secondaryNetworkStatusProvider = provider
-	monitor.secondaryNetworkReportingEnabled = true
-}
-
 // NewAgentMonitor creates a new agent monitor.
-func NewAgentMonitor(client clientset.Interface, querier agentquerier.AgentQuerier, apiCertData []byte) *agentMonitor {
+// Providers are optional and must be nil when their controllers are disabled.
+func NewAgentMonitor(
+	client clientset.Interface,
+	querier agentquerier.AgentQuerier,
+	apiCertData []byte,
+	secondaryNetworkStatusProvider SecondaryNetworkStatusProvider,
+	antreaNodeConfigSnapshotProvider AntreaNodeConfigSnapshotProvider,
+) *agentMonitor {
 	return &agentMonitor{
-		client:      client,
-		querier:     querier,
-		apiCertData: apiCertData,
-		agentCRD:    nil,
+		client:                           client,
+		querier:                          querier,
+		apiCertData:                      apiCertData,
+		secondaryNetworkStatusProvider:   secondaryNetworkStatusProvider,
+		antreaNodeConfigSnapshotProvider: antreaNodeConfigSnapshotProvider,
 	}
 }
 
@@ -180,14 +175,6 @@ func (monitor *agentMonitor) getAgentCRD(ctx context.Context) (*v1beta1.AntreaAg
 
 // updateAgentCRD updates the monitoring CRD.
 func (monitor *agentMonitor) updateAgentCRD(ctx context.Context, partial bool) (*v1beta1.AntreaAgentInfo, error) {
-	var node *corev1.Node
-	if monitor.querier.GetNodeConfig().Type == config.K8sNode && monitor.querier.GetNodeLister() != nil {
-		var err error
-		node, err = monitor.querier.GetNodeLister().Get(monitor.agentCRD.Name)
-		if err != nil {
-			return nil, err
-		}
-	}
 	readyCondition := string(v1beta1.SecondaryNetworkConditionReady)
 	var previousReady *metav1.Condition
 	if previous := monitor.agentCRD.SecondaryNetwork; previous != nil {
@@ -201,20 +188,20 @@ func (monitor *agentMonitor) updateAgentCRD(ctx context.Context, partial bool) (
 	monitor.querier.GetAgentInfo(monitor.agentCRD, partial)
 	monitor.agentCRD.SecondaryNetwork = nil
 	var featureResult *agenttypes.SecondaryNetworkStatus
-	if monitor.secondaryNetworkStatusProvider != nil && monitor.secondaryNetworkReportingEnabled {
+	if monitor.secondaryNetworkStatusProvider != nil {
 		featureResult = monitor.secondaryNetworkStatusProvider.GetSecondaryNetworkStatus().DeepCopy()
 		if featureResult != nil {
 			monitor.agentCRD.SecondaryNetwork = featureResult.SecondaryNetworkStatus
 		}
 	}
-	if node != nil {
-		report := monitor.agentCRD.SecondaryNetwork
-		var fallback *metav1.Condition
+	report := monitor.agentCRD.SecondaryNetwork
+	var fallback *metav1.Condition
+	if monitor.querier.GetNodeConfig().Type == config.K8sNode {
 		switch {
-		case node.Labels[corev1.LabelOSStable] == "windows":
+		case runtime.GOOS == "windows":
 			fallback = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionFalse,
 				Reason: "UnsupportedNode", Message: "Secondary network configuration is not supported on Windows Nodes"}
-		case !monitor.secondaryNetworkReportingEnabled:
+		case monitor.secondaryNetworkStatusProvider == nil:
 			fallback = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionFalse,
 				Reason: "FeatureDisabled", Message: "SecondaryNetwork is disabled on this Agent"}
 		case report == nil || meta.FindStatusCondition(report.Conditions, readyCondition) == nil:
@@ -233,7 +220,10 @@ func (monitor *agentMonitor) updateAgentCRD(ctx context.Context, partial bool) (
 				report.Conditions = append(report.Conditions, *previousReady)
 			}
 			meta.SetStatusCondition(&report.Conditions, *fallback)
-		} else if ready := meta.FindStatusCondition(report.Conditions, readyCondition); ready != nil {
+		}
+	}
+	if report != nil && fallback == nil {
+		if ready := meta.FindStatusCondition(report.Conditions, readyCondition); ready != nil {
 			// Align Ready transition time with the previously published AgentInfo so
 			// status transitions (such as Unknown -> True while a new ANC generation
 			// reconciles) advance monotonically and Agent restarts preserve unchanged
@@ -255,8 +245,8 @@ func (monitor *agentMonitor) updateAgentCRD(ctx context.Context, partial bool) (
 			meta.SetStatusCondition(&conditions, updated)
 			report.Conditions = conditions
 		}
-		monitor.agentCRD.SecondaryNetwork = report
 	}
+	monitor.agentCRD.SecondaryNetwork = report
 	monitor.assembleAntreaNodeConfigStatus(snapshot, featureResult, previousReady, previousANC)
 	monitor.agentCRD.APICABundle = monitor.apiCertData
 	klog.V(2).InfoS("Updating agent monitoring CRD", "name", klog.KObj(monitor.agentCRD), "partial", partial)

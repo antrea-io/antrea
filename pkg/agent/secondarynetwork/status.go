@@ -26,7 +26,7 @@ import (
 )
 
 // GetSecondaryNetworkStatus returns an independent copy of the latest reconciliation result.
-// It returns nil while AntreaNodeConfig-driven bridge reconciliation is in progress.
+// It returns nil while reconciliation for a different AntreaNodeConfig UID or generation is in progress.
 func (c *Controller) GetSecondaryNetworkStatus() *agenttypes.SecondaryNetworkStatus {
 	c.statusMutex.RLock()
 	defer c.statusMutex.RUnlock()

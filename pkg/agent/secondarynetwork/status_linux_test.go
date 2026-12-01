@@ -20,6 +20,7 @@ package secondarynetwork
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -256,13 +257,12 @@ func (*emptyBridgeTable) List(_ context.Context, _ any) error {
 	return nil
 }
 
-func TestSameBridgeStatusRequiresExistingBridge(t *testing.T) {
+func TestSameBridgeStatus(t *testing.T) {
 	for _, tt := range []struct {
 		name string
 		err  error
 	}{
 		{name: "healthy bridge"},
-		{name: "missing bridge", err: client.ErrNotFound},
 		{name: "OVS query failure", err: errors.New("OVS query failed")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -270,11 +270,16 @@ func TestSameBridgeStatusRequiresExistingBridge(t *testing.T) {
 			snap := statusSnapshot("config-a")
 			c.latestANCSnapshot.Store(snap)
 			c.bridgeStateInitDone = true
-			c.effectiveBridgeCfg = effectiveSecondaryOVSBridgeFromSnapshot(snap, c.secNetConfig, c.primaryOVSBridgeName)
+			var configErr error
+			c.effectiveBridgeCfg, configErr = effectiveSecondaryOVSBridgeFromSnapshot(snap, c.secNetConfig, c.primaryOVSBridgeName)
+			require.NoError(t, configErr)
 			db := &emptyBridgeDB{}
 			c.ovsBridgeClient = ovsconfig.NewOVSBridge(brNew, ovsconfig.OVSDatapathSystem, db)
 			require.NoError(t, c.syncBridge())
 			require.True(t, meta.IsStatusConditionTrue(c.GetSecondaryNetworkStatus().Conditions, "Ready"))
+			currentBridge := c.ovsBridgeClient
+			currentConfig := c.effectiveBridgeCfg
+			mockNewOVSBridge(t, ovsconfigtest.NewMockOVSBridgeClient(gomock.NewController(t)))
 
 			next := snap.DeepCopy()
 			next.AntreaNodeConfig.Generation++
@@ -297,6 +302,9 @@ func TestSameBridgeStatusRequiresExistingBridge(t *testing.T) {
 			assert.Equal(t, "ReconcileFailed", ready.Reason)
 			assert.Contains(t, ready.Message, tt.err.Error())
 			assert.Len(t, pods.setBridgeCalls, 1, "failed reconciliation must not reattach the bridge")
+			assert.Zero(t, pods.drainCalls)
+			assert.Same(t, currentBridge, c.ovsBridgeClient)
+			assert.Same(t, currentConfig, c.effectiveBridgeCfg)
 
 			db.getErr = nil
 			require.NoError(t, c.syncBridge())
@@ -309,6 +317,46 @@ func TestSameBridgeStatusRequiresExistingBridge(t *testing.T) {
 			assert.Equal(t, brNew, report.CurrentBridge)
 		})
 	}
+}
+
+func TestSameBridgeStatusRecoversMissingBridge(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	bridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	replacement := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	mockStartupSecondaryBridge(t, "")
+	mockNewOVSBridge(t, bridge)
+	bridge.EXPECT().GetBridgeName().Return(brNew).AnyTimes()
+	bridge.EXPECT().Create().Return(nil)
+	bridge.EXPECT().SetMcastSnooping(false).Return(nil)
+	bridge.EXPECT().GetPortList().Return(nil, nil)
+	c, pods := newStatusTestController(t)
+	snap := statusSnapshot("config-a")
+	c.latestANCSnapshot.Store(snap)
+	require.NoError(t, c.syncBridge())
+	require.True(t, meta.IsStatusConditionTrue(c.GetSecondaryNetworkStatus().Conditions, "Ready"))
+
+	next := snap.DeepCopy()
+	next.AntreaNodeConfig.Generation++
+	c.latestANCSnapshot.Store(next)
+	bridge.EXPECT().GetExternalIDs().Return(nil, fmt.Errorf("cached bridge lookup: %w", client.ErrNotFound))
+	mockNewOVSBridge(t, replacement)
+	replacement.EXPECT().GetBridgeName().Return(brNew).AnyTimes()
+	replacement.EXPECT().Create().Return(nil)
+	replacement.EXPECT().SetMcastSnooping(false).Return(nil)
+	replacement.EXPECT().GetPortList().Return(nil, nil)
+
+	require.NoError(t, c.syncBridge(), "the existing controller must recover the missing bridge")
+	report := c.GetSecondaryNetworkStatus()
+	require.NotNil(t, report)
+	ready := meta.FindStatusCondition(report.Conditions, "Ready")
+	require.NotNil(t, ready)
+	assert.Equal(t, next.AntreaNodeConfig.Generation, ready.ObservedGeneration)
+	assert.Equal(t, metav1.ConditionTrue, ready.Status)
+	assert.Equal(t, "Reconciled", ready.Reason)
+	assert.Equal(t, brNew, report.CurrentBridge)
+	assert.Same(t, replacement, c.ovsBridgeClient)
+	assert.Equal(t, []ovsconfig.OVSBridgeClient{nil}, pods.initializeBridgeCalls)
+	assert.Equal(t, []ovsconfig.OVSBridgeClient{bridge, replacement}, pods.setBridgeCalls)
 }
 
 func TestBridgeReconciliationQueueLifecycle(t *testing.T) {
@@ -398,6 +446,70 @@ func TestBridgeReconciliationQueueLifecycle(t *testing.T) {
 			assert.Equal(t, int64(2), ready.ObservedGeneration)
 			assert.Equal(t, metav1.ConditionTrue, ready.Status)
 			assertNoScheduledReconciliation()
+		})
+	}
+}
+
+func TestInvalidConfigurationRestoresStartupBridge(t *testing.T) {
+	bridge := ovsconfigtest.NewMockOVSBridgeClient(gomock.NewController(t))
+	mockNewOVSBridge(t, bridge)
+	mockStartupSecondaryBridge(t, brOld)
+	bridge.EXPECT().Create().Return(nil)
+	bridge.EXPECT().GetBridgeName().Return(brOld).AnyTimes()
+	c, pods := newStatusTestController(t)
+	snap := statusSnapshot("config-a")
+	snap.AntreaNodeConfig.Spec.SecondaryNetwork.OVSBridges[0].BridgeName = primaryOVSBridge
+	c.latestANCSnapshot.Store(snap)
+	err := c.syncBridge()
+	require.ErrorContains(t, err, "conflicts with primary OVS bridge")
+	assert.True(t, c.bridgeStateInitDone)
+	assert.Equal(t, []ovsconfig.OVSBridgeClient{bridge}, pods.initializeBridgeCalls)
+	assert.Same(t, bridge, c.ovsBridgeClient)
+	assert.Zero(t, pods.drainCalls)
+	report := c.GetSecondaryNetworkStatus()
+	require.NotNil(t, report)
+	ready := meta.FindStatusCondition(report.Conditions, "Ready")
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, "ReconcileFailed", ready.Reason)
+	assert.Contains(t, ready.Message, "conflicts with primary OVS bridge")
+}
+
+func TestSameTargetReconciliationRetainsStatus(t *testing.T) {
+	for _, previouslyReady := range []bool{true, false} {
+		t.Run(fmt.Sprintf("previouslyReady=%t", previouslyReady), func(t *testing.T) {
+			bridge := ovsconfigtest.NewMockOVSBridgeClient(gomock.NewController(t))
+			mockNewOVSBridge(t, bridge)
+			mockStartupSecondaryBridge(t, "")
+			bridge.EXPECT().GetBridgeName().Return(brNew).AnyTimes()
+			bridge.EXPECT().Create().Return(nil)
+			bridge.EXPECT().SetMcastSnooping(false).Return(nil)
+			bridge.EXPECT().GetPortList().Return(nil, nil).Times(2)
+			c, _ := newStatusTestController(t)
+			snap := statusSnapshot("config-a")
+			c.latestANCSnapshot.Store(snap)
+			require.NoError(t, c.syncBridge())
+			if !previouslyReady {
+				bridge.EXPECT().GetExternalIDs().Return(nil, errors.New("transient OVS error"))
+				require.Error(t, c.syncBridge())
+			}
+			previous := c.GetSecondaryNetworkStatus()
+			<-c.SecondaryNetworkStatusUpdates()
+			bridge.EXPECT().GetExternalIDs().DoAndReturn(func() (map[string]string, error) {
+				assert.Equal(t, previous, c.GetSecondaryNetworkStatus(), "same-target retry must retain its result")
+				select {
+				case <-c.SecondaryNetworkStatusUpdates():
+					t.Error("same-target retry signaled an unavailable result")
+				default:
+				}
+				return nil, nil
+			})
+			require.NoError(t, c.syncBridge())
+			if previouslyReady {
+				assert.Equal(t, previous, c.GetSecondaryNetworkStatus())
+			} else {
+				assert.True(t, meta.IsStatusConditionTrue(c.GetSecondaryNetworkStatus().Conditions, "Ready"))
+			}
 		})
 	}
 }

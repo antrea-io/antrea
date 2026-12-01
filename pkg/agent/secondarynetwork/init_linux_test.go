@@ -1170,6 +1170,81 @@ func TestReconcileBridgeCleansUpPartialCreation(t *testing.T) {
 	}
 }
 
+func TestReconcileMissingBridgeRestoresHostAndRetries(t *testing.T) {
+	ctrl := mock.NewController(t)
+	oldBridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	failedReplacement := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	replacement := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	mockInterfaceByName(t)
+	mockNewOVSBridgeByName(t, map[string]ovsconfig.OVSBridgeClient{brOld: failedReplacement})
+	oldBridge.EXPECT().GetBridgeName().Return(brOld).AnyTimes()
+	oldBridge.EXPECT().GetExternalIDs().Return(nil, client.ErrNotFound).Times(3)
+
+	restoreErr := errors.New("restore failed")
+	createErr := errors.New("create failed")
+	configureErr := errors.New("multicast snooping update failed")
+	restoreAttempts := 0
+	previousRestore := restoreHostInterfaceConfigFn
+	restoreHostInterfaceConfigFn = func(bridge, iface string) error {
+		assert.Equal(t, brOld, bridge)
+		assert.Equal(t, eth1, iface)
+		restoreAttempts++
+		if restoreAttempts == 1 {
+			return restoreErr
+		}
+		return nil
+	}
+	t.Cleanup(func() { restoreHostInterfaceConfigFn = previousRestore })
+	failedReplacement.EXPECT().Create().DoAndReturn(func() error {
+		assert.Equal(t, 2, restoreAttempts, "restore the renamed kernel uplink before creating the bridge")
+		return createErr
+	})
+
+	previous := bridgeConfig(brOld, eth1)
+	previous.EnableMulticastSnooping = true
+	desired := bridgeConfig(brOld, eth2, eth3)
+	desired.EnableMulticastSnooping = true
+	vlans := []string{"100-120"}
+	desired.PhysicalInterfaces[0].AllowedVLANs = vlans
+	pods := &fakePodController{drainPending: true}
+	c := newTestSecondaryNetworkController(previous, desired, pods)
+	c.ovsBridgeClient = oldBridge
+	for _, wantErr := range []error{restoreErr, createErr} {
+		require.ErrorIs(t, c.reconcileBridge(desired), wantErr)
+		assert.Same(t, oldBridge, c.ovsBridgeClient)
+		assert.Same(t, previous, c.effectiveBridgeCfg)
+		assert.Empty(t, pods.setBridgeCalls)
+	}
+
+	mockNewOVSBridgeByName(t, map[string]ovsconfig.OVSBridgeClient{brOld: replacement})
+	replacement.EXPECT().Create().DoAndReturn(func() error {
+		assert.Equal(t, 3, restoreAttempts)
+		return nil
+	})
+	replacement.EXPECT().SetMcastSnooping(true).Return(configureErr)
+	require.ErrorIs(t, c.reconcileBridge(desired), configureErr)
+	assert.Same(t, replacement, c.ovsBridgeClient)
+	assert.Nil(t, c.effectiveBridgeCfg)
+	assert.Empty(t, pods.setBridgeCalls)
+
+	uplinkIDs := map[string]string{interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink}
+	mock.InOrder(
+		replacement.EXPECT().GetBridgeName().Return(brOld),
+		replacement.EXPECT().GetExternalIDs().Return(nil, nil),
+		replacement.EXPECT().SetMcastSnooping(true).Return(nil),
+		replacement.EXPECT().GetPortList().Return(nil, nil),
+		replacement.EXPECT().GetOFPort(eth2).Return(int32(0), client.ErrNotFound),
+		replacement.EXPECT().CreateTrunkPort(eth2, int32(0), vlans, uplinkIDs).Return("uuid-eth2", nil),
+		replacement.EXPECT().GetOFPort(eth3).Return(int32(0), client.ErrNotFound),
+		replacement.EXPECT().CreateUplinkPort(eth3, int32(0), uplinkIDs).Return("uuid-eth3", nil),
+	)
+	require.NoError(t, c.reconcileBridge(desired))
+	assert.Equal(t, 3, pods.drainCalls)
+	assert.Equal(t, []ovsconfig.OVSBridgeClient{replacement}, pods.setBridgeCalls)
+	assert.Same(t, desired, c.effectiveBridgeCfg)
+	assert.Same(t, replacement, c.ovsBridgeClient)
+}
+
 func TestSyncBridgeRetriesStartupBridgeInitialization(t *testing.T) {
 	ctrl := mock.NewController(t)
 	bridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)

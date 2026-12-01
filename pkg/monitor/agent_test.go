@@ -18,7 +18,9 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"os"
+	stdruntime "runtime"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -170,7 +172,7 @@ func newAgentMonitor(crdClient *fakeclientset.Clientset, t *testing.T) *agentMon
 
 	querier := querier.NewAgentQuerier(nodeConfig, nil, interfaceStore, client, ofClient, ovsBridgeClient, nil, networkPolicyInfoQuerier, 10349, "", nil, nil, nil)
 
-	return NewAgentMonitor(crdClient, querier, fakeCertData)
+	return NewAgentMonitor(crdClient, querier, fakeCertData, nil, nil)
 }
 
 type testSecondaryNetworkProvider struct {
@@ -213,15 +215,11 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 	require.NoError(t, err)
 
 	for _, tt := range []struct {
-		name        string
-		enabled     bool
-		nilProvider bool
-		windows     bool
-		report      *v1beta1.SecondaryNetworkStatus
+		name    string
+		enabled bool
+		report  *v1beta1.SecondaryNetworkStatus
 	}{
 		{name: "feature disabled"},
-		{name: "disabled ignores provider", report: readySecondaryNetworkReport()},
-		{name: "enabled nil provider", enabled: true, nilProvider: true},
 		{name: "enabled nil report", enabled: true},
 		{name: "missing feature", enabled: true, report: &v1beta1.SecondaryNetworkStatus{ConfigSource: v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig}},
 		{name: "nil conditions", enabled: true, report: &v1beta1.SecondaryNetworkStatus{}},
@@ -231,7 +229,6 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 			CurrentBridge: "br-unconfirmed",
 			Conditions:    []metav1.Condition{{Type: "Other", Status: metav1.ConditionTrue, ObservedGeneration: 9}},
 		}},
-		{name: "Windows with disabled features", nilProvider: true, windows: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			previous := readySecondaryNetworkReport()
@@ -240,16 +237,10 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 			monitor := newAgentMonitor(client, t)
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			node := &corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: old.Name, UID: "node-uid"}}
-			if tt.windows {
-				node.Labels = map[string]string{corev1.LabelOSStable: "windows"}
-			}
 			require.NoError(t, indexer.Add(node))
 			monitor.querier = &testSecondaryNetworkQuerier{AgentQuerier: monitor.querier, nodeLister: corelisters.NewNodeLister(indexer)}
-			if !tt.nilProvider {
-				monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: tt.report}
-			}
 			if tt.enabled {
-				monitor.SetSecondaryNetworkStatusProvider(monitor.secondaryNetworkStatusProvider)
+				monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: tt.report}
 			}
 			original := tt.report.DeepCopy()
 			monitor.syncAgentCRD(context.Background())
@@ -260,7 +251,7 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 			require.Len(t, report.Conditions, 1)
 			ready := report.Conditions[0]
 			wantStatus, wantReason := metav1.ConditionUnknown, "ConfigurationUnavailable"
-			if tt.windows {
+			if stdruntime.GOOS == "windows" {
 				wantStatus, wantReason = metav1.ConditionFalse, "UnsupportedNode"
 			} else if !tt.enabled {
 				wantStatus, wantReason = metav1.ConditionFalse, "FeatureDisabled"
@@ -268,7 +259,7 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 			assert.Equal(t, string(v1beta1.SecondaryNetworkConditionReady), ready.Type)
 			assert.Equal(t, wantStatus, ready.Status)
 			assert.Equal(t, wantReason, ready.Reason)
-			if tt.windows {
+			if stdruntime.GOOS == "windows" {
 				assert.Equal(t, "Secondary network configuration is not supported on Windows Nodes", ready.Message)
 			}
 			assert.Zero(t, ready.ObservedGeneration)
@@ -315,12 +306,18 @@ func TestSyncAgentSecondaryNetworkStatusNodeIdentity(t *testing.T) {
 			monitor := newAgentMonitor(client, t)
 			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
 			monitor.querier = &testSecondaryNetworkQuerier{AgentQuerier: monitor.querier, nodeLister: corelisters.NewNodeLister(indexer)}
-			monitor.SetSecondaryNetworkStatusProvider(nil)
-			monitor.syncAgentCRD(context.Background())
-			assert.Nil(t, monitor.agentCRD, "A failed Node lookup must not publish a new report")
-			for _, action := range client.Actions() {
-				assert.NotEqual(t, "update", action.GetVerb())
+			monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{}
+			require.True(t, monitor.syncAgentCRD(context.Background()))
+			require.NotNil(t, monitor.agentCRD)
+			require.NotNil(t, monitor.agentCRD.SecondaryNetwork)
+			wantStatus := metav1.ConditionUnknown
+			if stdruntime.GOOS == "windows" {
+				wantStatus = metav1.ConditionFalse
 			}
+			assert.Equal(t, wantStatus, monitor.agentCRD.SecondaryNetwork.Conditions[0].Status)
+			require.NotEmpty(t, monitor.agentCRD.AgentConditions)
+			assert.False(t, monitor.agentCRD.AgentConditions[0].LastHeartbeatTime.IsZero())
+			assert.EqualValues(t, "node-uid", monitor.agentCRD.NodeRef.UID)
 			require.NoError(t, indexer.Add(&corev1.Node{ObjectMeta: metav1.ObjectMeta{Name: old.Name, UID: "node-uid"}}))
 			monitor.syncAgentCRD(context.Background())
 			current, err := client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), old.Name, metav1.GetOptions{})
@@ -328,9 +325,31 @@ func TestSyncAgentSecondaryNetworkStatusNodeIdentity(t *testing.T) {
 			report := current.SecondaryNetwork
 			require.NotNil(t, report)
 			assert.EqualValues(t, "node-uid", current.NodeRef.UID)
-			assert.Equal(t, metav1.ConditionUnknown, report.Conditions[0].Status)
+			assert.Equal(t, wantStatus, report.Conditions[0].Status)
 		})
 	}
+}
+
+func TestNodeLookupFailurePreservesFeatureTransitionTime(t *testing.T) {
+	requireSecondaryNetworkSupport(t)
+	previous := readySecondaryNetworkReport()
+	previous.ConfigSource = v1beta1.SecondaryNetworkConfigSourceAgentConfig
+	previous.Conditions[0].ObservedGeneration = 0
+	previous.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
+	info := &v1beta1.AntreaAgentInfo{
+		ObjectMeta:       metav1.ObjectMeta{Name: "testAgentCRD"},
+		SecondaryNetwork: previous,
+	}
+	monitor := newAgentMonitor(fakeclientset.NewSimpleClientset(info), t)
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+	monitor.querier = &testSecondaryNetworkQuerier{AgentQuerier: monitor.querier, nodeLister: corelisters.NewNodeLister(indexer)}
+	result := previous.DeepCopy()
+	result.Conditions[0].LastTransitionTime = metav1.Now()
+	monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: result}
+	require.True(t, monitor.syncAgentCRD(context.Background()))
+	require.NotNil(t, monitor.agentCRD.SecondaryNetwork)
+	assert.Equal(t, previous.Conditions[0].LastTransitionTime,
+		monitor.agentCRD.SecondaryNetwork.Conditions[0].LastTransitionTime)
 }
 
 func TestAgentMonitorRetriesFailedPublication(t *testing.T) {
@@ -356,6 +375,7 @@ func TestAgentMonitorRetriesFailedPublication(t *testing.T) {
 }
 
 func TestPublishCurrentSecondaryNetworkReport(t *testing.T) {
+	requireSecondaryNetworkSupport(t)
 	info := &v1beta1.AntreaAgentInfo{ObjectMeta: metav1.ObjectMeta{Name: "testAgentCRD"}}
 	client := fakeclientset.NewSimpleClientset(info)
 	monitor := newAgentMonitor(client, t)
@@ -367,8 +387,8 @@ func TestPublishCurrentSecondaryNetworkReport(t *testing.T) {
 	desired.Conditions[0].Reason = "BridgeInUse"
 	original := desired.DeepCopy()
 	provider := &testSecondaryNetworkProvider{report: desired}
-	monitor.SetSecondaryNetworkStatusProvider(provider)
-	monitor.SetAntreaNodeConfigSnapshotProvider(&testANCProvider{snapshot: currentANCSnapshot()})
+	monitor.secondaryNetworkStatusProvider = provider
+	monitor.antreaNodeConfigSnapshotProvider = &testANCProvider{snapshot: currentANCSnapshot()}
 	monitor.syncAgentCRD(context.Background())
 	current, err := client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), info.Name, metav1.GetOptions{})
 	require.NoError(t, err)
@@ -419,6 +439,7 @@ func TestPublishCurrentSecondaryNetworkReport(t *testing.T) {
 }
 
 func TestSecondaryNetworkTransitionTimeMonotonicAndPreservedOnRestart(t *testing.T) {
+	requireSecondaryNetworkSupport(t)
 	ctx := context.Background()
 	t0 := metav1.NewTime(time.Now().Add(-5 * time.Minute))
 	info := &v1beta1.AntreaAgentInfo{
@@ -450,8 +471,8 @@ func TestSecondaryNetworkTransitionTimeMonotonicAndPreservedOnRestart(t *testing
 	report1.Conditions[0].ObservedGeneration = 1
 	report1.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-2 * time.Minute))
 	feature := &testSecondaryNetworkProvider{report: report1}
-	monitor.SetAntreaNodeConfigSnapshotProvider(target)
-	monitor.SetSecondaryNetworkStatusProvider(feature)
+	monitor.antreaNodeConfigSnapshotProvider = target
+	monitor.secondaryNetworkStatusProvider = feature
 
 	monitor.syncAgentCRD(ctx)
 	published, err := client.CrdV1beta1().AntreaAgentInfos().Get(ctx, info.Name, metav1.GetOptions{})
@@ -501,13 +522,79 @@ func TestSecondaryNetworkReportWithoutNodeIdentity(t *testing.T) {
 			monitor.syncAgentCRD(context.Background())
 			current, err := client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), info.Name, metav1.GetOptions{})
 			require.NoError(t, err)
-			assert.Nil(t, current.SecondaryNetwork)
-			desired := &v1beta1.SecondaryNetworkStatus{ConfigSource: v1beta1.SecondaryNetworkConfigSourceAgentConfig}
-			monitor.SetSecondaryNetworkStatusProvider(&testSecondaryNetworkProvider{report: desired})
+			if nodeType == config.K8sNode {
+				require.NotNil(t, current.SecondaryNetwork)
+				wantReason := "FeatureDisabled"
+				if stdruntime.GOOS == "windows" {
+					wantReason = "UnsupportedNode"
+				}
+				assert.Equal(t, wantReason, current.SecondaryNetwork.Conditions[0].Reason)
+			} else {
+				assert.Nil(t, current.SecondaryNetwork)
+			}
+			desired := readySecondaryNetworkReport()
+			desired.ConfigSource = v1beta1.SecondaryNetworkConfigSourceAgentConfig
+			desired.Conditions[0].ObservedGeneration = 0
+			monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: desired}
 			monitor.syncAgentCRD(context.Background())
 			current, err = client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), info.Name, metav1.GetOptions{})
 			require.NoError(t, err)
-			assert.Equal(t, desired, current.SecondaryNetwork)
+			if nodeType == config.K8sNode && stdruntime.GOOS == "windows" {
+				assert.Equal(t, "UnsupportedNode", current.SecondaryNetwork.Conditions[0].Reason)
+			} else {
+				assert.Equal(t, desired, current.SecondaryNetwork)
+			}
 		})
+	}
+}
+
+func TestSecondaryNetworkFallbackWithoutNodeCache(t *testing.T) {
+	requireSecondaryNetworkSupport(t)
+	for _, enabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("enabled=%t", enabled), func(t *testing.T) {
+			status, reason := metav1.ConditionFalse, "FeatureDisabled"
+			if enabled {
+				status, reason = metav1.ConditionUnknown, "ConfigurationUnavailable"
+			}
+			t0 := metav1.NewTime(time.Now().Add(-time.Hour))
+			previous := &v1beta1.SecondaryNetworkStatus{Conditions: []metav1.Condition{{
+				Type: "Ready", Status: status, Reason: reason, LastTransitionTime: t0,
+			}}}
+			info := &v1beta1.AntreaAgentInfo{ObjectMeta: metav1.ObjectMeta{Name: "testAgentCRD"}, SecondaryNetwork: previous}
+			monitor := newAgentMonitor(fakeclientset.NewSimpleClientset(info), t)
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			monitor.querier = &testSecondaryNetworkQuerier{AgentQuerier: monitor.querier, nodeLister: corelisters.NewNodeLister(indexer)}
+			provider := &testSecondaryNetworkProvider{}
+			if enabled {
+				monitor.secondaryNetworkStatusProvider = provider
+			}
+			monitor.antreaNodeConfigSnapshotProvider = &testANCProvider{snapshot: currentANCSnapshot()}
+			for range 2 {
+				require.True(t, monitor.syncAgentCRD(context.Background()))
+				require.NotNil(t, monitor.agentCRD.SecondaryNetwork)
+				ready := meta.FindStatusCondition(monitor.agentCRD.SecondaryNetwork.Conditions, "Ready")
+				require.NotNil(t, ready)
+				assert.Equal(t, status, ready.Status)
+				assert.Equal(t, reason, ready.Reason)
+				assert.Equal(t, t0, ready.LastTransitionTime)
+				common := meta.FindStatusCondition(monitor.agentCRD.AntreaNodeConfig.Conditions, "Ready")
+				assert.Equal(t, status, common.Status)
+			}
+			if enabled {
+				provider.report = readySecondaryNetworkReport()
+				provider.report.Conditions[0].LastTransitionTime = t0
+				require.True(t, monitor.syncAgentCRD(context.Background()))
+				ready := meta.FindStatusCondition(monitor.agentCRD.SecondaryNetwork.Conditions, "Ready")
+				assert.Equal(t, metav1.ConditionTrue, ready.Status)
+				assert.True(t, ready.LastTransitionTime.After(t0.Time))
+			}
+		})
+	}
+}
+
+func requireSecondaryNetworkSupport(t *testing.T) {
+	t.Helper()
+	if stdruntime.GOOS == "windows" {
+		t.Skip("SecondaryNetwork reconciliation is not supported on Windows")
 	}
 }

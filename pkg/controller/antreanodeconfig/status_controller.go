@@ -251,20 +251,29 @@ func (c *StatusController) syncStatus(ctx context.Context, name string) error {
 	if err != nil {
 		return err
 	}
-	infos, err := c.infoLister.List(labels.Everything())
-	if err != nil {
-		return err
-	}
-	agentInfos := make(map[string]*crdv1beta1.AntreaAgentInfo, len(infos))
-	for _, info := range infos {
-		agentInfos[info.Name] = info
-	}
 	if c.selected == nil || c.cachedVersion != version {
 		configs, err := c.ancLister.List(labels.Everything())
 		if err != nil {
 			return err
 		}
 		c.selected, c.cachedVersion = nodeconfigutil.SelectConfigs(nodes, configs), version
+	}
+	// AgentInfo is indexed by Node name. Only selected Nodes contribute reports
+	// to this configuration, so avoid listing every AgentInfo for each sync.
+	agentInfos := make(map[string]*crdv1beta1.AntreaAgentInfo)
+	for _, node := range nodes {
+		selected := c.selected[node.UID]
+		if selected == nil || selected.UID != cfg.UID {
+			continue
+		}
+		info, err := c.infoLister.Get(node.Name)
+		if apierrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		agentInfos[node.Name] = info
 	}
 	status := calculateStatus(cfg, c.selected, nodes, agentInfos, time.Now())
 	if reflect.DeepEqual(cfg.Status, status) {

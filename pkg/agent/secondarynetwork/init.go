@@ -69,7 +69,7 @@ type Controller struct {
 
 	// effectiveBridgeCfg is nil until the current bridge has been reconciled
 	// successfully. A non-nil client with a nil config represents a bridge
-	// discovered at Agent startup whose desired configuration is still pending.
+	// whose desired configuration is still pending.
 	// A non-nil config always requires a non-nil client.
 	effectiveBridgeCfg *agenttypes.OVSBridgeConfig                  //nolint:unused // Used by Linux-only secondary bridge reconciliation.
 	queue              workqueue.TypedRateLimitingInterface[string] //nolint:unused // Used by Linux-only secondary bridge reconciliation.

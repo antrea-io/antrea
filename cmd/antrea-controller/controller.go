@@ -42,6 +42,7 @@ import (
 
 	mcinformers "antrea.io/antrea/v2/multicluster/pkg/client/informers/externalversions"
 	"antrea.io/antrea/v2/pkg/apis"
+	crdv1beta1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 	"antrea.io/antrea/v2/pkg/apiserver"
 	"antrea.io/antrea/v2/pkg/apiserver/certificate"
 	"antrea.io/antrea/v2/pkg/apiserver/openapi"
@@ -221,6 +222,9 @@ func run(o *Options) error {
 	if features.DefaultFeatureGate.Enabled(features.AntreaNodeConfig) {
 		antreaNodeConfigInformer := crdInformerFactory.Crd().V1alpha1().AntreaNodeConfigs()
 		antreaAgentInfoInformer := crdInformerFactory.Crd().V1beta1().AntreaAgentInfos()
+		if err := antreaAgentInfoInformer.Informer().SetTransform(trimAgentInfo); err != nil {
+			return fmt.Errorf("failed to set AntreaAgentInfo transform: %w", err)
+		}
 		nodeConfigStatusController = antreanodeconfig.NewStatusController(crdClient,
 			antreaNodeConfigInformer, antreaAgentInfoInformer, nodeInformer)
 	}
@@ -590,4 +594,22 @@ func createAPIServerConfig(kubeconfig string,
 		antreaIPAMController,
 		bundleCollectionStore,
 		traceflowController), nil
+}
+
+// trimAgentInfo retains only fields read by the AntreaNodeConfig StatusController.
+// This informer is not used to update AntreaAgentInfos.
+func trimAgentInfo(obj interface{}) (interface{}, error) {
+	info, ok := obj.(*crdv1beta1.AntreaAgentInfo)
+	if !ok {
+		return obj, nil
+	}
+	trimmed := &crdv1beta1.AntreaAgentInfo{
+		TypeMeta:         info.TypeMeta,
+		ObjectMeta:       info.ObjectMeta,
+		NodeRef:          info.NodeRef,
+		AgentConditions:  info.AgentConditions,
+		AntreaNodeConfig: info.AntreaNodeConfig,
+	}
+	trimmed.ManagedFields = nil
+	return trimmed, nil
 }

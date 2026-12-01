@@ -17,6 +17,7 @@ package monitor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -465,16 +466,95 @@ func TestDeleteAgentCRDPreservesConcurrentStatusPublication(t *testing.T) {
 }
 
 func TestDeleteStaleAgentCRDsRequeuesOnError(t *testing.T) {
-	report := &v1beta1.AntreaAgentInfo{
-		ObjectMeta: metav1.ObjectMeta{Name: "stale-node", UID: "report1", ResourceVersion: "10"},
+	for _, externalNodeEnabled := range []bool{false, true} {
+		for _, conflict := range []bool{false, true} {
+			t.Run(fmt.Sprintf("externalNode=%t/conflict=%t", externalNodeEnabled, conflict), func(t *testing.T) {
+				report := &v1beta1.AntreaAgentInfo{
+					ObjectMeta:       metav1.ObjectMeta{Name: "stale-node", UID: "report1", ResourceVersion: "10"},
+					SecondaryNetwork: &v1beta1.SecondaryNetworkStatus{},
+				}
+				controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+				controller.controllerMonitor.externalNodeEnabled = externalNodeEnabled
+				failed := false
+				if conflict {
+					controller.crdClient.PrependReactor("delete", "antreaagentinfos", func(cgtesting.Action) (bool, runtime.Object, error) {
+						if failed {
+							return false, nil, nil
+						}
+						failed = true
+						return true, nil, errortesting.NewConflict(v1beta1.Resource("antreaagentinfos"), report.Name,
+							errors.New("heartbeat changed resourceVersion"))
+					})
+				} else {
+					controller.client.PrependReactor("get", "nodes", func(cgtesting.Action) (bool, runtime.Object, error) {
+						if failed {
+							return false, nil, nil
+						}
+						failed = true
+						return true, nil, errors.New("temporary Node API failure")
+					})
+				}
+				controller.controllerMonitor.deleteStaleAgentCRDs()
+				assert.True(t, failed)
+				assert.Equal(t, 1, controller.controllerMonitor.nodeQueue.NumRequeues(report.Name))
+				require.NoError(t, controller.controllerMonitor.syncNode(report.Name))
+				_, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+					context.Background(), report.Name, metav1.GetOptions{})
+				assert.True(t, errortesting.IsNotFound(err))
+			})
+		}
 	}
+}
+
+func TestStaleAgentRetryPreservesExternalNode(t *testing.T) {
+	report := &v1beta1.AntreaAgentInfo{ObjectMeta: metav1.ObjectMeta{Name: "external-node"}}
 	controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
-	controller.controllerMonitor.externalNodeEnabled = false
-	controller.crdClient.PrependReactor("delete", "antreaagentinfos", func(cgtesting.Action) (bool, runtime.Object, error) {
-		return true, nil, errors.New("temporary conflict")
-	})
-	controller.controllerMonitor.deleteStaleAgentCRDs()
-	assert.Equal(t, 1, controller.controllerMonitor.nodeQueue.NumRequeues(report.Name))
+	require.NoError(t, controller.crdInformerFactory.Crd().V1alpha1().ExternalNodes().Informer().GetIndexer().Add(
+		&v1alpha1.ExternalNode{ObjectMeta: metav1.ObjectMeta{Name: report.Name, Namespace: "ns1"}}))
+	require.NoError(t, controller.controllerMonitor.syncNode(report.Name))
+	_, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+		context.Background(), report.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+}
+
+func TestStaleAgentRetryConvergesAfterExternalNodeCreation(t *testing.T) {
+	for _, removeOwner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removeOwner=%t", removeOwner), func(t *testing.T) {
+			report := &v1beta1.AntreaAgentInfo{
+				ObjectMeta:       metav1.ObjectMeta{Name: "external-node", UID: "report1", ResourceVersion: "10"},
+				SecondaryNetwork: &v1beta1.SecondaryNetworkStatus{},
+			}
+			controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+			monitor := controller.controllerMonitor
+			externalNode := &v1alpha1.ExternalNode{
+				ObjectMeta: metav1.ObjectMeta{Name: report.Name, Namespace: "ns1"},
+			}
+			controller.client.PrependReactor("get", "nodes", func(cgtesting.Action) (bool, runtime.Object, error) {
+				// The stale retry has already observed no cached owner. The ExternalNode
+				// arrives and its worker sees the old report before deletion proceeds.
+				require.NoError(t, monitor.externalNodeInformer.Informer().GetIndexer().Add(externalNode))
+				require.NoError(t, monitor.syncExternalNode("ns1/"+report.Name))
+				return true, nil, errortesting.NewNotFound(v1.Resource("nodes"), report.Name)
+			})
+			monitor.nodeQueue.Add(report.Name)
+			require.True(t, monitor.processNextNodeWorkItem())
+			_, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+				context.Background(), report.Name, metav1.GetOptions{})
+			require.True(t, errortesting.IsNotFound(err), "Only the ExternalNode worker may recreate its report")
+			require.Equal(t, 1, monitor.externalNodeQueue.Len(), "Cleanup must requeue the new owner")
+			if removeOwner {
+				require.NoError(t, monitor.externalNodeInformer.Informer().GetIndexer().Delete(externalNode))
+			}
+			require.True(t, monitor.processNextExternalNodeWorkItem())
+			_, err = controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+				context.Background(), report.Name, metav1.GetOptions{})
+			if removeOwner {
+				assert.True(t, errortesting.IsNotFound(err), "A deleted owner must not leave an orphan report")
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
 
 func TestCreateAgentCRD(t *testing.T) {
