@@ -25,6 +25,7 @@ import (
 
 	netdefclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	"github.com/ovn-kubernetes/libovsdb/client"
+	"github.com/vishvananda/netlink"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -59,6 +60,7 @@ var (
 
 	// Funcs which will be overridden with mock funcs in tests.
 	interfaceByNameFn               = net.InterfaceByName
+	interfaceExistsFn               = hostInterfaceExists
 	interfaceRenameMarkerFn         = util.HasHostInterfaceRenameMarker
 	renameInterfaceFn               = util.RenameInterface
 	removeInterfaceAltNameFn        = util.RemoveInterfaceAltName
@@ -71,6 +73,22 @@ var (
 	// legacy desired secondary bridge. Overridden in tests.
 	findStartupSecondaryBridgeFn = findStartupSecondaryBridge
 )
+
+func hostInterfaceExists(name string) (bool, error) {
+	_, err := netlink.LinkByName(name)
+	if err != nil {
+		if isNetlinkLinkNotFoundError(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func isNetlinkLinkNotFoundError(err error) bool {
+	var linkNotFoundErr netlink.LinkNotFoundError
+	return errors.As(err, &linkNotFoundErr)
+}
 
 // effectiveOVSBridge returns the desired OVS bridge for this node. When AntreaNodeConfig
 // drives the bridge, only snapshots delivered on the notify channel are used.

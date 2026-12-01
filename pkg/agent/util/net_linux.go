@@ -58,33 +58,11 @@ const HostInterfaceRenameAlias = "antrea-host-interface-rename"
 
 const (
 	hostInterfaceRenameAliasPrefix = HostInterfaceRenameAlias + ":v1:"
-	// hostInterfaceRenameAltName is reserved for Antrea's long-alias rename marker.
-	// Its presence is treated as Antrea-managed so retries after interruption are idempotent.
-	hostInterfaceRenameAltName       = "antrea-rename-marker"
-	legacyHostInterfaceRenameAltName = "antrea-host-rename-marker"
-	maxLinuxInterfaceAliasLength     = 255
+	maxLinuxInterfaceAliasLength   = 255
 )
 
-func isHostInterfaceRenameAltName(name string) bool {
-	return name == hostInterfaceRenameAltName || name == legacyHostInterfaceRenameAltName
-}
-
-// GetInterfaceAlias returns the Linux alias for the named interface.
-func GetInterfaceAlias(name string) (string, error) {
-	link, err := netlinkUtil.LinkByName(name)
-	if err != nil {
-		return "", err
-	}
-	return link.Attrs().Alias, nil
-}
-
-// SetInterfaceAlias sets the Linux alias for the named interface.
-func SetInterfaceAlias(name, alias string) error {
-	link, err := netlinkUtil.LinkByName(name)
-	if err != nil {
-		return err
-	}
-	return netlinkUtil.LinkSetAlias(link, alias)
+func hostInterfaceRenameAltName(ifindex int) string {
+	return fmt.Sprintf("antrea-rename-%x", ifindex)
 }
 
 // IsHostInterfaceRenameAlias reports whether alias contains Antrea's interface
@@ -107,8 +85,9 @@ func HasHostInterfaceRenameMarker(name string) (bool, error) {
 	if IsHostInterfaceRenameAlias(link.Attrs().Alias) {
 		return true, nil
 	}
+	markerAltName := hostInterfaceRenameAltName(link.Attrs().Index)
 	for _, altName := range link.Attrs().AltNames {
-		if isHostInterfaceRenameAltName(altName) {
+		if altName == markerAltName {
 			return true, nil
 		}
 	}
@@ -145,8 +124,9 @@ func setHostInterfaceRenameMarker(name string) error {
 	if IsHostInterfaceRenameAlias(link.Attrs().Alias) {
 		return nil
 	}
+	markerAltName := hostInterfaceRenameAltName(link.Attrs().Index)
 	for _, altName := range link.Attrs().AltNames {
-		if isHostInterfaceRenameAltName(altName) {
+		if altName == markerAltName {
 			return nil
 		}
 	}
@@ -158,7 +138,15 @@ func setHostInterfaceRenameMarker(name string) error {
 	if len(markedAlias) <= maxLinuxInterfaceAliasLength {
 		return netlinkUtil.LinkSetAlias(link, markedAlias)
 	}
-	return netlinkUtil.LinkAddAltName(link, hostInterfaceRenameAltName)
+	if err := netlinkUtil.LinkAddAltName(link, markerAltName); err != nil {
+		// A long administrator alias cannot be encoded into the rename marker. Do
+		// not make otherwise valid interface setup depend on kernel altname support
+		// or on the derived marker name being available; recovery will simply skip
+		// this interface if setup is interrupted before the OVS uplink is created.
+		klog.InfoS("Unable to set rename marker for interface with long alias; continuing without recovery marker",
+			"interface", name, "err", err)
+	}
+	return nil
 }
 
 // ClearHostInterfaceRenameAlias clears the rename marker if Antrea still owns it.
@@ -176,8 +164,9 @@ func ClearHostInterfaceRenameAlias(name string) error {
 	if marked {
 		return netlinkUtil.LinkSetAlias(link, originalAlias)
 	}
+	markerAltName := hostInterfaceRenameAltName(link.Attrs().Index)
 	for _, altName := range link.Attrs().AltNames {
-		if isHostInterfaceRenameAltName(altName) {
+		if altName == markerAltName {
 			return netlinkUtil.LinkDelAltName(link, altName)
 		}
 	}
@@ -583,14 +572,8 @@ func PrepareHostInterfaceConnection(
 	if err != nil {
 		return "", false, err
 	}
-	alias, err := GetInterfaceAlias(ifaceName)
-	if err != nil {
-		return "", false, fmt.Errorf("failed to get alias of interface %s: %w", ifaceName, err)
-	}
-	if !IsHostInterfaceRenameAlias(alias) {
-		if err = setHostInterfaceRenameMarker(ifaceName); err != nil {
-			return "", false, fmt.Errorf("failed to mark interface %s for rename: %w", ifaceName, err)
-		}
+	if err = setHostInterfaceRenameMarker(ifaceName); err != nil {
+		return "", false, fmt.Errorf("failed to mark interface %s for rename: %w", ifaceName, err)
 	}
 
 	if err = RenameInterface(ifaceName, bridgedName); err != nil {

@@ -20,7 +20,6 @@ package secondarynetwork
 import (
 	"errors"
 	"fmt"
-	"net"
 
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"k8s.io/apimachinery/pkg/util/sets"
@@ -247,6 +246,12 @@ func updatePhysicalInterfaces(client ovsconfig.OVSBridgeClient, desired *agentty
 			port.ExternalIDs[interfacestore.AntreaInterfaceTypeKey] == interfacestore.AntreaUplink {
 			marked, err := interfaceRenameMarkerFn(pi.Name)
 			if err != nil {
+				if isNetlinkLinkNotFoundError(err) {
+					// The OVS port can outlive a hot-unplugged interface. It has no
+					// marker to clean up, so leave it alone and continue reconciling
+					// other interfaces.
+					continue
+				}
 				return fmt.Errorf("failed to get alias of existing uplink interface %s: %w", pi.Name, err)
 			}
 			if marked {
@@ -331,6 +336,9 @@ func prepareBridgePhysicalInterfaces(
 	desired *agenttypes.OVSBridgeConfig,
 	existingPorts map[string]ovsconfig.OVSPortData,
 ) ([]agenttypes.PhysicalInterfaceConfig, error) {
+	// Stale rename recovery is limited to the existing single-interface setup
+	// path. If configuration changes or the bridge is removed before OVS state
+	// can identify the host connection, the renamed interface may remain marked.
 	if len(desired.PhysicalInterfaces) == 1 {
 		iface := desired.PhysicalInterfaces[0]
 		bridgedName := util.GenerateUplinkInterfaceName(iface.Name)
@@ -338,8 +346,16 @@ func prepareBridgePhysicalInterfaces(
 		// kernel interface was renamed but the OVS ports were never created.
 		if _, interfacePortExists := existingPorts[iface.Name]; !interfacePortExists {
 			if _, uplinkPortExists := existingPorts[bridgedName]; !uplinkPortExists {
-				if _, err := interfaceByNameFn(iface.Name); err != nil && isInterfaceNotFoundError(err) {
-					if _, err := interfaceByNameFn(bridgedName); err == nil {
+				originalExists, err := interfaceExistsFn(iface.Name)
+				if err != nil {
+					// An unexpected lookup error does not prove that the original
+					// interface is missing, so leave recovery to a later reconcile.
+				} else if !originalExists {
+					candidateExists, err := interfaceExistsFn(bridgedName)
+					if err != nil {
+						return nil, fmt.Errorf("failed to check candidate interface %s: %w", bridgedName, err)
+					}
+					if candidateExists {
 						marked, err := interfaceRenameMarkerFn(bridgedName)
 						if err != nil {
 							return nil, fmt.Errorf("failed to get alias of candidate interface %s: %w", bridgedName, err)
@@ -422,11 +438,6 @@ func prepareBridgePhysicalInterfaces(
 	}
 
 	return desired.PhysicalInterfaces, nil
-}
-
-func isInterfaceNotFoundError(err error) bool {
-	var opErr *net.OpError
-	return errors.As(err, &opErr) && opErr.Err.Error() == "no such network interface"
 }
 
 // connectPhyInterfacesToOVSBridge connects each physical interface to the OVS
