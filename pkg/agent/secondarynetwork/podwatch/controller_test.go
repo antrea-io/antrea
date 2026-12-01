@@ -41,8 +41,12 @@ import (
 	"go.uber.org/mock/gomock"
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/informers"
+	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
+	ktesting "k8s.io/client-go/testing"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
 
 	"antrea.io/antrea/v2/pkg/agent/cniserver"
@@ -245,6 +249,230 @@ func init() {
 	}
 }
 
+func TestCleanUpStaleIPAddressesByInterface(t *testing.T) {
+	activeOwner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: "eth1",
+	}
+	staleOwner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: "eth2",
+	}
+	deletedPodOwner := &crdv1beta1.PodOwner{
+		Name: "deleted-pod", Namespace: testNamespace, ContainerID: "deleted-container", IFName: "eth1",
+	}
+	deletedPodOwner2 := &crdv1beta1.PodOwner{
+		Name: "deleted-pod", Namespace: testNamespace, ContainerID: "deleted-container", IFName: "eth2",
+	}
+	primaryOwner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID,
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "secondary-network-pool"},
+		Spec: crdv1beta1.IPPoolSpec{
+			IPRanges:   []crdv1beta1.IPRange{{Start: "10.2.2.10", End: "10.2.2.20"}},
+			SubnetInfo: crdv1beta1.SubnetInfo{Gateway: "10.2.2.1", PrefixLength: 24},
+		},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{
+			{IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: activeOwner}},
+			{IPAddress: "10.2.2.11", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: staleOwner}},
+			{IPAddress: "10.2.2.12", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: deletedPodOwner}},
+			{IPAddress: "10.2.2.13", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: primaryOwner}},
+			{IPAddress: "10.2.2.14", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: deletedPodOwner2}},
+		}},
+	}
+
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, _, _ := testPodController(ctrl)
+	localPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: testNamespace},
+		Spec:       corev1.PodSpec{NodeName: testNode},
+	}
+	kubeClient := fake.NewSimpleClientset(localPod)
+	var podGets []string
+	kubeClient.PrependReactor("get", "pods", func(action ktesting.Action) (bool, runtime.Object, error) {
+		podGets = append(podGets, action.(ktesting.GetAction).GetName())
+		return false, nil, nil
+	})
+	pc.kubeClient = kubeClient
+	pc.nodeConfig.Name = testNode
+	// The local Pod is served from the informer cache, without any API GET.
+	require.NoError(t, pc.podInformer.GetIndexer().Add(localPod))
+	activeInterface := interfacestore.NewContainerInterface(
+		"host-eth1", containerID, podName, testNamespace, "eth1", containerNetNS(containerID), nil, nil, 0)
+	pc.interfaceStore.AddInterface(activeInterface)
+
+	crdClient := fakecrd.NewSimpleClientset(pool)
+	informerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+	poolInformer := informerFactory.Crd().V1beta1().IPPools()
+	pc.ipPoolLister = poolInformer.Lister()
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+
+	// The first pass only records stale candidates: the active interface and
+	// primary network allocation are preserved, and nothing is released yet.
+	pc.cleanUpStaleIPAddresses()
+
+	// The stale eth2 allocation must be released even though eth1 uses the same
+	// container ID. Deleted Pod allocations belong to the Controller's GC.
+	mockIPAM.EXPECT().SecondaryNetworkRelease(staleOwner).Return(nil)
+	pc.cleanUpStaleIPAddresses()
+
+	// Resolving local Pods and ignoring deleted Pods must not require any GET.
+	assert.Empty(t, podGets)
+	assert.Equal(t, map[staleAllocationKey]struct{}{
+		{poolName: pool.Name, ip: "10.2.2.11", containerID: containerID, ifName: "eth2"}: {},
+	}, pc.staleIPAllocations)
+}
+
+func TestCleanUpStaleIPAddressesProtectsInFlightAllocation(t *testing.T) {
+	inFlightOwner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: "eth2",
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "secondary-network-pool"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{
+			{IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: inFlightOwner}},
+		}},
+	}
+
+	ctrl := gomock.NewController(t)
+	pc, _, _, _ := testPodController(ctrl)
+	localPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: testNamespace},
+		Spec:       corev1.PodSpec{NodeName: testNode},
+	}
+	pc.kubeClient = fake.NewSimpleClientset(localPod)
+	pc.nodeConfig.Name = testNode
+	require.NoError(t, pc.podInformer.GetIndexer().Add(localPod))
+
+	crdClient := fakecrd.NewSimpleClientset(pool)
+	informerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+	pc.ipPoolLister = informerFactory.Crd().V1beta1().IPPools().Lister()
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+
+	// First pass: the interface is not in the store yet (configuration is in
+	// flight), so the allocation is recorded as a stale candidate, not released.
+	pc.cleanUpStaleIPAddresses()
+
+	// The interface configuration completes before the next pass.
+	inFlightInterface := interfacestore.NewContainerInterface(
+		"host-eth2", containerID, podName, testNamespace, "eth2", containerNetNS(containerID), nil, nil, 0)
+	pc.interfaceStore.AddInterface(inFlightInterface)
+
+	// The allocation must never be released (no SecondaryNetworkRelease call is
+	// expected), no matter how many passes run.
+	pc.cleanUpStaleIPAddresses()
+	pc.cleanUpStaleIPAddresses()
+}
+
+func TestCleanUpStaleIPAddressesPreservesRemotePod(t *testing.T) {
+	remotePod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "remote-pod", Namespace: testNamespace},
+		Spec:       corev1.PodSpec{NodeName: "remote-node"},
+	}
+	remoteOwner := &crdv1beta1.PodOwner{
+		Name: remotePod.Name, Namespace: remotePod.Namespace, ContainerID: "remote-container", IFName: "eth1",
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "secondary-network-pool"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{
+			{
+				IPAddress: "10.2.2.10",
+				Phase:     crdv1beta1.IPAddressPhaseAllocated,
+				Owner:     crdv1beta1.IPAddressOwner{Pod: remoteOwner},
+			},
+		}},
+	}
+
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, _, _ := testPodController(ctrl)
+	pc.kubeClient = fake.NewSimpleClientset(remotePod)
+	pc.nodeConfig.Name = testNode
+
+	crdClient := fakecrd.NewSimpleClientset(pool)
+	informerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+	pc.ipPoolLister = informerFactory.Crd().V1beta1().IPPools().Lister()
+	stopCh := make(chan struct{})
+	t.Cleanup(func() { close(stopCh) })
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+
+	mockIPAM.EXPECT().SecondaryNetworkRelease(remoteOwner).Times(0)
+	// No matter how many passes run, a live Pod on another Node must keep its
+	// allocation.
+	pc.cleanUpStaleIPAddresses()
+	pc.cleanUpStaleIPAddresses()
+	assert.Empty(t, pc.kubeClient.(*fake.Clientset).Actions(), "remote Pods must not cause API requests")
+	assert.Empty(t, pc.staleIPAllocations, "remote allocations must not become local cleanup candidates")
+
+	// Preserve the ownership boundary even if the informer contains a remote Pod.
+	require.NoError(t, pc.podInformer.GetIndexer().Add(remotePod))
+	pc.cleanUpStaleIPAddresses()
+	pc.cleanUpStaleIPAddresses()
+	assert.Empty(t, pc.kubeClient.(*fake.Clientset).Actions())
+	assert.Empty(t, pc.staleIPAllocations)
+}
+
+func TestCleanUpStaleIPAddressesDuringConfiguration(t *testing.T) {
+	for _, configuredBeforeRelease := range []bool{false, true} {
+		t.Run(fmt.Sprintf("configuration completes before release=%t", configuredBeforeRelease), func(t *testing.T) {
+			pod, cniInfo := testPod(podName, containerID, podIP)
+			owner := &crdv1beta1.PodOwner{
+				Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: "eth1",
+			}
+			pool := &crdv1beta1.IPPool{
+				ObjectMeta: metav1.ObjectMeta{Name: "configuration-race-pool"},
+				Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{{
+					IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated,
+					Owner: crdv1beta1.IPAddressOwner{Pod: owner},
+				}}},
+			}
+			ctrl := gomock.NewController(t)
+			pc, mockIPAM, configurator, _ := testPodController(ctrl)
+			pc.nodeConfig.Name = testNode
+			pc.kubeClient = fake.NewSimpleClientset(pod)
+			require.NoError(t, pc.podInformer.GetIndexer().Add(pod))
+			poolInformer := crdinformers.NewSharedInformerFactory(fakecrd.NewSimpleClientset(), 0).Crd().V1beta1().IPPools()
+			require.NoError(t, poolInformer.Informer().GetIndexer().Add(pool))
+			pc.ipPoolLister = poolInformer.Lister()
+			iface := interfacestore.NewContainerInterface("host-eth1", containerID,
+				podName, testNamespace, "eth1", cniInfo.netNS, nil, nil, 0)
+			// A failed attempt can leave a candidate which is still present when
+			// configuration retries. The next pass must not release its IP.
+			pc.cleanUpStaleIPAddresses()
+			if configuredBeforeRelease {
+				// Configuration can complete after a candidate is selected. The
+				// final store check under the cleanup lock must preserve its IP.
+				pc.interfaceStore.AddInterface(iface)
+				require.NoError(t, pc.releaseStaleIPAllocation(owner))
+			} else {
+				network := &netdefv1.NetworkSelectionElement{Name: "net1", InterfaceRequest: "eth1"}
+				conf, err := validateNetworkConfig([]byte(testNetwork("net1", vlanNetworkType).Spec.Config))
+				require.NoError(t, err)
+				result := testIPAMResult("10.2.2.10/24", 0)
+				mockIPAM.EXPECT().SecondaryNetworkAllocate(owner, gomock.Any()).Return(result, nil)
+				configurator.EXPECT().ConfigureVLANSecondaryInterface(podName, testNamespace, containerID,
+					cniInfo.netNS, "eth1", interfaceDefaultMTU, result, nil).DoAndReturn(func(
+					_, _, _, _, _ string, _ int, _ *ipam.IPAMResult, _ net.HardwareAddr,
+				) error {
+					pc.cleanUpStaleIPAddresses()
+					pc.cleanUpStaleIPAddresses()
+					pc.interfaceStore.AddInterface(iface)
+					return nil
+				})
+				_, err = pc.configureSecondaryInterface(pod, network, "", cniInfo, conf, nil)
+				require.NoError(t, err)
+			}
+			// No SecondaryNetworkRelease call is expected for the active interface.
+			pc.cleanUpStaleIPAddresses()
+		})
+	}
+}
+
 func TestPodControllerRun(t *testing.T) {
 	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{
@@ -302,7 +530,7 @@ func TestPodControllerRun(t *testing.T) {
 	interfaceConfigurator := podwatchtesting.NewMockInterfaceConfigurator(ctrl)
 	mockIPAM := podwatchtesting.NewMockIPAMAllocator(ctrl)
 	gateway := &config.GatewayConfig{Name: "", IPv4: net.ParseIP(gatewayIP)}
-	nodeConfig := &config.NodeConfig{Name: "", PodIPv4CIDR: nil, GatewayConfig: gateway}
+	nodeConfig := &config.NodeConfig{Name: pod.Spec.NodeName, PodIPv4CIDR: nil, GatewayConfig: gateway}
 	podController, _ := NewPodController(
 		client,
 		netdefclient,
@@ -321,6 +549,15 @@ func TestPodControllerRun(t *testing.T) {
 	crdInformerFactory.WaitForCacheSync(stopCh)
 
 	mockIPAM.EXPECT().SecondaryNetworkRelease(stalePodOwner).Return(nil)
+
+	// Run delays the first cleanup pass by a random interval in production.
+	// Disable the delay so that the cleanup below is deterministic.
+	podController.cleanupInitialDelay = 0
+
+	// An allocation is released only after looking stale in two consecutive
+	// passes. Record the stale candidate now so that the first pass started by
+	// Run below releases it.
+	podController.cleanUpStaleIPAddresses()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -971,6 +1208,834 @@ func TestConfigurePodSecondaryNetworkMultipleSriovDevices(t *testing.T) {
 	assert.ElementsMatch(t, expectedDeviceCache, deviceCache.([]podSriovVFDeviceIDInfo))
 }
 
+func TestConfigurePodSecondaryNetworkFirstFailureEvent(t *testing.T) {
+	pod, cniInfo := testPod(podName, containerID, podIP)
+	network := &netdefv1.NetworkSelectionElement{Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1"}
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, _, _ := testPodController(ctrl)
+	_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(
+		context.Background(), testNetwork("net1", vlanNetworkType), metav1.CreateOptions{})
+	require.NoError(t, err)
+	ipamErr := errors.New("IPPool update failed")
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(gomock.Any(), gomock.Any()).Return(nil, ipamErr)
+	_, err = pc.configurePodSecondaryNetwork(pod, []*netdefv1.NetworkSelectionElement{network}, cniInfo)
+	require.ErrorContains(t, err, ipamErr.Error())
+	select {
+	case event := <-pc.recorder.(*events.FakeRecorder).Events:
+		assert.Contains(t, event, "Warning SecondaryNetworkNotReady")
+		assert.Contains(t, event, ipamErr.Error())
+	default:
+		t.Fatal("expected a warning event for the first interface failure")
+	}
+}
+
+func TestConfigurePodSecondaryNetworkPartialFailureRollback(t *testing.T) {
+	ctx := context.Background()
+	element1 := netdefv1.NetworkSelectionElement{
+		Namespace:        testNamespace,
+		Name:             "net1",
+		InterfaceRequest: "eth1",
+	}
+	element2 := netdefv1.NetworkSelectionElement{
+		Namespace:        testNamespace,
+		Name:             "net2",
+		InterfaceRequest: "eth2",
+	}
+	element3 := netdefv1.NetworkSelectionElement{
+		Namespace:        testNamespace,
+		Name:             "net3",
+		InterfaceRequest: "eth3",
+	}
+	pod, cniInfo := testPod(podName, containerID, podIP, element1, element2, element3)
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+
+	_, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	network1 := testNetworkExt("net1", "", "", vlanNetworkType, "", "", 1500, 101, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network1, metav1.CreateOptions{})
+	require.NoError(t, err)
+	network2 := testNetworkExt("net2", "", "", vlanNetworkType, "", "", 1500, 102, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network2, metav1.CreateOptions{})
+	require.NoError(t, err)
+	network3 := testNetworkExt("net3", "", "", vlanNetworkType, "", "", 1500, 103, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network3, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	podOwner1 := &crdv1beta1.PodOwner{
+		Name:        podName,
+		Namespace:   testNamespace,
+		ContainerID: containerID,
+		IFName:      element1.InterfaceRequest,
+	}
+	podOwner2 := &crdv1beta1.PodOwner{
+		Name:        podName,
+		Namespace:   testNamespace,
+		ContainerID: containerID,
+		IFName:      element2.InterfaceRequest,
+	}
+
+	configuredInterface1 := &interfacestore.InterfaceConfig{
+		InterfaceName: "fake-vlan-host-interface",
+		IPs:           []net.IP{net.ParseIP("148.14.24.101")},
+		OVSPortConfig: &interfacestore.OVSPortConfig{PortUUID: "fake-uuid-1"},
+		ContainerInterfaceConfig: &interfacestore.ContainerInterfaceConfig{
+			ContainerID:  containerID,
+			PodName:      podName,
+			PodNamespace: testNamespace,
+			IFDev:        element1.InterfaceRequest,
+		},
+	}
+
+	// 1. First network allocation succeeds and configures interface
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner1, gomock.Any()).Return(testIPAMResult("148.14.24.101/24", 101), nil)
+	interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+		podName,
+		testNamespace,
+		containerID,
+		containerNetNS(containerID),
+		element1.InterfaceRequest,
+		1500,
+		testIPAMResult("148.14.24.101/24", 101),
+		nil,
+	).DoAndReturn(func(
+		podName, podNamespace, containerID, containerNetNS, containerInterfaceName string,
+		mtu int,
+		ipamResult *ipam.IPAMResult,
+		mac net.HardwareAddr,
+	) error {
+		pc.interfaceStore.AddInterface(configuredInterface1)
+		return nil
+	})
+
+	// 2. Second network allocation fails (e.g. IPPool conflict).
+	// Because of immediate loop break, net3 (element3) is never processed.
+	ipamErr := errors.New("secondary network IPAM failed: conflict on IPPool")
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner2, gomock.Any()).Return(nil, ipamErr)
+
+	// 3. Rollback expectation: net1 must be deleted and its IPAM released
+	interfaceConfigurator.EXPECT().DeleteVLANSecondaryInterface(configuredInterface1).DoAndReturn(deleteInterfaceFromStore(pc.interfaceStore))
+	mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner1).Return(nil)
+
+	netStatus, err := pc.configurePodSecondaryNetwork(pod, []*netdefv1.NetworkSelectionElement{&element1, &element2, &element3}, cniInfo)
+	assert.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "conflict on IPPool"))
+	assert.Nil(t, netStatus)
+
+	// Ensure interface store has no remaining interfaces for this Pod after rollback
+	assert.Empty(t, pc.interfaceStore.GetContainerInterfacesByPod(podName, testNamespace))
+}
+
+func TestConfigurePodSecondaryNetworkValidatesBeforeConfiguring(t *testing.T) {
+	ctx := context.Background()
+	element1 := netdefv1.NetworkSelectionElement{
+		Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1",
+	}
+	element2 := netdefv1.NetworkSelectionElement{
+		Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth2",
+	}
+	pod, cniInfo := testPod(podName, containerID, podIP, element1, element2)
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+
+	_, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// net2 does not exist yet.
+	network1 := testNetworkExt("net1", "", "", vlanNetworkType, "", "", 1500, 101, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network1, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// No IPAM allocation or interface configuration call is expected:
+	// validation fails before anything is configured, so retries while net2 is
+	// missing cause no create/delete churn.
+	_, err = pc.configurePodSecondaryNetwork(pod, []*netdefv1.NetworkSelectionElement{&element1, &element2}, cniInfo)
+	require.ErrorContains(t, err, `"net2" not found`)
+	assert.Empty(t, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+
+	// Once the missing NetworkAttachmentDefinition is created, both networks
+	// are configured.
+	network2 := testNetworkExt("net2", "", "", vlanNetworkType, "", "", 1500, 102, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network2, metav1.CreateOptions{})
+	require.NoError(t, err)
+	for i, element := range []netdefv1.NetworkSelectionElement{element1, element2} {
+		result := testIPAMResult(fmt.Sprintf("148.14.24.%d/24", 101+i), 101+i)
+		mockIPAM.EXPECT().SecondaryNetworkAllocate(&crdv1beta1.PodOwner{
+			Name: pod.Name, Namespace: pod.Namespace, ContainerID: containerID, IFName: element.InterfaceRequest,
+		}, gomock.Any()).Return(result, nil)
+		interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+			podName, testNamespace, containerID, cniInfo.netNS, element.InterfaceRequest, 1500, result, nil,
+		)
+	}
+	status, err := pc.configurePodSecondaryNetwork(pod, []*netdefv1.NetworkSelectionElement{&element1, &element2}, cniInfo)
+	require.NoError(t, err)
+	assert.Len(t, status, 2)
+}
+
+func TestConfigurePodSecondaryNetworkValidatesSriovResourceBeforeConfiguring(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+	}{
+		{name: "missing resource annotation"},
+		{name: "empty resource annotation", annotations: map[string]string{resourceNameAnnotationKey: ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			pc, _, _, _ := testPodController(ctrl)
+			pod, cniInfo := testPod(podName, containerID, podIP)
+			elements := []*netdefv1.NetworkSelectionElement{
+				{Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1"},
+				{Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth2"},
+			}
+			sriovNetwork := testNetwork("net2", sriovNetworkType)
+			sriovNetwork.Annotations = tc.annotations
+			for _, network := range []*netdefv1.NetworkAttachmentDefinition{
+				testNetwork("net1", vlanNetworkType), sriovNetwork,
+			} {
+				_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(
+					context.Background(), network, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			// Repeated validation failures must not allocate or configure net1.
+			for range 2 {
+				status, err := pc.configurePodSecondaryNetwork(pod, elements, cniInfo)
+				require.ErrorContains(t, err, "missing annotation: "+resourceNameAnnotationKey)
+				assert.Nil(t, status)
+				assert.Empty(t, pc.interfaceStore.ListInterfaces())
+			}
+
+			sriovNetwork.Annotations = map[string]string{resourceNameAnnotationKey: sriovResourceName1}
+			_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Update(
+				context.Background(), sriovNetwork, metav1.UpdateOptions{})
+			require.NoError(t, err)
+			validated, err := pc.validatePodSecondaryNetworks(pod, elements)
+			require.NoError(t, err)
+			require.Len(t, validated, 2)
+			assert.Equal(t, sriovResourceName1, validated[1].resourceName)
+		})
+	}
+}
+
+func TestConfigurePodSecondaryNetworkSkipsEquivalentMACAddresses(t *testing.T) {
+	for _, requestedMAC := range []string{
+		"02:42:ac:11:00:02",
+		"02:42:AC:11:00:02",
+		"02-42-ac-11-00-02",
+		"0242.ac11.0002",
+	} {
+		t.Run(requestedMAC, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			pc, mockIPAM, configurator, _ := testPodController(ctrl)
+			pod, cniInfo := testPod(podName, containerID, podIP)
+			elements := []*netdefv1.NetworkSelectionElement{
+				{Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1", MacRequest: "02:42:ac:11:00:02"},
+				{Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth2", MacRequest: requestedMAC},
+				{Namespace: testNamespace, Name: "net3", InterfaceRequest: "eth3", MacRequest: "02:42:ac:11:00:03"},
+			}
+			for _, element := range elements {
+				_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(
+					context.Background(), testNetwork(element.Name, vlanNetworkType), metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			// Equivalent spellings must skip net2 before IPAM, while a distinct
+			// address on net3 must still be configured.
+			for i, element := range []*netdefv1.NetworkSelectionElement{elements[0], elements[2]} {
+				mac, err := net.ParseMAC(element.MacRequest)
+				require.NoError(t, err)
+				result := testIPAMResult(fmt.Sprintf("10.2.2.%d/24", 10+i), 0)
+				mockIPAM.EXPECT().SecondaryNetworkAllocate(&crdv1beta1.PodOwner{
+					Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: element.InterfaceRequest,
+				}, gomock.Any()).Return(result, nil)
+				configurator.EXPECT().ConfigureVLANSecondaryInterface(podName, testNamespace, containerID,
+					cniInfo.netNS, element.InterfaceRequest, interfaceDefaultMTU, result, mac)
+			}
+			status, err := pc.configurePodSecondaryNetwork(pod, elements, cniInfo)
+			require.NoError(t, err)
+			require.Len(t, status, 2)
+			assert.Equal(t, "net1", status[0].Name)
+			assert.Equal(t, "net3", status[1].Name)
+		})
+	}
+}
+
+func TestConfigurePodSecondaryNetworkSkipsDuplicateInterfaceNames(t *testing.T) {
+	ctx := context.Background()
+	elements := []*netdefv1.NetworkSelectionElement{
+		{Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1"},
+		{Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth1"},
+		{Namespace: testNamespace, Name: "net3"},
+	}
+	pod, cniInfo := testPod(podName, containerID, podIP)
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, configurator, _ := testPodController(ctrl)
+	for _, element := range elements {
+		_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(
+			ctx, testNetwork(element.Name, vlanNetworkType), metav1.CreateOptions{})
+		require.NoError(t, err)
+	}
+	// Only the duplicate entry is skipped. The next unnamed interface gets eth2,
+	// and no rollback or release is expected for the valid networks.
+	for i, ifName := range []string{"eth1", "eth2"} {
+		result := testIPAMResult(fmt.Sprintf("10.2.2.%d/24", 10+i), 0)
+		mockIPAM.EXPECT().SecondaryNetworkAllocate(&crdv1beta1.PodOwner{
+			Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: ifName,
+		}, gomock.Any()).Return(result, nil)
+		configurator.EXPECT().ConfigureVLANSecondaryInterface(podName, testNamespace, containerID,
+			cniInfo.netNS, ifName, interfaceDefaultMTU, result, nil)
+	}
+	status, err := pc.configurePodSecondaryNetwork(pod, elements, cniInfo)
+	require.NoError(t, err)
+	require.Len(t, status, 2)
+	assert.Equal(t, "net1", status[0].Name)
+	assert.Equal(t, "net3", status[1].Name)
+}
+
+func TestConfigurePodSecondaryNetworkSriovPartialFailureRollback(t *testing.T) {
+	ctx := context.Background()
+	element1 := netdefv1.NetworkSelectionElement{
+		Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1",
+	}
+	element2 := netdefv1.NetworkSelectionElement{
+		Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth2",
+	}
+	pod, cniInfo := testPod(podName, containerID, podIP, element1, element2)
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+	networks := []*netdefv1.NetworkSelectionElement{&element1, &element2}
+	_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx,
+		testNetworkExt("net1", "", "", sriovNetworkType, sriovResourceName1, "", 1500, 0, true),
+		metav1.CreateOptions{})
+	require.NoError(t, err)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx,
+		testNetworkExt("net2", "", "", vlanNetworkType, "", "", 1500, 101, false),
+		metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	// Only one VF is available, so retry must reuse the device released by rollback.
+	podKey := podKeyGet(pod.Name, pod.Namespace)
+	pc.vfDeviceIDUsageMap.Store(podKey, []podSriovVFDeviceIDInfo{{
+		resourceName: sriovResourceName1, vfDeviceID: sriovDeviceID11,
+	}})
+	iface := interfacestore.NewContainerInterface("sriov-interface", containerID,
+		pod.Name, pod.Namespace, element1.InterfaceRequest, cniInfo.netNS, nil, nil, 0)
+	podOwner1 := &crdv1beta1.PodOwner{
+		Name: pod.Name, Namespace: pod.Namespace, ContainerID: containerID, IFName: element1.InterfaceRequest,
+	}
+	podOwner2 := &crdv1beta1.PodOwner{
+		Name: pod.Name, Namespace: pod.Namespace, ContainerID: containerID, IFName: element2.InterfaceRequest,
+	}
+	ipamErr := errors.New("secondary network IPAM failed")
+	result := testIPAMResult("148.14.24.101/24", 101)
+	gomock.InOrder(
+		interfaceConfigurator.EXPECT().ConfigureSriovSecondaryInterface(
+			podName, testNamespace, containerID, cniInfo.netNS, element1.InterfaceRequest,
+			1500, sriovDeviceID11, gomock.Any(),
+		).DoAndReturn(func(string, string, string, string, string, int, string, *current.Result) error {
+			pc.interfaceStore.AddInterface(iface)
+			return nil
+		}),
+		mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner2, gomock.Any()).Return(nil, ipamErr),
+		interfaceConfigurator.EXPECT().DeleteSriovSecondaryInterface(iface).
+			DoAndReturn(deleteInterfaceFromStore(pc.interfaceStore)),
+		mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner1).Return(nil),
+		interfaceConfigurator.EXPECT().ConfigureSriovSecondaryInterface(
+			podName, testNamespace, containerID, cniInfo.netNS, element1.InterfaceRequest,
+			1500, sriovDeviceID11, gomock.Any(),
+		).DoAndReturn(func(string, string, string, string, string, int, string, *current.Result) error {
+			pc.interfaceStore.AddInterface(iface)
+			return nil
+		}),
+		mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner2, gomock.Any()).Return(result, nil),
+		interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+			podName, testNamespace, containerID, cniInfo.netNS, element2.InterfaceRequest,
+			1500, result, nil,
+		),
+	)
+
+	status, err := pc.configurePodSecondaryNetwork(pod, networks, cniInfo)
+	require.ErrorContains(t, err, ipamErr.Error())
+	assert.Nil(t, status)
+	assert.Empty(t, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+	deviceCache, ok := pc.vfDeviceIDUsageMap.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, []podSriovVFDeviceIDInfo{{
+		resourceName: sriovResourceName1, vfDeviceID: sriovDeviceID11,
+	}}, deviceCache, "rollback must clear the VF interface assignment")
+
+	status, err = pc.configurePodSecondaryNetwork(pod, networks, cniInfo)
+	require.NoError(t, err)
+	assert.Len(t, status, 2)
+	deviceCache, ok = pc.vfDeviceIDUsageMap.Load(podKey)
+	require.True(t, ok)
+	assert.Equal(t, []podSriovVFDeviceIDInfo{{
+		resourceName: sriovResourceName1, vfDeviceID: sriovDeviceID11, ifName: element1.InterfaceRequest,
+	}}, deviceCache, "retry must reassign the released VF")
+}
+
+func TestConfigurePodSecondaryNetworkRollbackError(t *testing.T) {
+	ctx := context.Background()
+	element1 := netdefv1.NetworkSelectionElement{
+		Namespace:        testNamespace,
+		Name:             "net1",
+		InterfaceRequest: "eth1",
+	}
+	element2 := netdefv1.NetworkSelectionElement{
+		Namespace:        testNamespace,
+		Name:             "net2",
+		InterfaceRequest: "eth2",
+	}
+	pod, cniInfo := testPod(podName, containerID, podIP, element1, element2)
+	pod.UID = "pod-uid"
+	// A previous sandbox's status must not suppress rollback retries.
+	pod.Annotations[netdefv1.NetworkStatusAnnot] = `[{"name":"old-network","interface":"eth1","default":false}]`
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+
+	_, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	network1 := testNetworkExt("net1", "", "", vlanNetworkType, "", "", 1500, 101, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network1, metav1.CreateOptions{})
+	require.NoError(t, err)
+	network2 := testNetworkExt("net2", "", "", vlanNetworkType, "", "", 1500, 102, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network2, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	podOwner1 := &crdv1beta1.PodOwner{
+		Name:        podName,
+		Namespace:   testNamespace,
+		ContainerID: containerID,
+		IFName:      element1.InterfaceRequest,
+	}
+	podOwner2 := &crdv1beta1.PodOwner{
+		Name:        podName,
+		Namespace:   testNamespace,
+		ContainerID: containerID,
+		IFName:      element2.InterfaceRequest,
+	}
+
+	configuredInterface1 := &interfacestore.InterfaceConfig{
+		InterfaceName: "fake-vlan-host-interface",
+		IPs:           []net.IP{net.ParseIP("148.14.24.101")},
+		OVSPortConfig: &interfacestore.OVSPortConfig{PortUUID: "fake-uuid-1"},
+		ContainerInterfaceConfig: &interfacestore.ContainerInterfaceConfig{
+			ContainerID:  containerID,
+			PodName:      podName,
+			PodNamespace: testNamespace,
+			IFDev:        element1.InterfaceRequest,
+		},
+	}
+
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner1, gomock.Any()).Return(testIPAMResult("148.14.24.101/24", 101), nil)
+	interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+		podName,
+		testNamespace,
+		containerID,
+		containerNetNS(containerID),
+		element1.InterfaceRequest,
+		1500,
+		testIPAMResult("148.14.24.101/24", 101),
+		nil,
+	).DoAndReturn(func(
+		podName, podNamespace, containerID, containerNetNS, containerInterfaceName string,
+		mtu int,
+		ipamResult *ipam.IPAMResult,
+		mac net.HardwareAddr,
+	) error {
+		pc.interfaceStore.AddInterface(configuredInterface1)
+		return nil
+	})
+
+	ipamErr := errors.New("secondary network IPAM failed: conflict on IPPool")
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner2, gomock.Any()).Return(nil, ipamErr)
+
+	// Rollback fails when deleting VLAN interface
+	deleteErr := errors.New("failed to delete OVS port")
+	interfaceConfigurator.EXPECT().DeleteVLANSecondaryInterface(configuredInterface1).Return(deleteErr)
+
+	netStatus, err := pc.configurePodSecondaryNetwork(pod, []*netdefv1.NetworkSelectionElement{&element1, &element2}, cniInfo)
+	assert.Error(t, err)
+	assert.True(t, strings.Contains(err.Error(), "conflict on IPPool"))
+	assert.True(t, strings.Contains(err.Error(), "failed to roll back partially configured secondary interfaces"))
+	assert.Nil(t, netStatus)
+	podKey := podKeyGet(pod.Name, pod.Namespace)
+	_, pending := pc.pendingRollbacks.Load(podKey)
+	require.True(t, pending, "failed rollback must be retried")
+
+	// Another cleanup failure must keep the rollback pending.
+	interfaceConfigurator.EXPECT().DeleteVLANSecondaryInterface(configuredInterface1).Return(deleteErr)
+	err = pc.handleAddUpdatePod(pod, cniInfo, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+	require.ErrorIs(t, err, deleteErr)
+	_, pending = pc.pendingRollbacks.Load(podKey)
+	require.True(t, pending)
+
+	interfaceConfigurator.EXPECT().DeleteVLANSecondaryInterface(configuredInterface1).
+		DoAndReturn(deleteInterfaceFromStore(pc.interfaceStore))
+	mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner1).Return(nil)
+	for i, owner := range []*crdv1beta1.PodOwner{podOwner1, podOwner2} {
+		result := testIPAMResult(fmt.Sprintf("148.14.24.%d/24", 101+i), 101+i)
+		mockIPAM.EXPECT().SecondaryNetworkAllocate(owner, gomock.Any()).Return(result, nil)
+		interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+			podName, testNamespace, containerID, containerNetNS(containerID), owner.IFName, 1500, result, nil,
+		).DoAndReturn(func(
+			podName, podNamespace, containerID, containerNetNS, containerInterfaceName string,
+			mtu int, result *ipam.IPAMResult, mac net.HardwareAddr,
+		) error {
+			iface := interfacestore.NewContainerInterface(
+				"host-"+containerInterfaceName, containerID, podName, podNamespace,
+				containerInterfaceName, containerNetNS, nil, nil, 0)
+			iface.OVSPortConfig = &interfacestore.OVSPortConfig{}
+			pc.interfaceStore.AddInterface(iface)
+			return nil
+		})
+	}
+	err = pc.handleAddUpdatePod(pod, cniInfo, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+	require.NoError(t, err)
+	_, pending = pc.pendingRollbacks.Load(podKey)
+	assert.False(t, pending)
+	assert.Len(t, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace), 2)
+	// An informer snapshot can still carry the old annotation after successful setup.
+	require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo,
+		pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace)))
+}
+
+func TestHandleAddUpdatePodCleansUpLeftoverInterfaces(t *testing.T) {
+	ctx := context.Background()
+	element1 := netdefv1.NetworkSelectionElement{
+		Namespace:        testNamespace,
+		Name:             "net1",
+		InterfaceRequest: "eth1",
+	}
+	pod, cniInfo := testPod(podName, containerID, podIP, element1)
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+
+	_, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	network1 := testNetworkExt("net1", "", "", vlanNetworkType, "", "", 1500, 101, false)
+	_, err = pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network1, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	podOwner1 := &crdv1beta1.PodOwner{
+		Name:        podName,
+		Namespace:   testNamespace,
+		ContainerID: containerID,
+		IFName:      element1.InterfaceRequest,
+	}
+
+	leftoverInterface := &interfacestore.InterfaceConfig{
+		InterfaceName: "fake-vlan-host-interface",
+		IPs:           []net.IP{net.ParseIP("148.14.24.101")},
+		OVSPortConfig: &interfacestore.OVSPortConfig{PortUUID: "fake-uuid-1"},
+		ContainerInterfaceConfig: &interfacestore.ContainerInterfaceConfig{
+			ContainerID:  containerID,
+			PodName:      podName,
+			PodNamespace: testNamespace,
+			IFDev:        element1.InterfaceRequest,
+		},
+	}
+	pc.interfaceStore.AddInterface(leftoverInterface)
+	pc.pendingRollbacks.Store(podKeyGet(pod.Name, pod.Namespace), secondaryNetworkRollbackState{
+		podUID: pod.UID, containerID: cniInfo.containerID,
+	})
+
+	// Expect cleanup of leftover interface from failed previous attempt
+	interfaceConfigurator.EXPECT().DeleteVLANSecondaryInterface(leftoverInterface).DoAndReturn(deleteInterfaceFromStore(pc.interfaceStore))
+	mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner1).Return(nil)
+
+	// Expect new clean configuration of secondary interface
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner1, gomock.Any()).Return(testIPAMResult("148.14.24.101/24", 101), nil)
+	interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+		podName,
+		testNamespace,
+		containerID,
+		containerNetNS(containerID),
+		element1.InterfaceRequest,
+		1500,
+		testIPAMResult("148.14.24.101/24", 101),
+		nil,
+	).Return(nil)
+
+	err = pc.handleAddUpdatePod(pod, cniInfo, []*interfacestore.InterfaceConfig{leftoverInterface})
+	assert.NoError(t, err)
+}
+
+func TestHandleAddUpdatePodPreservesInterfacesWithSkippedNetworks(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		network    *netdefv1.NetworkAttachmentDefinition
+		macRequest string
+	}{
+		{
+			name:    "non-Antrea network",
+			network: testNetworkExt("net2", "", "other-cni", vlanNetworkType, "", "", 1500, 101, false),
+		},
+		{
+			name: "invalid CNI configuration",
+			network: &netdefv1.NetworkAttachmentDefinition{
+				ObjectMeta: metav1.ObjectMeta{Name: "net2"},
+				Spec:       netdefv1.NetworkAttachmentDefinitionSpec{Config: "<invalid>"},
+			},
+		},
+		{
+			name:    "unsupported network type",
+			network: testNetworkExt("net2", "", "", "unsupported", "", "", 1500, 101, false),
+		},
+		{
+			name:       "invalid MAC address",
+			network:    testNetworkExt("net2", "", "", vlanNetworkType, "", "", 1500, 101, false),
+			macRequest: "invalid-mac",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+			pod, cniInfo := testPod(podName, containerID, podIP,
+				netdefv1.NetworkSelectionElement{Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1"},
+				netdefv1.NetworkSelectionElement{
+					Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth2", MacRequest: tc.macRequest,
+				})
+			_, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			for _, network := range []*netdefv1.NetworkAttachmentDefinition{
+				testNetworkExt("net1", "", "", vlanNetworkType, "", "", 1500, 101, false), tc.network,
+			} {
+				_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx, network,
+					metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+
+			result := testIPAMResult("148.14.24.101/24", 101)
+			mockIPAM.EXPECT().SecondaryNetworkAllocate(&crdv1beta1.PodOwner{
+				Name: pod.Name, Namespace: pod.Namespace, ContainerID: containerID, IFName: "eth1",
+			}, gomock.Any()).Return(result, nil)
+			configured := interfacestore.NewContainerInterface("host-eth1", containerID,
+				pod.Name, pod.Namespace, "eth1", cniInfo.netNS, nil, []net.IP{net.ParseIP("148.14.24.101")}, 101)
+			configured.OVSPortConfig = &interfacestore.OVSPortConfig{}
+			interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+				podName, testNamespace, containerID, cniInfo.netNS, "eth1", 1500, result, nil,
+			).DoAndReturn(func(string, string, string, string, string, int, *ipam.IPAMResult, net.HardwareAddr) error {
+				pc.interfaceStore.AddInterface(configured)
+				return nil
+			})
+			require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo, nil))
+			stored := pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace)
+			require.Equal(t, []*interfacestore.InterfaceConfig{configured}, stored)
+			// Ignored attachments do not make the successful configuration incomplete.
+			// No further configuration, deletion, or IPAM calls are expected.
+			for range 3 {
+				require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo,
+					pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace)))
+				assert.Equal(t, stored, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+			}
+		})
+	}
+}
+
+func TestHandleAddUpdatePodPreservesInterfacesAfterNetworkAnnotationUpdate(t *testing.T) {
+	elements := []netdefv1.NetworkSelectionElement{
+		{Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1"},
+		{Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth2"},
+		{Namespace: testNamespace, Name: "net3", InterfaceRequest: "eth3"},
+	}
+	for _, tc := range []struct {
+		name     string
+		networks []netdefv1.NetworkSelectionElement
+	}{
+		{name: "more attachments", networks: elements},
+		{name: "fewer attachments", networks: elements[:1]},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			ctrl := gomock.NewController(t)
+			pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+			pod, cniInfo := testPod(podName, containerID, podIP, elements[:2]...)
+			_, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Create(ctx, pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			for index, element := range elements[:2] {
+				_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(ctx,
+					testNetworkExt(element.Name, "", "", vlanNetworkType, "", "", 1500, 101, false),
+					metav1.CreateOptions{})
+				require.NoError(t, err)
+				result := testIPAMResult(fmt.Sprintf("148.14.24.%d/24", 101+index), 101)
+				mockIPAM.EXPECT().SecondaryNetworkAllocate(&crdv1beta1.PodOwner{
+					Name: pod.Name, Namespace: pod.Namespace, ContainerID: containerID, IFName: element.InterfaceRequest,
+				}, gomock.Any()).Return(result, nil)
+				interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+					podName, testNamespace, containerID, cniInfo.netNS, element.InterfaceRequest, 1500, result, nil,
+				).DoAndReturn(func(
+					podName, podNamespace, containerID, netNS, ifName string,
+					mtu int, result *ipam.IPAMResult, mac net.HardwareAddr,
+				) error {
+					iface := interfacestore.NewContainerInterface("host-"+ifName, containerID,
+						podName, podNamespace, ifName, netNS, nil, []net.IP{result.IPs[0].Address.IP}, 101)
+					iface.OVSPortConfig = &interfacestore.OVSPortConfig{}
+					pc.interfaceStore.AddInterface(iface)
+					return nil
+				})
+			}
+			require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo, nil))
+			stored := pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace)
+			require.Len(t, stored, 2)
+			annotation, err := json.Marshal(tc.networks)
+			require.NoError(t, err)
+			pod.Annotations[netdefv1.NetworkAttachmentAnnot] = string(annotation)
+			// Nonempty annotation updates must preserve the original interfaces and IPs.
+			for range 3 {
+				require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo,
+					pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace)))
+				assert.ElementsMatch(t, stored, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+			}
+		})
+	}
+}
+
+func TestHandleAddUpdatePodPreservesRestoredInterfaces(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	pc, _, _, _ := testPodController(ctrl)
+	pod, cniInfo := testPod(podName, containerID, podIP,
+		netdefv1.NetworkSelectionElement{Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1"},
+		netdefv1.NetworkSelectionElement{Namespace: testNamespace, Name: "net2", InterfaceRequest: "eth2"})
+	restored := interfacestore.NewContainerInterface("host-eth1", containerID,
+		pod.Name, pod.Namespace, "eth1", cniInfo.netNS, nil, nil, 0)
+	restored.OVSPortConfig = &interfacestore.OVSPortConfig{}
+	pc.interfaceStore.AddInterface(restored)
+	// After a restart there is no rollback record. The annotation may have changed
+	// since setup, so a count mismatch alone must not cause interface deletion.
+	_, pending := pc.pendingRollbacks.Load(podKeyGet(pod.Name, pod.Namespace))
+	require.False(t, pending)
+	for range 3 {
+		require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo,
+			pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace)))
+		assert.Equal(t, []*interfacestore.InterfaceConfig{restored},
+			pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+	}
+}
+
+func TestHandleAddUpdatePodRemovesInterfacesWithoutNetworkAnnotation(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		annotations map[string]string
+	}{
+		{name: "annotation removed"},
+		{name: "annotation emptied", annotations: map[string]string{netdefv1.NetworkAttachmentAnnot: ""}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+			pod, cniInfo := testPod(podName, containerID, podIP)
+			pod.Annotations[netdefv1.NetworkStatusAnnot] = `[{"name":"net1","interface":"eth1","default":false}]`
+			for key, value := range tc.annotations {
+				pod.Annotations[key] = value
+			}
+			_, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Create(context.Background(), pod, metav1.CreateOptions{})
+			require.NoError(t, err)
+			iface := interfacestore.NewContainerInterface("host-eth1", containerID,
+				pod.Name, pod.Namespace, "eth1", cniInfo.netNS, nil, nil, 0)
+			iface.OVSPortConfig = &interfacestore.OVSPortConfig{}
+			pc.interfaceStore.AddInterface(iface)
+			interfaceConfigurator.EXPECT().DeleteVLANSecondaryInterface(iface).
+				DoAndReturn(deleteInterfaceFromStore(pc.interfaceStore))
+			mockIPAM.EXPECT().SecondaryNetworkRelease(&crdv1beta1.PodOwner{
+				Name: pod.Name, Namespace: pod.Namespace, ContainerID: containerID, IFName: "eth1",
+			}).Return(nil)
+			require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo, []*interfacestore.InterfaceConfig{iface}))
+			assert.Empty(t, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+			updated, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Get(context.Background(), pod.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.NotContains(t, updated.Annotations, netdefv1.NetworkStatusAnnot)
+		})
+	}
+}
+
+func TestHandleAddUpdatePodPreservesInterfacesAfterStatusFailure(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	pc, mockIPAM, interfaceConfigurator := testPodControllerStart(ctrl)
+	element := netdefv1.NetworkSelectionElement{
+		Namespace: testNamespace, Name: "net1", InterfaceRequest: "eth1",
+	}
+	pod, cniInfo := testPod(podName, containerID, podIP, element)
+	network := testNetworkExt("net1", "", "", vlanNetworkType, "", "", 1500, 101, false)
+	_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).
+		Create(context.Background(), network, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	originalSetNetworkStatus := setNetworkStatus
+	t.Cleanup(func() { setNetworkStatus = originalSetNetworkStatus })
+	statusUpdates := 0
+	setNetworkStatus = func(clientset.Interface, *corev1.Pod, []netdefv1.NetworkStatus) error {
+		statusUpdates++
+		return errors.New("status update failed")
+	}
+	result := testIPAMResult("148.14.24.101/24", 101)
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(gomock.Any(), gomock.Any()).Return(result, nil)
+	interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+		podName, testNamespace, containerID, containerNetNS(containerID), "eth1", 1500, result, nil,
+	).DoAndReturn(func(
+		podName, podNamespace, containerID, containerNetNS, containerInterfaceName string,
+		mtu int, result *ipam.IPAMResult, mac net.HardwareAddr,
+	) error {
+		iface := interfacestore.NewContainerInterface("host-eth1", containerID, podName, podNamespace,
+			containerInterfaceName, containerNetNS, nil, nil, 0)
+		iface.OVSPortConfig = &interfacestore.OVSPortConfig{}
+		pc.interfaceStore.AddInterface(iface)
+		return nil
+	})
+	require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo, nil))
+	require.Equal(t, 1, statusUpdates)
+	stored := pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace)
+	require.Len(t, stored, 1)
+	// No delete, release, or configure calls are expected on subsequent syncs.
+	require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo, stored))
+	assert.Equal(t, stored, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace))
+}
+
+func TestHandleAddUpdatePodIgnoresPreviousRollback(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state secondaryNetworkRollbackState
+	}{
+		{name: "previous Pod", state: secondaryNetworkRollbackState{podUID: "old-uid", containerID: containerID}},
+		{name: "previous sandbox", state: secondaryNetworkRollbackState{podUID: "current-uid", containerID: "old-container"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			pc, _, _, _ := testPodController(ctrl)
+			pod, cniInfo := testPod(podName, containerID, podIP, netdefv1.NetworkSelectionElement{
+				Name: "net1", InterfaceRequest: "eth1",
+			})
+			pod.UID = "current-uid"
+			iface := interfacestore.NewContainerInterface("host-eth1", containerID, podName, testNamespace,
+				"eth1", cniInfo.netNS, nil, nil, 0)
+			pc.interfaceStore.AddInterface(iface)
+			podKey := podKeyGet(pod.Name, pod.Namespace)
+			pc.pendingRollbacks.Store(podKey, tc.state)
+			require.NoError(t, pc.handleAddUpdatePod(pod, cniInfo, []*interfacestore.InterfaceConfig{iface}))
+			_, pending := pc.pendingRollbacks.Load(podKey)
+			assert.False(t, pending)
+			assert.Len(t, pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace), 1)
+		})
+	}
+}
+
+func TestSyncPodDropsDeletedPodRollback(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	pc, _, _, _ := testPodController(ctrl)
+	podKey := podKeyGet(podName, testNamespace)
+	pc.pendingRollbacks.Store(podKey, secondaryNetworkRollbackState{
+		podUID: "deleted-uid", containerID: containerID,
+	})
+	require.NoError(t, pc.syncPod(podKey))
+	_, pending := pc.pendingRollbacks.Load(podKey)
+	assert.False(t, pending)
+}
+
 func TestPodControllerAddPod(t *testing.T) {
 	pod, _ := testPod(podName, containerID, podIP, netdefv1.NetworkSelectionElement{
 		Name:             networkName,
@@ -1396,6 +2461,7 @@ func testPodController(ctrl *gomock.Controller) (
 		ipamAllocator:         mockIPAM,
 		interfaceStore:        interfacestore.NewInterfaceStore(),
 		primaryInterfaceStore: interfacestore.NewInterfaceStore(),
+		recorder:              events.NewFakeRecorder(100),
 		nodeConfig:            nodeConfig,
 	}, mockIPAM, interfaceConfigurator, mockOVSBridgeClient
 }
