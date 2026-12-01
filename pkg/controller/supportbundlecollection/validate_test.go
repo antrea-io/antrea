@@ -33,6 +33,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/apis/controlplane"
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
+	"antrea.io/antrea/v2/pkg/util/sftp"
 	sftptesting "antrea.io/antrea/v2/pkg/util/sftp/testing"
 )
 
@@ -293,13 +294,13 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			requestOperation: adminv1.Create,
 			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
 				fileServerURL: "sftp://example.com:22/upload"},
-			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "host public key must be specified"}},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
 		}, {
 			name:             "create SFTP without scheme or host public key",
 			requestOperation: adminv1.Create,
 			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
 				fileServerURL: "example.com:22/upload"},
-			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "host public key must be specified"}},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
 		}, {
 			name:             "update legacy SFTP without host public key unchanged",
 			requestOperation: adminv1.Update,
@@ -322,14 +323,35 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			collection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication,
 				"kube-system", "sftp://other.example.com:22/upload", nil),
 			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{
-				Message: "host public key must be specified",
+				Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 			}},
 		}, {
-			name:             "create HTTPS without host public key",
+			name:             "create HTTPS is rejected",
 			requestOperation: adminv1.Create,
 			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
 				fileServerURL: "https://example.com/upload"},
-			expectedResponse: &adminv1.AdmissionResponse{Allowed: true},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer.url: not sftp protocol"}},
+		}, {
+			name:             "create with explicit opt-out returns a warning",
+			requestOperation: adminv1.Create,
+			collection: &bundleConfig{
+				name:                    name,
+				authType:                crdv1alpha1.BasicAuthentication,
+				skipHostKeyVerification: true,
+			},
+			expectedResponse: &adminv1.AdmissionResponse{Allowed: true, Warnings: []string{sftp.HostKeyVerificationWarning}},
+		}, {
+			name:             "create with host public key and opt-out is rejected",
+			requestOperation: adminv1.Create,
+			collection: &bundleConfig{
+				name:                    name,
+				authType:                crdv1alpha1.BasicAuthentication,
+				hostPublicKey:           hostPublicKey.Marshal(),
+				skipHostKeyVerification: true,
+			},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{
+				Message: "hostPublicKey must be omitted when insecureSkipHostKeyVerification is true",
+			}},
 		}, {
 			name:             "create with host public key",
 			requestOperation: adminv1.Create,

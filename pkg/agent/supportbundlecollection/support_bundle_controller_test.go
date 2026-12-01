@@ -204,11 +204,21 @@ func TestSupportBundleCollectionAdd(t *testing.T) {
 			expectedSyncErr: "failed to generate support bundle: failed to generate SSH client config: invalid host public key",
 		},
 		{
+			name: "Add SupportBundleCollection with explicit opt-out",
+			supportBundleCollection: func() *cpv1b2.SupportBundleCollection {
+				bundle := generateSupportbundleCollection("insecure-host-key", "example.com:22/upload", nil)
+				bundle.FileServer.InsecureSkipHostKeyVerification = true
+				return bundle
+			}(),
+			agentDumper: &mockAgentDumper{},
+			uploader:    &testUploader{hostKey: hostKey2},
+		},
+		{
 			name:                    "Add SupportBundleCollection without host key",
 			supportBundleCollection: generateSupportbundleCollection("missing-host-key", "sftp://example.com:22/upload", nil),
 			agentDumper:             &mockAgentDumper{},
 			uploader:                &testUploader{},
-			expectedSyncErr:         "failed to generate SSH client config: host public key must be specified",
+			expectedSyncErr:         "failed to generate SSH client config: specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 		},
 		{
 			name: "Add SupportBundleCollection with missing basic authentication",

@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"reflect"
 
-	"golang.org/x/crypto/ssh"
 	admv1 "k8s.io/api/admission/v1"
 	authenticationv1 "k8s.io/api/authentication/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
@@ -29,6 +28,7 @@ import (
 	"antrea.io/antrea/v2/pkg/apis"
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 	"antrea.io/antrea/v2/pkg/controller/validation"
+	"antrea.io/antrea/v2/pkg/util/sftp"
 )
 
 // Validator validates PacketCapture admission requests.
@@ -64,42 +64,32 @@ func (v *Validator) Validate(review *admv1.AdmissionReview) *admv1.AdmissionResp
 		}
 	}
 
-	// oldPC is the version of the object being replaced, and is nil for a CREATE request.
-	switch review.Request.Operation {
-	case admv1.Create:
-		if err := v.validate(&newObj, nil, review.Request.UserInfo); err != nil {
-			return newAdmissionResponseForErr(err)
-		}
-	case admv1.Update:
-		if err := v.validate(&newObj, &oldObj, review.Request.UserInfo); err != nil {
-			return newAdmissionResponseForErr(err)
-		}
+	response := &admv1.AdmissionResponse{Allowed: true}
+	if review.Request.Operation != admv1.Create && review.Request.Operation != admv1.Update {
+		return response
 	}
-
-	return &admv1.AdmissionResponse{Allowed: true}
+	fileServer := newObj.Spec.FileServer
+	// An unchanged fileServer was already authorized when it was set. Allow unrelated
+	// updates, including for legacy resources without host key settings.
+	if fileServer == nil || (review.Request.Operation == admv1.Update && reflect.DeepEqual(oldObj.Spec.FileServer, fileServer)) {
+		return response
+	}
+	if err := v.validateFileServer(fileServer, review.Request.UserInfo); err != nil {
+		return newAdmissionResponseForErr(err)
+	}
+	if fileServer.InsecureSkipHostKeyVerification {
+		response.Warnings = []string{sftp.HostKeyVerificationWarning}
+	}
+	return response
 }
 
-func (v *Validator) validate(pc, oldPC *crdv1alpha1.PacketCapture, userInfo authenticationv1.UserInfo) error {
-	// When the CR references a file server, the antrea-agent reads the fixed authentication
-	// Secret with its own privileged ServiceAccount and sends the credential to the URL given
-	// in the CR. Ensure the requesting user is themselves authorized to read that Secret, so the
-	// agent's client cannot be used as a confused deputy to exfiltrate a Secret the requester
-	// cannot read directly.
-	if pc.Spec.FileServer == nil {
-		return nil
+func (v *Validator) validateFileServer(fileServer *crdv1alpha1.PacketCaptureFileServer, userInfo authenticationv1.UserInfo) error {
+	if err := sftp.ValidateHostKey(fileServer.HostPublicKey, fileServer.InsecureSkipHostKeyVerification); err != nil {
+		return err
 	}
-	// Only authorize the file server when the request actually sets or changes it. An unchanged
-	// fileServer was already authorized when it was set, and re-checking it would make
-	// unrelated updates (e.g. adding a label) fail for a user who cannot read the Secret.
-	if oldPC != nil && reflect.DeepEqual(oldPC.Spec.FileServer, pc.Spec.FileServer) {
-		return nil
-	}
-	if len(pc.Spec.FileServer.HostPublicKey) == 0 {
-		return fmt.Errorf("host public key must be specified")
-	}
-	if _, err := ssh.ParsePublicKey(pc.Spec.FileServer.HostPublicKey); err != nil {
-		return fmt.Errorf("invalid host public key: %w", err)
-	}
+	// The agent reads the fixed authentication Secret using its own ServiceAccount.
+	// Require the requester to have access to the Secret before the agent can use it
+	// to authenticate to a file server of the requester's choosing.
 	status, err := validation.AuthorizeSecretGet(v.client, userInfo, v.fileServerAuthNamespace, apis.AntreaPacketCaptureFileServerAuthSecretName)
 	if err != nil {
 		return fmt.Errorf("failed to authorize access to file server authentication Secret %s/%s: %w", v.fileServerAuthNamespace, apis.AntreaPacketCaptureFileServerAuthSecretName, err)

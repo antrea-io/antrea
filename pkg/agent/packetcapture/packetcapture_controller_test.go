@@ -998,10 +998,11 @@ func TestUploadPackets(t *testing.T) {
 	fs := afero.NewMemMapFs()
 
 	testCases := []struct {
-		name            string
-		serverHostKey   ssh.PublicKey
-		expectedHostKey []byte
-		expectedErr     string
+		name                    string
+		serverHostKey           ssh.PublicKey
+		expectedHostKey         []byte
+		skipHostKeyVerification bool
+		expectedErr             string
 	}{
 		{
 			name:            "matching key",
@@ -1015,10 +1016,15 @@ func TestUploadPackets(t *testing.T) {
 			expectedErr:     "host key mismatch",
 		},
 		{
+			name:                    "explicit opt-out",
+			serverHostKey:           hostKey2,
+			skipHostKeyVerification: true,
+		},
+		{
 			name:            "missing host key",
 			serverHostKey:   hostKey1,
 			expectedHostKey: nil,
-			expectedErr:     "host public key must be specified",
+			expectedErr:     "specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 		},
 		{
 			name:            "invalid key format",
@@ -1038,6 +1044,7 @@ func TestUploadPackets(t *testing.T) {
 				hostKey:  tc.serverHostKey,
 			}
 			pc.Spec.FileServer.HostPublicKey = tc.expectedHostKey
+			pc.Spec.FileServer.InsecureSkipHostKeyVerification = tc.skipHostKeyVerification
 			f, err := afero.TempFile(fs, "", "upload-test")
 			require.NoError(t, err)
 			defer f.Close()

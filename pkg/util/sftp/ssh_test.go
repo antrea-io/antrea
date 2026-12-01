@@ -37,6 +37,7 @@ func TestGetSSHClientConfig(t *testing.T) {
 	testCases := []struct {
 		name                      string
 		hostKey                   []byte
+		skipHostKeyVerification   bool
 		expectedErr               string
 		expectedHostKeyAlgorithms []string
 		rsaKeyValid               bool
@@ -50,12 +51,24 @@ func TestGetSSHClientConfig(t *testing.T) {
 		{
 			name:        "missing host key",
 			hostKey:     nil,
-			expectedErr: "host public key must be specified",
+			expectedErr: "specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 		},
 		{
 			name:        "empty host key",
 			hostKey:     []byte{},
-			expectedErr: "host public key must be specified",
+			expectedErr: "specify hostPublicKey or set insecureSkipHostKeyVerification to true",
+		},
+		{
+			name:                    "explicitly skip host key verification",
+			skipHostKeyVerification: true,
+			rsaKeyValid:             true,
+			ed25519KeyValid:         true,
+		},
+		{
+			name:                    "host key and opt-out conflict",
+			hostKey:                 ed25519PubKey.Marshal(),
+			skipHostKeyVerification: true,
+			expectedErr:             "hostPublicKey must be omitted when insecureSkipHostKeyVerification is true",
 		},
 		{
 			name:                      "rsa key only",
@@ -75,7 +88,7 @@ func TestGetSSHClientConfig(t *testing.T) {
 
 	for _, tc := range testCases {
 		t.Run(tc.name, func(t *testing.T) {
-			cfg, err := GetSSHClientConfig(user, password, tc.hostKey)
+			cfg, err := GetSSHClientConfig(user, password, tc.hostKey, tc.skipHostKeyVerification)
 			if tc.expectedErr != "" {
 				assert.ErrorContains(t, err, tc.expectedErr)
 				return

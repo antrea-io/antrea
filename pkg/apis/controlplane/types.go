@@ -558,12 +558,14 @@ type SupportBundleCollection struct {
 
 // BundleFileServer specifies the bundle file server information.
 type BundleFileServer struct {
-	// The URL of the bundle file server. It is set with format: scheme://host[:port][/path],
-	// e.g, https://api.example.com:8443/v1/supportbundles/. If scheme is not set, https is used by default.
+	// URL is the address of the SFTP server, for example sftp://files.example.com:22/upload.
+	// SFTP is the only supported scheme and may be omitted. The port is required.
 	URL string
 	// HostPublicKey specifies the only host public key that will be accepted when connecting to
-	// the SFTP server. It is required for SFTP.
+	// the SFTP server. It is required unless InsecureSkipHostKeyVerification is true.
 	HostPublicKey []byte
+	// InsecureSkipHostKeyVerification disables verification of the SFTP server's identity.
+	InsecureSkipHostKeyVerification bool
 }
 
 // +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object

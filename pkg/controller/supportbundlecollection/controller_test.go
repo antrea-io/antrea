@@ -37,6 +37,7 @@ import (
 	"k8s.io/client-go/util/workqueue"
 
 	"antrea.io/antrea/v2/pkg/apis/controlplane"
+	cpv1beta2 "antrea.io/antrea/v2/pkg/apis/controlplane/v1beta2"
 	"antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 	clientset "antrea.io/antrea/v2/pkg/client/clientset/versioned"
 	fakeclientset "antrea.io/antrea/v2/pkg/client/clientset/versioned/fake"
@@ -79,17 +80,18 @@ const (
 )
 
 type bundleConfig struct {
-	name            string
-	nodes           *bundleNodes
-	externalNodes   *bundleExternalNodes
-	authType        v1alpha1.BundleServerAuthType
-	secretName      string
-	secretNamespace string
-	fileServerURL   string
-	hostPublicKey   []byte
-	conditions      []v1alpha1.SupportBundleCollectionCondition
-	phase           bundlePhase
-	createTime      *time.Time
+	name                    string
+	nodes                   *bundleNodes
+	externalNodes           *bundleExternalNodes
+	authType                v1alpha1.BundleServerAuthType
+	secretName              string
+	secretNamespace         string
+	fileServerURL           string
+	hostPublicKey           []byte
+	skipHostKeyVerification bool
+	conditions              []v1alpha1.SupportBundleCollectionCondition
+	phase                   bundlePhase
+	createTime              *time.Time
 }
 
 func TestReconcileSupportBundles(t *testing.T) {
@@ -710,11 +712,17 @@ func TestCreateAndDeleteInternalSupportBundleCollection(t *testing.T) {
 					names:     []string{"en1", "en2"},
 					labels:    map[string]string{"test": "selected"},
 				},
-				authType: v1alpha1.APIKey,
+				authType:                v1alpha1.BasicAuthentication,
+				secretName:              secretWithBasicAuth,
+				secretNamespace:         secretNamespace,
+				skipHostKeyVerification: true,
 			},
 			expectedNodes: sets.New[string]("ns1/en1", "ns1/en2", "ns1/en3"),
 			expectedAuth: controlplane.BundleServerAuthConfiguration{
-				APIKey: testKeyString,
+				BasicAuthentication: &controlplane.BasicAuthentication{
+					Username: "testUsername",
+					Password: "testPassword",
+				},
 			},
 		},
 		{
@@ -799,6 +807,19 @@ func TestCreateAndDeleteInternalSupportBundleCollection(t *testing.T) {
 				assert.Equal(t, tc.expectedNodes, internalBundle.NodeNames)
 				assert.Equal(t, tc.expectedAuth, internalBundle.Authentication)
 				assert.Equal(t, bundle.Spec.FileServer, internalBundle.FileServer)
+
+				// Exercise the store copy, version conversion, and protobuf used by the Agent watch.
+				var message controlplane.SupportBundleCollection
+				bundlecollectionstore.ToSupportBundleCollectionMsg(internalBundle, &message, true)
+				var versioned cpv1beta2.SupportBundleCollection
+				require.NoError(t, cpv1beta2.Convert_controlplane_SupportBundleCollection_To_v1beta2_SupportBundleCollection(&message, &versioned, nil))
+				wire, err := versioned.Marshal()
+				require.NoError(t, err)
+				var received cpv1beta2.SupportBundleCollection
+				require.NoError(t, received.Unmarshal(wire))
+				assert.Equal(t, bundle.Spec.FileServer.URL, received.FileServer.URL)
+				assert.Equal(t, bundle.Spec.FileServer.HostPublicKey, received.FileServer.HostPublicKey)
+				assert.Equal(t, bundle.Spec.FileServer.InsecureSkipHostKeyVerification, received.FileServer.InsecureSkipHostKeyVerification)
 			} else {
 				updatedBundle, err := testClient.crdClient.CrdV1alpha1().SupportBundleCollections().Get(context.TODO(), bundle.Name, metav1.GetOptions{})
 				require.NoError(t, err)
@@ -1865,7 +1886,7 @@ func prepareBundleCollections(bundleConfigs []bundleConfig) []runtime.Object {
 func generateSupportBundleResource(b bundleConfig) *v1alpha1.SupportBundleCollection {
 	fileServerURL := b.fileServerURL
 	if fileServerURL == "" {
-		fileServerURL = "https://1.1.1.1:443/supportbundles/upload"
+		fileServerURL = "sftp://files.example.com:22/upload"
 	}
 	bundle := &v1alpha1.SupportBundleCollection{
 		ObjectMeta: metav1.ObjectMeta{
@@ -1874,8 +1895,9 @@ func generateSupportBundleResource(b bundleConfig) *v1alpha1.SupportBundleCollec
 		},
 		Spec: v1alpha1.SupportBundleCollectionSpec{
 			FileServer: v1alpha1.BundleFileServer{
-				URL:           fileServerURL,
-				HostPublicKey: b.hostPublicKey,
+				URL:                             fileServerURL,
+				HostPublicKey:                   b.hostPublicKey,
+				InsecureSkipHostKeyVerification: b.skipHostKeyVerification,
 			},
 			ExpirationMinutes: 60,
 			SinceTime:         "2h",

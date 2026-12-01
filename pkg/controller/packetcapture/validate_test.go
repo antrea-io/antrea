@@ -31,6 +31,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/apis"
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
+	"antrea.io/antrea/v2/pkg/util/sftp"
 	sftptesting "antrea.io/antrea/v2/pkg/util/sftp/testing"
 )
 
@@ -134,7 +135,7 @@ func TestValidate(t *testing.T) {
 			pc: &crdv1alpha1.PacketCapture{Spec: crdv1alpha1.PacketCaptureSpec{
 				FileServer: &crdv1alpha1.PacketCaptureFileServer{URL: trustedURL},
 			}},
-			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "host public key must be specified"}},
+			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
 		},
 		{
 			name:      "SFTP with malformed host public key is rejected",
@@ -143,6 +144,27 @@ func TestValidate(t *testing.T) {
 				FileServer: &crdv1alpha1.PacketCaptureFileServer{URL: trustedURL, HostPublicKey: []byte("abc")},
 			}},
 			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "invalid host public key: ssh: short read"}},
+		},
+		{
+			name:      "explicit opt-out returns a warning",
+			operation: admv1.Create,
+			userInfo:  authorizedUserInfo,
+			pc: &crdv1alpha1.PacketCapture{Spec: crdv1alpha1.PacketCaptureSpec{
+				FileServer: &crdv1alpha1.PacketCaptureFileServer{URL: trustedURL, InsecureSkipHostKeyVerification: true},
+			}},
+			expectedResponse: &admv1.AdmissionResponse{Allowed: true, Warnings: []string{sftp.HostKeyVerificationWarning}},
+			expectedSARSpec:  expectedSARSpecForUser(authorizedUserInfo),
+		},
+		{
+			name:      "adding the opt-out still requires Secret access",
+			operation: admv1.Update,
+			userInfo:  unauthorizedUserInfo,
+			oldPC:     newPacketCapture(trustedURL, hostPublicKey.Marshal()),
+			pc: &crdv1alpha1.PacketCapture{Spec: crdv1alpha1.PacketCaptureSpec{
+				FileServer: &crdv1alpha1.PacketCaptureFileServer{URL: trustedURL, InsecureSkipHostKeyVerification: true},
+			}},
+			expectedResponse: unauthorizedResponse,
+			expectedSARSpec:  expectedSARSpecForUser(unauthorizedUserInfo),
 		},
 		{
 			name:             "file server with authorized user is allowed",
@@ -210,7 +232,7 @@ func TestValidate(t *testing.T) {
 			oldPC:     newPacketCapture(trustedURL, nil),
 			pc:        newPacketCapture(attackerURL, nil),
 			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{
-				Message: "host public key must be specified",
+				Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 			}},
 		},
 		{

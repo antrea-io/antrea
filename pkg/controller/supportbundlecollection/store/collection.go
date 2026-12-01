@@ -97,8 +97,9 @@ func ToSupportBundleCollectionMsg(in *types.SupportBundleCollection, out *contro
 	out.ExpiredAt = in.ExpiredAt
 	out.SinceTime = in.SinceTime
 	out.FileServer = controlplane.BundleFileServer{
-		URL:           in.FileServer.URL,
-		HostPublicKey: in.FileServer.HostPublicKey,
+		URL:                             in.FileServer.URL,
+		HostPublicKey:                   in.FileServer.HostPublicKey,
+		InsecureSkipHostKeyVerification: in.FileServer.InsecureSkipHostKeyVerification,
 	}
 	out.Authentication = in.Authentication
 }

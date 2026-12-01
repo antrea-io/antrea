@@ -135,21 +135,26 @@ requires that permission as well. An update which leaves both fields untouched d
 kubectl create secret generic support-bundle-secret  --from-literal=username='your-sftp-username'  --from-literal=password='your-sftp-password'
 ```
 
-SFTP uploads require `hostPublicKey` starting with Antrea v2.8, the base64-encoded SSH
-wire-format public key. The sample setup above sets `SFTP_HOST_PUBLIC_KEY` from the matching
-public key. For your own server, obtain the key from a trusted server administrator or a verified
-`known_hosts` entry.
-Use the second field of an OpenSSH `.pub` file, or the third field of a
-`known_hosts` entry. For example:
+Starting with Antrea v2.8, SFTP uploads verify the server's identity by default. Set
+`spec.fileServer.hostPublicKey` to the base64-encoded SSH wire-format public key. The sample
+setup above sets `SFTP_HOST_PUBLIC_KEY` from the matching public key. For your own server,
+obtain the key from a trusted server administrator or a verified `known_hosts` entry.
+Use the second field of an OpenSSH `.pub` file or the third field of a `known_hosts` entry.
+For example:
 
 ```bash
 SFTP_HOST_PUBLIC_KEY=$(awk '{print $2}' /path/to/verified/ssh_host_ed25519_key.pub)
 ```
 
-Before upgrading to Antrea v2.8, update manifests and existing SFTP SupportBundleCollection
-resources to include the verified key. Started or
-completed collections cannot be updated; recreate them with the key if another collection
-is needed. Uploads without a key will fail after the upgrade.
+If you deliberately want to skip verification, set
+`spec.fileServer.insecureSkipHostKeyVerification: true` and omit `hostPublicKey`. An upload
+in this mode may send support bundles and credentials to an impersonating server. The
+opt-out requires the Antrea v2.8 CRDs.
+
+Before upgrading to Antrea v2.8, update existing SupportBundleCollection resources and
+manifests that use SFTP with a verified key. Uploads without either setting will fail after
+the upgrade. Started or completed collections cannot be updated. Create a new collection
+with the updated configuration if another collection is needed.
 
 Then we can apply the following YAML files. The first one is to collect support
 bundle on K8s Nodes "worker1" and "worker2": "worker1" is specified by the name,

@@ -639,9 +639,13 @@ func (c *Controller) uploadPackets(ctx context.Context, pc *crdv1alpha1.PacketCa
 		serverAuth.BasicAuthentication.Username,
 		serverAuth.BasicAuthentication.Password,
 		pc.Spec.FileServer.HostPublicKey,
+		pc.Spec.FileServer.InsecureSkipHostKeyVerification,
 	)
 	if err != nil {
 		return fmt.Errorf("failed to generate SSH client config: %w", err)
+	}
+	if pc.Spec.FileServer.InsecureSkipHostKeyVerification {
+		klog.Warningln(sftp.HostKeyVerificationWarning, "for PacketCapture", pc.Name)
 	}
 	return uploader.Upload(pc.Spec.FileServer.URL, c.generatePacketsPathForServer(pc.Name), cfg, outputFile)
 }

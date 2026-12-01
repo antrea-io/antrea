@@ -239,7 +239,7 @@ func TestSupportBundleCollection(t *testing.T) {
 	t.Run("without ssh host key is rejected", func(t *testing.T) {
 		sbc := newTestSupportBundleCollection("sbc-1", nodeNames, svc.Spec.ClusterIP, nil)
 		_, err := data.CRDClient.CrdV1alpha1().SupportBundleCollections().Create(t.Context(), sbc, metav1.CreateOptions{})
-		require.ErrorContains(t, err, "host public key must be specified")
+		require.ErrorContains(t, err, "specify hostPublicKey or set insecureSkipHostKeyVerification to true")
 	})
 	t.Run("with invalid ssh host key", func(t *testing.T) {
 		expectedStatus := crdv1alpha1.SupportBundleCollectionStatus{

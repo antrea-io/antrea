@@ -19,6 +19,7 @@ import (
 	"io"
 	"net/url"
 	"path"
+	"strings"
 	"time"
 
 	"github.com/pkg/sftp"
@@ -32,15 +33,20 @@ const (
 )
 
 func ParseSFTPUploadUrl(uploadUrl string) (*url.URL, error) {
+	// A delimiter in the upload path does not introduce a scheme.
+	prefix, _, hasScheme := strings.Cut(uploadUrl, "://")
+	if !hasScheme || strings.ContainsAny(prefix, "/?#") {
+		uploadUrl = "sftp://" + uploadUrl
+	}
 	parsedURL, err := url.Parse(uploadUrl)
 	if err != nil {
-		parsedURL, err = url.Parse("sftp://" + uploadUrl)
-		if err != nil {
-			return nil, err
-		}
+		return nil, err
 	}
 	if parsedURL.Scheme != "sftp" {
 		return nil, fmt.Errorf("not sftp protocol")
+	}
+	if parsedURL.Hostname() == "" || parsedURL.Port() == "" {
+		return nil, fmt.Errorf("missing host or port in SFTP URL")
 	}
 	return parsedURL, nil
 }

@@ -496,6 +496,14 @@ func (m *BundleFileServer) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	i--
+	if m.InsecureSkipHostKeyVerification {
+		dAtA[i] = 1
+	} else {
+		dAtA[i] = 0
+	}
+	i--
+	dAtA[i] = 0x18
 	if m.HostPublicKey != nil {
 		i -= len(m.HostPublicKey)
 		copy(dAtA[i:], m.HostPublicKey)
@@ -2760,6 +2768,7 @@ func (m *BundleFileServer) Size() (n int) {
 		l = len(m.HostPublicKey)
 		n += 1 + l + sovGenerated(uint64(l))
 	}
+	n += 2
 	return n
 }
 
@@ -3691,6 +3700,7 @@ func (this *BundleFileServer) String() string {
 	s := strings.Join([]string{`&BundleFileServer{`,
 		`URL:` + fmt.Sprintf("%v", this.URL) + `,`,
 		`HostPublicKey:` + valueToStringGenerated(this.HostPublicKey) + `,`,
+		`InsecureSkipHostKeyVerification:` + fmt.Sprintf("%v", this.InsecureSkipHostKeyVerification) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -5322,6 +5332,26 @@ func (m *BundleFileServer) Unmarshal(dAtA []byte) error {
 				m.HostPublicKey = []byte{}
 			}
 			iNdEx = postIndex
+		case 3:
+			if wireType != 0 {
+				return fmt.Errorf("proto: wrong wireType = %d for field InsecureSkipHostKeyVerification", wireType)
+			}
+			var v int
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				v |= int(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			m.InsecureSkipHostKeyVerification = bool(v != 0)
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])
