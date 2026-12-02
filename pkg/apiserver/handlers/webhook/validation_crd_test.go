@@ -23,9 +23,24 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	admissionv1 "k8s.io/api/admission/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 func TestHandlerForValidateFunc(t *testing.T) {
+	largeObject := json.RawMessage(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"large"},"data":{"value":"` +
+		string(bytes.Repeat([]byte{'a'}, 2_350_000)) + `"}}`)
+	largeUpdateReview := &admissionv1.AdmissionReview{
+		Request: &admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Object:    runtime.RawExtension{Raw: largeObject},
+			OldObject: runtime.RawExtension{Raw: largeObject},
+		},
+	}
+	largeUpdateBody, err := json.Marshal(largeUpdateReview)
+	assert.NoError(t, err)
+	assert.Greater(t, len(largeUpdateBody), 4*1024*1024)
+	assert.LessOrEqual(t, len(largeUpdateBody), maxRequestBodySize)
+
 	testCases := []struct {
 		name               string
 		contentType        string
@@ -59,6 +74,12 @@ func TestHandlerForValidateFunc(t *testing.T) {
 			contentType:        contentTypeJson,
 			requestBody:        make([]byte, maxRequestBodySize+1),
 			expectedStatusCode: http.StatusBadRequest,
+		},
+		{
+			name:               "large update request body within limit",
+			contentType:        contentTypeJson,
+			requestBody:        largeUpdateBody,
+			expectedStatusCode: http.StatusOK,
 		},
 	}
 

@@ -25,7 +25,7 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const maxRequestBodySize = 4 * 1024 * 1024 // 4 MiB
+const maxRequestBodySize = 7 * 1024 * 1024 // 7 MiB
 
 type validateFunc func(*admv1.AdmissionReview) *admv1.AdmissionResponse
 
