@@ -1833,7 +1833,9 @@ func (f *featureNetworkPolicy) conjunctionActionFlow(conjunctionID uint32, table
 }
 
 // conjunctionActionDenyFlow generates the flow to mark the packet to be denied (dropped or rejected) if policyRuleConjunction
-// ID is matched. Any matched flow will be dropped in corresponding metric tables.
+// ID is matched. Any matched flow will be dropped in corresponding metric tables. The flow loads APDenyRegMark together
+// with the conjunction ID, which is how the antrea-agent tells an Antrea-native policy deny from a K8s NetworkPolicy
+// default drop (see isK8sDefaultDeny in pkg/agent/controller/networkpolicy).
 func (f *featureNetworkPolicy) conjunctionActionDenyFlow(conjunctionID uint32, table binding.Table, priority *uint16,
 	disposition uint32, enableLogging bool) binding.Flow {
 	ofPriority := *priority
@@ -2061,7 +2063,11 @@ func (f *featureNetworkPolicy) conjunctiveMatchFlow(tableID uint8, matchPairs []
 	return fb.Cookie(f.cookieAllocator.Request(f.category).Raw()).Done()
 }
 
-// defaultDropFlow generates the flow to drop packets if the match condition is matched.
+// defaultDropFlow generates the flow to drop packets if the match condition is matched. It is used for the K8s
+// NetworkPolicy isolation drop in tables EgressDefaultRule and IngressDefaultRule. The PacketIn message it sends only
+// carries DispositionDropRegMark, and neither APDenyRegMark nor APConjIDField: this is what lets the antrea-agent
+// identify a K8s NetworkPolicy default drop (see isK8sDefaultDeny in pkg/agent/controller/networkpolicy). Do not load
+// APDenyRegMark here.
 func (f *featureNetworkPolicy) defaultDropFlow(table binding.Table, matchPairs []matchPair, enableLogging bool) binding.Flow {
 	cookieID := f.cookieAllocator.Request(f.category).Raw()
 	fb := table.BuildFlow(priorityNormal).Cookie(cookieID)
@@ -2790,16 +2796,22 @@ func (f *featureMulticast) igmpPktInFlows() []binding.Flow {
 		sourceMarks = append(sourceMarks, FromTunnelRegMark)
 	}
 	for _, m := range sourceMarks {
+		// Set a custom category for the IGMP packets, and then send it to antrea-agent. Then antrea-agent can identify
+		// the local multicast group and its members in the meanwhile.
+		// Do not set dst IP address because IGMPv1 report message uses target multicast group as IP destination in
+		// the packet.
+		fb := MulticastRoutingTable.ofTable.BuildFlow(priorityHigh).
+			Cookie(f.cookieAllocator.Request(f.category).Raw()).
+			MatchProtocol(binding.ProtocolIGMP).
+			MatchRegMark(m)
+		// TODO: Pod and tunnel sources currently share PacketInMeterIDIGMP. They should use separate
+		// meters and packet-in queues with dedicated, lower rate limits so that a local Pod flooding
+		// IGMP packets cannot starve reports from remote Nodes.
+		if f.ovsMetersAreSupported {
+			fb = fb.Action().Meter(PacketInMeterIDIGMP)
+		}
 		flows = append(flows,
-			// Set a custom category for the IGMP packets, and then send it to antrea-agent. Then antrea-agent can identify
-			// the local multicast group and its members in the meanwhile.
-			// Do not set dst IP address because IGMPv1 report message uses target multicast group as IP destination in
-			// the packet.
-			MulticastRoutingTable.ofTable.BuildFlow(priorityHigh).
-				Cookie(f.cookieAllocator.Request(f.category).Raw()).
-				MatchProtocol(binding.ProtocolIGMP).
-				MatchRegMark(m).
-				Action().SendToController([]byte{uint8(PacketInCategoryIGMP)}, false).
+			fb.Action().SendToController([]byte{uint8(PacketInCategoryIGMP)}, false).
 				Done())
 	}
 	return flows
@@ -2889,9 +2901,10 @@ func NewClient(bridgeName string,
 	if c.ovsMetersAreSupported {
 		// Pre-initialize the map with all possible keys to avoid concurrent updates and potential race conditions later.
 		c.ovsMeterPacketDrops = map[int]*atomic.Int64{
-			PacketInMeterIDNP:  {},
-			PacketInMeterIDTF:  {},
-			PacketInMeterIDDNS: {},
+			PacketInMeterIDNP:   {},
+			PacketInMeterIDTF:   {},
+			PacketInMeterIDDNS:  {},
+			PacketInMeterIDIGMP: {},
 		}
 	}
 	return c

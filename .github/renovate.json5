@@ -3,13 +3,14 @@
   extends: [
     "config:base",
     ":gitSignOff", // Add commit Sign-Off for renovate commits
+    "helpers:pinGitHubActionDigests", // Pins GitHub Actions to exact commit SHAs for security
   ],
 
   // Allow only certain package managers and implicitly disable all others
   enabledManagers: ["gomod", "github-actions"],
 
   // Active release branches
-  baseBranches: ["main", "release-2.7", "release-2.6", "release-2.5"],
+  baseBranches: ["main", "release-2.7", "release-2.6"],
   prConcurrentLimit: 9,
   prHourlyLimit: 0,
 
@@ -22,9 +23,18 @@
   // Labels to include in the PR
   labels: ["dependencies"],
 
+  // Require a 3-day stabilization period before updating to a new release, to reduce exposure to
+  // supply chain attacks: compromised releases are typically detected and yanked within this window.
+  // This applies to all enabled managers. A release with no known timestamp is never considered
+  // stable, and the corresponding update will be listed as pending in the Dependency Dashboard.
+  minimumReleaseAge: "3 days",
+
   // Enabling security updates based on GitHub's Dependabot-style security alerts
   vulnerabilityAlerts: {
     enabled: true,
+    // Security updates are not subject to the stabilization period. This is already the Renovate
+    // default, but we make it explicit. It also applies to OSV vulnerability alerts.
+    minimumReleaseAge: null,
   },
 
   // GitHub vulnerability alerts only reflect the default branch. Supplement them with OSV
@@ -36,7 +46,7 @@
     // Disable all regular updates for active release branches
     // Don't write any rules before this rule
     {
-      matchBaseBranches: ["release-2.7", "release-2.6", "release-2.5"],
+      matchBaseBranches: ["release-2.7", "release-2.6"],
       enabled: false,
     },
 
@@ -113,6 +123,15 @@
       groupSlug: "aws-sdk-go-v2",
       matchBaseBranches: ["main"],
       addLabels: ["go"],
+    },
+
+    // Group all go.opentelemetry.io modules into a single PR since they are released together
+    {
+      matchManagers: ["gomod"],
+      matchPackagePrefixes: ["go.opentelemetry.io/"],
+      groupName: "OpenTelemetry Go",
+      groupSlug: "opentelemetry-go",
+      matchBaseBranches: ["main"],
     },
 
     // Only allow patch updates for these dependencies

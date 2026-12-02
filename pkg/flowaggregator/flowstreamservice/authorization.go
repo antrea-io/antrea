@@ -17,6 +17,7 @@ package flowstreamservice
 import (
 	"context"
 	"fmt"
+	"iter"
 	"strings"
 	"time"
 
@@ -70,7 +71,7 @@ const (
 	// because antrea-ui restricts a non-cluster-scope user to pick a single namespace to observe
 	// flows. If this changes in the future, we can set the value to be greater than one.
 	maxRequestedNamespaces = 1
-	// maxIdentityNamespacesPerStream bounds the size of one stream's own identity-decision cache.
+	// maxPeerNamespacesPerStream bounds the size of one stream's own peer Namespace tier cache.
 	// Unlike maxRequestedNamespaces, these Namespaces are discovered from traffic rather than named
 	// by the client, so a client cannot stay under this by asking for less. It is not what protects
 	// kube-apiserver from a stream fanning out across many distinct Namespaces: the delegating
@@ -79,19 +80,19 @@ const (
 	// so a Namespace evicted here for being the least recently seen still resolves from that shared
 	// cache rather than costing a fresh round trip, unless it has also fallen out of it. This bound
 	// only keeps a single long-lived stream's own bookkeeping from growing without limit.
-	maxIdentityNamespacesPerStream = 250
+	maxPeerNamespacesPerStream = 250
 
-	// authorizationCheckTimeout bounds one authorization pass made while a stream is running: a
-	// call to Authorize, including every flows/identity SubjectAccessReview a newly-seen peer
-	// Namespace in its batch triggers, and a call to Revalidate. Both run on the goroutine serving
-	// the stream, on the same loop as the ring buffer consumer, and the stream context they are
-	// given has no deadline of its own. So without a bound, a slow or unreachable API server would
-	// have each check retry with backoff — DefaultAuthWebhookRetryBackoff alone sleeps ~4s across
-	// its attempts, on top of each attempt's own latency — and a pass making several checks would
-	// stall for that many multiples of it, starving the consumer, which the buffer then sees as a
-	// slow reader. Each caller wraps its own context once and passes that one context down, so the
-	// bound is per pass rather than per check: once the budget is spent, a remaining check that the
-	// delegating authorizer has not already cached fails immediately rather than retrying.
+	// authorizationCheckTimeout bounds one authorization pass made while a stream is running: an
+	// iteration over Authorized(), including every "flows" and "flows/identity" SARs in it, and a
+	// call to Revalidate(). Both run on the goroutine serving the stream, on the same loop as the
+	// ring buffer consumer, and the stream context they are given has no deadline of its own. So
+	// without a bound, a slow or unreachable API server would have each check retry with backoff:
+	// DefaultAuthWebhookRetryBackoff alone sleeps ~4s across its attempts, on top of each attempt's
+	// own latency — and a pass making several checks would stall for that many multiples of it,
+	// starving the consumer, which the buffer then sees as a slow reader. Each caller wraps its own
+	// context once and passes that one context down, so the bound is per pass rather than per check:
+	// once the budget is spent, a remaining check that the delegating authorizer has not already
+	// cached fails immediately rather than retrying.
 	authorizationCheckTimeout = 2 * time.Second
 
 	// clusterScope is how the cluster-wide scope is named in log messages. A SubjectAccessReview
@@ -155,7 +156,7 @@ func (a *Authorizer) allowed(ctx context.Context, u user.Info, verb, subresource
 }
 
 // StreamAuthorization is one stream's authorization state: the scope it was opened with, and the
-// endpoint-identity decisions discovered while it runs. It is used from the single goroutine
+// disclosure tiers of peer Namespaces discovered while it runs. It is used from the single goroutine
 // serving that stream and is not safe for concurrent use.
 type StreamAuthorization struct {
 	authorizer *Authorizer
@@ -178,13 +179,27 @@ type StreamAuthorization struct {
 	// lastRevalidated is when the scope was last confirmed, either at stream open or by
 	// Revalidate.
 	lastRevalidated time.Time
-	// identity caches flows/identity decisions for Namespaces outside the authorized set, so
-	// that the same peer Namespace is not re-checked for every record. Entries expire after
-	// revalidationInterval, which normally costs nothing because the Authorizer's own cache
-	// answers the re-check, and the cache evicts its least recently seen entry once it holds
-	// maxIdentityNamespacesPerStream of them, rather than refusing to track any Namespace beyond
+	// peerNamespaceTiers caches the disclosure tier resolved for each Namespace outside the
+	// authorized set, so that the same peer Namespace is not re-checked for every record. Entries
+	// expire after revalidationInterval, which normally costs nothing because the Authorizer's own
+	// cache answers the re-check, and the cache evicts its least recently seen entry once it holds
+	// maxPeerNamespacesPerStream of them, rather than refusing to track any Namespace beyond
 	// that count for the rest of the stream's lifetime.
-	identity *cache.LRUExpireCache
+	peerNamespaceTiers *cache.LRUExpireCache
+	// peerTierFloor is the least the client may see of an endpoint in ANY peer Namespace, according
+	// to what it holds cluster-wide: tierFull for the stream's verb on "flows", tierIdentity for get
+	// on "flows/identity", and tierFlow for neither. A SAR is only made for a peer Namespace if it
+	// could improve on this floor. It is resolved once a peer Namespace is first seen, and again
+	// once peerTierFloorExpiry has passed. If a re-check cannot complete, the last resolved floor is
+	// kept unless a check in the same pass ruled it out; a stream that has never resolved a floor
+	// starts at tierFlow. When the batch's authorizationCheckTimeout ran out (which includes the case
+	// where authorizer encountered retriable errors such as 429 or 5xx, and the backoff ran past the
+	// timeout), peerTierFloorExpiry is left as-is so that the next lookup can try again; when the API
+	// server returned an error that is not retried, such as a refused connection, the next re-check
+	// waits for revalidationInterval as usual. Every entry in peerNamespaceTiers was resolved against
+	// the current floor, so that cache is reset whenever the floor changes.
+	peerTierFloor       disclosureTier
+	peerTierFloorExpiry time.Time
 }
 
 // NewStreamAuthorization validates the scope of a GetFlows request and authorizes it, returning
@@ -208,12 +223,13 @@ func (a *Authorizer) NewStreamAuthorization(ctx context.Context, u user.Info, re
 		verb = watchVerb
 	}
 	sa := &StreamAuthorization{
-		authorizer:      a,
-		user:            u,
-		verb:            verb,
-		clusterWide:     req.GetClusterWide(),
-		lastRevalidated: time.Now(),
-		identity:        cache.NewLRUExpireCache(maxIdentityNamespacesPerStream),
+		authorizer:         a,
+		user:               u,
+		verb:               verb,
+		clusterWide:        req.GetClusterWide(),
+		lastRevalidated:    time.Now(),
+		peerNamespaceTiers: cache.NewLRUExpireCache(maxPeerNamespacesPerStream),
+		peerTierFloor:      tierFlow,
 	}
 
 	requested, err := requestedNamespaces(req)
@@ -340,29 +356,37 @@ func (sa *StreamAuthorization) Revalidate(ctx context.Context) error {
 	return nil
 }
 
-// Authorize applies the stream's authorization to a batch of records, dropping the ones the
-// client may not observe at all and substituting a redacted copy for the ones it may only observe
-// in part.
+// Authorized applies the stream's authorization to a batch of records, yielding the index of
+// flows the client may observe, in order, paired with the form it may observe it in.
+// A record is dropped entirely if the client may not observe it at all, and a redacted copy is
+// yielded for one it may only observe in part. The index is the record's position in flows.
 //
-// The whole call is bounded by authorizationCheckTimeout, without which a batch with several
+// The whole iteration is bounded by authorizationCheckTimeout, without which a batch with several
 // never-seen peer Namespaces would stall for multiples of that timeout while the API server is slow
-// or unreachable. Passing that one context down to every canIdentify call caps the batch as a
+// or unreachable. Passing that one context down to every resolveTierForPeer call caps the batch as a
 // whole: a Namespace looked up once the budget is spent, and not already cached by the delegating
-// authorizer, fails immediately rather than retrying, and is left unidentified for this batch
-// without that being cached as a decision.
-func (sa *StreamAuthorization) Authorize(ctx context.Context, flows []*flowpb.Flow) []*flowpb.Flow {
-	if sa.clusterWide {
-		return flows
-	}
-	ctx, cancel := context.WithTimeout(ctx, authorizationCheckTimeout)
-	defer cancel()
-	authorized := flows[:0]
-	for _, f := range flows {
-		if af := sa.authorizeFlow(ctx, f); af != nil {
-			authorized = append(authorized, af)
+// authorizer, fails immediately rather than retrying, and gets only the last resolved cluster-wide
+// floor tier for this batch, without that being cached as a decision.
+func (sa *StreamAuthorization) Authorized(ctx context.Context, flows []*flowpb.Flow) iter.Seq2[int, *flowpb.Flow] {
+	return func(yield func(int, *flowpb.Flow) bool) {
+		if sa.clusterWide {
+			for i, f := range flows {
+				if !yield(i, f) {
+					return
+				}
+			}
+			return
+		}
+		ctx, cancel := context.WithTimeout(ctx, authorizationCheckTimeout)
+		defer cancel()
+		for i, f := range flows {
+			if af := sa.authorizeFlow(ctx, f); af != nil {
+				if !yield(i, af) {
+					return
+				}
+			}
 		}
 	}
-	return authorized
 }
 
 // authorizeFlow returns the record the client is allowed to observe, or nil if the record must be
@@ -370,37 +394,88 @@ func (sa *StreamAuthorization) Authorize(ctx context.Context, flows []*flowpb.Fl
 // otherwise: a record is owned by the ring buffer and broadcast to every other stream, so it must
 // never be modified in place.
 //
-// A record is observable if either of its endpoints is in the authorized set. Requiring both would
-// hide precisely the cross-namespace flows a user needs — "my egress to a service I cannot see was
-// dropped" is the primary debugging case. A record with neither endpoint in the set, which
-// includes every record with no Kubernetes metadata at all, is observable only cluster-wide.
+// A record is observable in two cases, both decided by the scope the stream was opened for:
 //
-// Each endpoint is then disclosed at its own tier, resolved independently of the other's.
+//   - The stream is opened for the Namespace that initiated the connection. The record is always
+//     visible whether the connection was established or dropped, and in the latter case, the client
+//     would care to understand "what dropped my egress to that service".
+//   - The stream is opened for the Namespace that received the connection, and the connection
+//     reached its Namespace boundary: see reachedDstNamespaceBoundary. A connection initiated by a
+//     peer Namespace and dropped before that, either by a policy of the peer's Namespace or by a
+//     cluster-scoped policy, never became the destination Namespace's concern. It is thus observable
+//     only on a stream opened for the peer's Namespace, or cluster-wide.
+//
+// A record with neither endpoint in the stream's scope, which includes every record with no
+// Kubernetes metadata at all, is observable only cluster-wide.
+//
+// Each Namespace segment is then disclosed at its own tier, resolved independently of the other's,
+// cluster-scoped policies are disclosed at the tier the client holds cluster-wide, and the
+// destination Service at the tier of its own Namespace, which need not be the destination
+// endpoint's.
 func (sa *StreamAuthorization) authorizeFlow(ctx context.Context, f *flowpb.Flow) *flowpb.Flow {
 	k8s := f.GetK8S()
 	sourceNamespace := k8s.GetSourcePodNamespace()
 	destinationNamespace := k8s.GetDestinationPodNamespace()
 	sourceInScope := sa.namespaces.Has(sourceNamespace)
 	destinationInScope := sa.namespaces.Has(destinationNamespace)
-	if !sourceInScope && !destinationInScope {
+	if !sourceInScope && (!destinationInScope || !reachedDstNamespaceBoundary(k8s)) {
 		return nil
 	}
 	source := sa.tierFor(ctx, sourceNamespace, sourceInScope)
 	destination := sa.tierFor(ctx, destinationNamespace, destinationInScope)
-	if source == tierFull && destination == tierFull {
+	cluster := tierFull
+	if clusterScopedPolicyApplied(k8s) {
+		cluster = sa.peerTierFloorClusterWide(ctx)
+	}
+	service := tierFull
+	if hasDestinationService(k8s) {
+		// A Service whose name could not be resolved has no Namespace, and is withheld.
+		serviceNamespace, _ := destinationService(k8s.GetDestinationServicePortName())
+		service = sa.tierFor(ctx, serviceNamespace, sa.namespaces.Has(serviceNamespace))
+	}
+	if source == tierFull && destination == tierFull && service == tierFull && cluster.identifies() {
 		return f
 	}
-	return redactFlow(f, source, destination)
+	return redactFlow(f, source, destination, cluster, service)
+}
+
+// hasDestinationService reports whether the record carries any field of a destination Service.
+func hasDestinationService(k8s *flowpb.Kubernetes) bool {
+	return k8s.GetDestinationServicePortName() != "" || k8s.GetDestinationServiceUid() != "" ||
+		k8s.GetDestinationServiceIp() != nil || k8s.GetDestinationClusterIp() != nil || //nolint:staticcheck
+		k8s.GetDestinationServicePort() != 0
+}
+
+// reachedDstNamespaceBoundary reports whether the record shows a connection that got as far as the
+// destination's Namespace: it was allowed, or it was denied by a policy of that Namespace. A K8s
+// NetworkPolicy only denies through its implicit isolation drop, for which the agent reports the
+// policy type but not its Namespace, and it only selects Pods of its own Namespace, so the type alone
+// qualifies. Otherwise, the policy's Namespace must be the destination's: a cluster-scoped policy has
+// none, and a policy of another Namespace is not the destination's. A record that also shows an egress
+// denial never reached the destination, since the policy that stopped it is the source side's.
+func reachedDstNamespaceBoundary(k8s *flowpb.Kubernetes) bool {
+	if connectionAllowed(k8s) {
+		return true
+	}
+	if !denyAction(k8s.GetIngressNetworkPolicyRuleAction()) ||
+		denyAction(k8s.GetEgressNetworkPolicyRuleAction()) {
+		return false
+	}
+	policyType := k8s.GetIngressNetworkPolicyType()
+	return namespacedPolicy(policyType) &&
+		(policyType == flowpb.NetworkPolicyType_NETWORK_POLICY_TYPE_K8S ||
+			k8s.GetIngressNetworkPolicyNamespace() == k8s.GetDestinationPodNamespace())
 }
 
 // tierFor resolves how much of an endpoint in the given Namespace may be disclosed:
 //
 //  1. the Namespace is in the authorized set, which the caller has already established, so
 //     everything the record carries for that endpoint is disclosed, at no API cost;
-//  2. otherwise the client holds get on flows/identity there — one cached SubjectAccessReview —
-//     so the endpoint and the policy evaluated on its side are identifiable, but its placement is
-//     not;
-//  3. otherwise the endpoint is unidentified.
+//  2. the client holds the stream's verb on "flows" there, i.e. it could have opened
+//     this same stream for that Namespace, so the endpoint is disclosed in full as well;
+//  3. the client holds get on "flows/identity" there, so the endpoint and the namespaced
+//     policies of its Namespace are identifiable;
+//  4. otherwise the endpoint is unidentified.
 //
 // An endpoint with no Namespace at all is unidentified: there is no Namespace whose owner could
 // have granted anything about it. For a genuinely external endpoint there is nothing to withhold
@@ -412,40 +487,168 @@ func (sa *StreamAuthorization) tierFor(ctx context.Context, namespace string, in
 	if namespace == "" {
 		return tierFlow
 	}
-	if sa.canIdentify(ctx, namespace) {
-		return tierIdentity
-	}
-	return tierFlow
+	return sa.resolveTierForPeer(ctx, namespace)
 }
 
-// canIdentify reports whether the client may identify endpoints in a Namespace it cannot observe
-// flows for. Decisions are cached for the stream and expire after revalidationInterval, so that
-// granting or revoking flows/identity takes effect on a running stream. The cache holds at most
-// maxIdentityNamespacesPerStream entries, evicting whichever Namespace it holds that was least
-// recently asked about to make room for a new one — a Namespace evicted this way is simply
-// re-checked, at the same cost as one never seen before, not permanently denied.
+// resolveTierForPeer resolves the tier of an endpoint in a Namespace outside the authorized set.
+// Tiers are cached for the stream and expire after revalidationInterval, so that granting or
+// revoking "flows" or "flows/identity" takes effect on a running stream. The cache holds at most
+// maxPeerNamespacesPerStream entries, evicting whichever Namespace it holds that was least recently
+// asked about to make room for a new one — a Namespace evicted is simply re-checked when encountered
+// later, at the same cost as one never seen before.
 //
-// It fails closed: whatever goes wrong, the endpoint is left unidentified. An error the API server
-// itself gave is cached like any other denial, so that a failing check is not repeated for every
-// record while the API server is unavailable. An error from ctx being done is not cached: that is
-// the batch's authorizationCheckTimeout budget having been spent by earlier checks, or the client
-// having gone away, and this Namespace was never actually asked about — holding it at the Flow tier
-// for a whole revalidationInterval on the strength of a check that never happened would penalize
-// every never-seen peer in a batch for one slow SubjectAccessReview, which is likeliest at stream
-// open, when draining history brings many new peers at once.
-func (sa *StreamAuthorization) canIdentify(ctx context.Context, namespace string) bool {
-	if allowed, ok := sa.identity.Get(namespace); ok {
-		return allowed.(bool)
+// What the client holds cluster-wide sets a floor for every peer, resolved in peerTierFloorClusterWide
+// and cached for revalidationInterval: a Namespace is then only checked for what could improve on that
+// baseline disclosure tier.
+//
+// A per-Namespace check fails closed: one that fails counts as denied. Whether that result is cached
+// depends on why the check failed:
+//   - The API server returned an error. The denial is cached so that the check is not retried for
+//     every record while the API server is unavailable.
+//   - ctx is done, because earlier checks in the same batch used up its authorizationCheckTimeout
+//     budget, or because the client went away. The remaining checks are still made, since the
+//     delegating authorizer answers one it has cached without reaching the API server. The endpoint
+//     gets the fullest tier a completed check allowed, or else the last resolved cluster-wide floor
+//     tier (tierFlow if the stream has never resolved one), for this batch only, and nothing is
+//     cached. At least one check for this Namespace went unanswered, so caching the result would
+//     keep the peer at that tier for a whole revalidationInterval.
+//
+// The two kinds of check differ in what they fall back to when they cannot complete, whether on an
+// error or a timeout. A per-Namespace check fails closed to the floor, even if the peer resolved to a
+// fuller tier before its entry expired. The floor itself keeps the last resolved one instead (see
+// peerTierFloorClusterWide): it stands in for the per-Namespace checks that were skipped under it,
+// so when its re-check cannot complete every peer is affected at once and there is no per-Namespace
+// decision left to answer from, whereas a per-Namespace check that cannot complete affects only that
+// one peer.
+func (sa *StreamAuthorization) resolveTierForPeer(ctx context.Context, namespace string) disclosureTier {
+	floorTier := sa.peerTierFloorClusterWide(ctx)
+	if floorTier == tierFull {
+		return tierFull
 	}
-	allowed, err := sa.authorizer.allowed(ctx, sa.user, getVerb, identitySubresource, namespace)
-	if err != nil {
-		klog.V(2).ErrorS(err, "Failed to check endpoint identity disclosure, leaving the endpoint unidentified",
-			"user", sa.user.GetName(), "namespace", namespace)
-		if ctx.Err() != nil {
-			return false
+	if tier, ok := sa.peerNamespaceTiers.Get(namespace); ok {
+		return tier.(disclosureTier)
+	}
+	tier := floorTier
+	timedOut := false
+	for _, check := range peerDisclosureChecks(sa.verb) {
+		if check.tier >= floorTier {
+			// A lower value is a fuller disclosure, so this check could not improve on the floor.
+			continue
 		}
-		allowed = false
+		allowed, err := sa.authorizer.allowed(ctx, sa.user, check.verb, check.subresource, namespace)
+		if err != nil {
+			klog.V(2).ErrorS(err, "Failed to check endpoint disclosure, falling back to a lower tier",
+				"user", sa.user.GetName(), "namespace", namespace, "verb", check.verb, "subresource", check.subresource)
+			if ctx.Err() != nil {
+				// The next check can still be answered from the delegating authorizer's cache.
+				timedOut = true
+			}
+		}
+		if allowed {
+			tier = check.tier
+			break
+		}
 	}
-	sa.identity.Add(namespace, allowed, revalidationInterval)
-	return allowed
+	if timedOut {
+		return tier
+	}
+	sa.peerNamespaceTiers.Add(namespace, tier, revalidationInterval)
+	return tier
+}
+
+// peerDisclosureCheck is one SubjectAccessReview that resolves disclosure tier for a peer Namespace.
+type peerDisclosureCheck struct {
+	verb        string
+	subresource string
+	tier        disclosureTier
+}
+
+// peerDisclosureChecks lists the SubjectAccessReviews that resolve a Namespace's disclosure tier, in
+// the order they are made: the fullest tier first, for a stream opened with the given verb.
+func peerDisclosureChecks(streamVerb string) []peerDisclosureCheck {
+	return []peerDisclosureCheck{
+		{verb: streamVerb, tier: tierFull},
+		{verb: getVerb, subresource: identitySubresource, tier: tierIdentity},
+	}
+}
+
+// peerTierFloorClusterWide returns the tier every peer Namespace is at least disclosed in, which is
+// also the tier of the cluster segment, where cluster-scoped policies live, according to what the
+// client holds cluster-wide: tierFull for the stream's verb on "flows", tierIdentity for
+// get on "flows/identity", and tierFlow for neither. The decision is cached for revalidationInterval,
+// like a peer's tier, so that a grant or revocation takes effect on a running stream. A changed floor
+// resets peerNamespaceTiers, whose entries would otherwise keep the old floor until they expire.
+//
+// A check that cannot complete, whether because the API server returned an error or because ctx is
+// done, is not a denial: nothing was observed about what the client holds. The last resolved floor is
+// then kept, unless a check that did complete in the same pass ruled it out or observed a fuller
+// tier, so that an API server problem does not redact what the client is entitled to. This is the
+// same as Revalidate() keeping the previous decision when its check cannot complete. A stream that
+// has never resolved a floor gets tierFlow, which fails towards the per-Namespace checks rather than
+// towards disclosure.
+//
+// An error that the delegating authorizer does not retry, such as a refused connection, does not stop
+// the remaining checks, and the result is cached for revalidationInterval like any other, so the error
+// is not retried for every record. An error that it does retry, such as a 429 or a 5xx, backs off past
+// authorizationCheckTimeout, so a persistent one ends up with ctx done instead. Once ctx is done, the
+// remaining checks are still made: the delegating authorizer answers one it has cached, possibly for
+// another stream from the same subject, without reaching the API server, and fails one it has not
+// cached immediately. The pass's result is then not cached, letting the next lookup try again.
+//
+// Whatever the pass ends with is stored as the floor, so a peer tier the caller resolves against it is
+// consistent with it, and is discarded along with peerNamespaceTiers if a later pass changes it.
+func (sa *StreamAuthorization) peerTierFloorClusterWide(ctx context.Context) disclosureTier {
+	if time.Now().Before(sa.peerTierFloorExpiry) {
+		return sa.peerTierFloor
+	}
+	tier := tierFlow
+	// failed is set when a check could not complete, and timedOut when that was because ctx is done,
+	// in which case no uncached check left in this pass can complete either. previousFloorStands is
+	// cleared once the check for the last resolved floor's own tier is denied.
+	failed, timedOut, previousFloorStands := false, false, true
+	for _, check := range peerDisclosureChecks(sa.verb) {
+		allowed, err := sa.authorizer.allowed(ctx, sa.user, check.verb, check.subresource, "")
+		if err != nil {
+			klog.V(2).ErrorS(err, "Failed to check cluster-wide endpoint disclosure",
+				"user", sa.user.GetName(), "scope", clusterScope, "verb", check.verb, "subresource", check.subresource)
+			failed = true
+			if ctx.Err() != nil {
+				timedOut = true
+			}
+			// The next check can still complete: against the API server after an error that is not
+			// retried, or from the delegating authorizer's cache once ctx is done. It could observe a
+			// lesser tier as allowed, or rule out the last resolved floor.
+			continue
+		}
+		if allowed {
+			tier = check.tier
+			break
+		}
+		// tier is checked and not allowed
+		if check.tier == sa.peerTierFloor {
+			previousFloorStands = false
+		}
+	}
+	if failed && previousFloorStands && sa.peerTierFloor < tier {
+		// A lower value is a fuller disclosure: nothing in this pass ruled out the last resolved
+		// floor, and nothing better than this tier was observed, so keep the last resolved floor.
+		tier = sa.peerTierFloor
+	}
+	if tier != sa.peerTierFloor {
+		// Start a fresh peerNamespaceTiers cache: every entry in it was resolved against the
+		// previous floor.
+		sa.peerNamespaceTiers = cache.NewLRUExpireCache(maxPeerNamespacesPerStream)
+	}
+	// This updates peerTierFloor even when the pass was cut short, so that a tier ruled out in
+	// this pass is not kept by the next lookup, even for the next record of the same batch, if that
+	// lookup fails on the check that ruled it out.
+	sa.peerTierFloor = tier
+	if timedOut {
+		return tier
+	}
+	// An error that the delegating authorizer does not retry is not retried here as well: the
+	// delegating authorizer does not cache errors, so retrying it on every lookup would cost
+	// a SubjectAccessReview per record while the API server is failing.
+	sa.peerTierFloorExpiry = time.Now().Add(revalidationInterval)
+	return tier
 }

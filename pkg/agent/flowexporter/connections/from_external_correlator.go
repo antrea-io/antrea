@@ -17,9 +17,8 @@ package connections
 import (
 	"fmt"
 	"net/netip"
-	"sync"
-	"time"
 
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
 	"antrea.io/antrea/v2/pkg/agent/flowexporter/connection"
@@ -30,29 +29,52 @@ import (
 const (
 	// DefaultZone is the conntrack zone used for pre-NAT (default/zone-0) flows.
 	DefaultZone = 0
-	// defaultTTL is the threshold for expiring connections in the FromExternalCorrelator.
-	defaultTTL = time.Minute
-	// defaultCleanUpInterval is how often the background cleanup runs.
-	defaultCleanUpInterval = 5 * time.Second
 )
 
 // ExternalCorrelator correlates default-zone conntrack with Antrea-zone flows for
 // external-to-pod export. Correlation is performed in the poller before fan-out to connection
 // store subscribers, so all destinations see the same already-correlated connection state.
 type ExternalCorrelator interface {
-	IngestDefaultZoneFlow(conn *connection.Connection)
-	CorrelateIfExternal(conn *connection.Connection) bool
+	// Correlate is called once per poll, with the default-zone and Antrea-zone connections
+	// dumped during that poll. It updates the matching Antrea-zone connections in place. The
+	// default zone must have been dumped after the Antrea zones (see Poller.Poll). Correlate
+	// must not be called concurrently: the state carried across calls assumes sequential polls.
+	Correlate(defaultZoneConns, antreaZoneConns []*connection.Connection)
 }
 
 // FromExternalCorrelator correlates default-zone (pre-Antrea DNAT/SNAT) connections with
 // Antrea-zone connections so external client IP information can be preserved on exported flows.
+//
+// It only keeps state across polls for Antrea-zone connections that it has already correlated:
+// if the default-zone half of such a connection disappears before the Antrea-zone half (e.g., it
+// expires between the Antrea-zone dump and the default-zone dump of a poll), the last default-zone
+// snapshot keeps being used for that same Antrea-zone conntrack entry. As long as conntrack
+// timestamps are available, the snapshot is never applied to a different conntrack entry that
+// reuses the same 5-tuple, such as a later host-to-Pod connection whose source is the gateway IP
+// and whose source port happens to match a past masquerade port (see antreaZoneConnIdentity).
+//
+// It also identifies the Antrea-zone connections initiated by the host network stack of this Node
+// (e.g., by kubelet, or by a hostNetwork Pod), when the IPs of this Node are provided (see
+// Correlate). This requires the default zone to be the host's conntrack table, which is only the
+// case on Linux.
 type FromExternalCorrelator struct {
-	proxier         proxy.ProxyQuerier
-	nplQuerier      portcache.NPLQuerier
-	connections     map[correlatorKey]connectionItem
-	lock            sync.Mutex
-	ttl             time.Duration
-	cleanUpInterval time.Duration
+	proxier    proxy.ProxyQuerier
+	nplQuerier portcache.NPLQuerier
+	// nodeIPs holds the IPs of this Node known to the agent: its Node IPs, its transport IPs and
+	// its gateway IPs. As local addresses, they cannot be the original source address of a
+	// connection received by this Node, so a default-zone connection whose original source
+	// address is one of them was initiated by the host network stack of this Node.
+	nodeIPs sets.Set[netip.Addr]
+	// connections holds the default-zone snapshots ingested during the current poll.
+	connections map[correlatorKey]defaultZoneSnapshot
+	// hostNetworkConns holds the keys of the default-zone connections initiated by the host
+	// network of this Node ingested during the current poll (see hostNetworkKeyFromAntreaZoneConn).
+	hostNetworkConns map[correlatorKey]struct{}
+	// matched holds the snapshots used to correlate Antrea-zone connections during the previous
+	// poll, keyed by the identity of the Antrea-zone conntrack entry they were applied to.
+	matched map[antreaZoneConnIdentity]defaultZoneSnapshot
+	// nextMatched is populated during the current poll, and replaces matched at the end of it.
+	nextMatched map[antreaZoneConnIdentity]defaultZoneSnapshot
 }
 
 // correlatorKey is the five-tuple used to match a default-zone (pre-NAT) conntrack entry to its
@@ -106,6 +128,13 @@ type defaultZoneSnapshot struct {
 	// string retained for NPL flows, so it does not meaningfully affect the compact-snapshot goal
 	// described above.
 	nplServicePortName string
+	// serviceUnresolved is true if the original destination was looked up at ingest time, and is
+	// neither a Service known to the proxier nor a NodePortLocal port (see
+	// connection.Connection.IsServiceUnresolved).
+	serviceUnresolved bool
+	// isFromHostNetworkTranslatedByHost is true if the connection was initiated by the host network
+	// of this Node, and translated by the host (see isTranslatedByHost).
+	isFromHostNetworkTranslatedByHost bool
 }
 
 func defaultZoneSnapshotFromConn(conn *connection.Connection) defaultZoneSnapshot {
@@ -119,31 +148,106 @@ func defaultZoneSnapshotFromConn(conn *connection.Connection) defaultZoneSnapsho
 	}
 }
 
-// connectionItem stores a compact snapshot and expiry metadata for a default-zone flow.
-type connectionItem struct {
-	snapshot  defaultZoneSnapshot
-	timestamp time.Time
+// antreaZoneConnIdentity identifies a single Antrea-zone conntrack entry. Unlike the 5-tuple,
+// which can be reused by a later, unrelated connection, the combination of the conntrack ID and
+// the conntrack start timestamp is specific to one entry (the conntrack ID alone is derived from
+// the entry's address and tuples, so it can be reused when memory is recycled). The correlator key
+// is also included, as the start timestamp may not be available: without it, the identity would
+// only be made of the zone and of a 32-bit ID, and a collision between unrelated connections would
+// be likely, as the identity is looked up for most Antrea-zone connections in every poll.
+type antreaZoneConnIdentity struct {
+	key       correlatorKey
+	zone      uint16
+	id        uint32
+	startTime int64
 }
 
-// NewFromExternalCorrelator returns a FromExternalCorrelator with its internal map initialized.
-// proxier is used for GetServiceByIP during IngestDefaultZoneFlow; if nil, every default-zone flow is
-// retained without Service lookup.
+// antreaZoneConnIdentityFromConn returns the identity of the given Antrea-zone connection. key must
+// be the correlator key of the connection, computed before the connection is correlated.
+func antreaZoneConnIdentityFromConn(conn *connection.Connection, key correlatorKey) antreaZoneConnIdentity {
+	identity := antreaZoneConnIdentity{
+		key:  key,
+		zone: conn.Zone,
+		id:   conn.ID,
+	}
+	// StartTime is only zero if conntrack timestamps could not be enabled (in which case we
+	// can only rely on the conntrack ID and the correlator key).
+	if !conn.StartTime.IsZero() {
+		identity.startTime = conn.StartTime.UnixNano()
+	}
+	return identity
+}
+
+// NewFromExternalCorrelator returns a FromExternalCorrelator with its internal maps initialized.
+// proxier is used for GetServiceByIP when ingesting default-zone flows; if nil, every default-zone
+// flow is retained without Service lookup, except the flows initiated by the host network of this
+// Node which the host did not translate (see ingestDefaultZoneFlow).
 // nplQuerier is used to retain default-zone flows whose original destination is a NodePortLocal
 // node port (these are not registered in the proxier's Service map); it may be nil.
-// Note: The caller should run the cleanup loop with go correlator.Run(stopCh) and close stopCh to stop.
-func NewFromExternalCorrelator(proxier proxy.ProxyQuerier, nplQuerier portcache.NPLQuerier) *FromExternalCorrelator {
+// nodeIPs holds the IPs of this Node, used to identify the connections initiated by the host
+// network of this Node; if empty, these connections are not identified.
+func NewFromExternalCorrelator(proxier proxy.ProxyQuerier, nplQuerier portcache.NPLQuerier, nodeIPs sets.Set[netip.Addr]) *FromExternalCorrelator {
 	return &FromExternalCorrelator{
-		proxier:         proxier,
-		nplQuerier:      nplQuerier,
-		connections:     map[correlatorKey]connectionItem{},
-		ttl:             defaultTTL,
-		cleanUpInterval: defaultCleanUpInterval,
+		proxier:          proxier,
+		nplQuerier:       nplQuerier,
+		nodeIPs:          nodeIPs,
+		connections:      map[correlatorKey]defaultZoneSnapshot{},
+		hostNetworkConns: map[correlatorKey]struct{}{},
+		matched:          map[antreaZoneConnIdentity]defaultZoneSnapshot{},
+		nextMatched:      map[antreaZoneConnIdentity]defaultZoneSnapshot{},
 	}
 }
 
-// Run runs the TTL cleanup loop until stopCh is closed.
-func (c *FromExternalCorrelator) Run(stopCh <-chan struct{}) {
-	c.cleanUpLoop(stopCh)
+// Correlate implements ExternalCorrelator.
+//
+// A default-zone connection was initiated by the host network of this Node if its original source
+// address is an IP of this Node (see isFromHostNetwork). Only the connections that the host sends
+// through antrea-gw0 have an Antrea-zone entry on this Node: the connections to local Pods, to
+// Services handled by AntreaProxy, and, when the traffic to the other Node is tunneled, to Pods
+// running on other Nodes. The host routes the other connections to Pods running on other Nodes
+// through the uplink (in noEncap mode, and in hybrid mode for Nodes in the same subnet) or through
+// antrea-wg0 (with WireGuard). For the traffic sent through antrea-gw0, the host selects the
+// gateway IP as the source address, unless the client is bound to another IP of this Node (e.g.,
+// a hostNetwork Pod using its Node IP), in which case the connection is masqueraded with the
+// gateway IP by the host (Antrea's "masquerade LOCAL traffic" rule, or kube-proxy for a Service).
+//
+// An Antrea-zone connection which is not correlated with a default-zone connection is marked as
+// initiated by the host network of this Node (IsFromHostNetwork) if the default zone has such an
+// entry for it. A connection initiated by the host is never identified from its Antrea-zone entry
+// alone, as an external connection masqueraded with the gateway IP has the same source address,
+// and its default-zone half may not have been retained (e.g., for a Service that AntreaProxy
+// ignores), or may already be gone (e.g., after an agent restart). Such a connection is not marked
+// at all.
+//
+// A connection correlated with a default-zone connection is also marked as initiated by the host
+// network of this Node if the default-zone connection is such an entry: the connection was
+// translated by the host (e.g., by kube-proxy for a Service, or by Antrea's masquerade rule). It
+// is still treated as a from-external connection, which reports the original source address and,
+// for a Service, the original destination. When OVS also translates the destination of such a
+// connection (i.e., for a Service handled by AntreaProxy with proxyAll), the default-zone entry is
+// keyed on the destination before that translation (see popMatchingTranslatedByHost).
+func (c *FromExternalCorrelator) Correlate(defaultZoneConns, antreaZoneConns []*connection.Connection) {
+	for _, conn := range defaultZoneConns {
+		c.ingestDefaultZoneFlow(conn)
+	}
+	for _, conn := range antreaZoneConns {
+		if !c.correlateIfExternal(conn) {
+			c.markIfFromHostNetwork(conn)
+		}
+	}
+	c.finishPoll()
+}
+
+// finishPoll discards the default-zone snapshots ingested during the poll which were not used:
+// since the default zone is dumped after the Antrea zones, any such snapshot is ingested again
+// during the next poll if its connection is still present, so there is no need to retain it (and
+// retaining it would risk applying it to an unrelated connection later). The snapshots used during
+// the poll are carried over to the next poll.
+func (c *FromExternalCorrelator) finishPoll() {
+	clear(c.connections)
+	clear(c.hostNetworkConns)
+	c.matched, c.nextMatched = c.nextMatched, c.matched
+	clear(c.nextMatched)
 }
 
 // keyFromDefaultZoneConn builds the correlator key for a default-zone connection.
@@ -183,11 +287,51 @@ func keyFromAntreaZoneConn(conn *connection.Connection) correlatorKey {
 	}
 }
 
-// IngestDefaultZoneFlow stores default-zone connections that may later pair with Antrea-zone connections.
-// Only connections that map to a Service (when proxier is non-nil) are retained.
-func (c *FromExternalCorrelator) IngestDefaultZoneFlow(conn *connection.Connection) {
+// hostNetworkKeyFromAntreaZoneConn builds the key used to match an Antrea-zone connection with the
+// default-zone connection initiated by the host network of this Node, which is keyed with
+// keyFromDefaultZoneConn: the 5-tuple of the packets sent by the host to antrea-gw0, after any NAT
+// applied by the host. It is the 5-tuple of the packets received by OVS, before any NAT applied by
+// OVS (e.g., when AntreaProxy handles the traffic from the host to a ClusterIP), hence the use of
+// the original destination of the Antrea-zone connection. It is used both to identify these
+// connections (see markIfFromHostNetwork), and to correlate the ones also translated by the host
+// (see popMatchingTranslatedByHost).
+func hostNetworkKeyFromAntreaZoneConn(conn *connection.Connection) correlatorKey {
+	return correlatorKey{
+		srcIP:    conn.FlowKey.SourceAddress,
+		dstIP:    conn.OriginalDestinationAddress,
+		dstPort:  conn.OriginalDestinationPort,
+		protocol: conn.FlowKey.Protocol,
+		port:     conn.FlowKey.SourcePort,
+	}
+}
+
+// isFromHostNetwork returns whether a default-zone connection whose original source address is
+// srcIP was initiated by the host network stack of this Node.
+func (c *FromExternalCorrelator) isFromHostNetwork(srcIP netip.Addr) bool {
+	return c.nodeIPs.Has(srcIP)
+}
+
+// isTranslatedByHost returns whether the host applied SNAT or DNAT to the given default-zone
+// connection, e.g., when kube-proxy translates a connection to a ClusterIP.
+func isTranslatedByHost(conn *connection.Connection) bool {
+	return conn.ProxySnatIP.IsValid() ||
+		conn.OriginalDestinationAddress != conn.FlowKey.DestinationAddress ||
+		conn.OriginalDestinationPort != conn.FlowKey.DestinationPort
+}
+
+// ingestDefaultZoneFlow stores default-zone connections that may pair with Antrea-zone connections
+// during the current poll. Only connections that map to a Service (when proxier is non-nil), and
+// connections initiated by the host network of this Node and translated by the host, are retained
+// for correlation. All the connections initiated by the host network of this Node are also
+// retained to be identified (see markIfFromHostNetwork).
+func (c *FromExternalCorrelator) ingestDefaultZoneFlow(conn *connection.Connection) {
 	if conn == nil || conn.Zone != DefaultZone {
 		return
+	}
+	// This is checked first, as these connections are not limited to the Service protocols.
+	isFromHostNetwork := c.isFromHostNetwork(conn.FlowKey.SourceAddress)
+	if isFromHostNetwork {
+		c.hostNetworkConns[keyFromDefaultZoneConn(conn)] = struct{}{}
 	}
 	// Original destination may be ClusterIP, NodePort, LoadBalancer IP, or ExternalIP.
 	// GetServiceByIP looks up the proxier's ipToServiceMap built from watched Kubernetes Service
@@ -226,83 +370,127 @@ func (c *FromExternalCorrelator) IngestDefaultZoneFlow(conn *connection.Connecti
 	if !serviceResolved && c.nplQuerier != nil {
 		nplServicePortName = c.nplQuerier.GetServiceForNPLPort(svcIP, int(svcPort), string(protocol), conn.OriginalDestinationAddress.Is6())
 	}
-	shouldStore := c.proxier == nil || serviceResolved || nplServicePortName != ""
-	if shouldStore {
-		c.add(conn, nplServicePortName)
+	// A flow resolved to a Service is always retained. Without a proxier, there is no way to tell
+	// whether a default-zone flow is a connection to a Service translated by the host (e.g., by
+	// kube-proxy), so every other default-zone flow is retained too, except the ones initiated by
+	// the host network of this Node. These are retained if and only if the host translated them,
+	// regardless of the proxier, so that the source address used by the host before SNAT (e.g., the
+	// Node IP of a hostNetwork Pod masqueraded by Antrea's "masquerade LOCAL traffic" rule) and the
+	// original destination (e.g., the ClusterIP of a Service that AntreaProxy ignores, or the Node
+	// IP and NodePort of a Service handled by AntreaProxy with proxyAll) are reported whether
+	// AntreaProxy is enabled or not, and whether it handles the Service or not (see
+	// popMatchingTranslatedByHost). Correlating the ones that the host did not translate
+	// would not change the 5-tuple, the original destination, or the source address of their
+	// Antrea-zone half, but would only treat them as from-external connections, while
+	// markIfFromHostNetwork identifies them anyway.
+	retainUnresolved := c.proxier == nil
+	if isFromHostNetwork {
+		retainUnresolved = isTranslatedByHost(conn)
+	}
+	isService := serviceResolved || nplServicePortName != ""
+	if isService || retainUnresolved {
+		// With a proxier, the original destination of a flow retained without being resolved
+		// to a Service is not one that the proxier knows about, so the connection store does
+		// not look it up again.
+		c.add(conn, nplServicePortName, c.proxier != nil && !isService)
 	}
 }
 
-// CorrelateIfExternal returns true if it correlates the connection to its default-zone counterpart
-// to preserve the SNAT'd source IP. The correlator map only ever contains entries that were
-// stored by IngestDefaultZoneFlow (which itself only keeps Service flows).
-func (c *FromExternalCorrelator) CorrelateIfExternal(conn *connection.Connection) bool {
+// markIfFromHostNetwork sets IsFromHostNetwork on the given Antrea-zone connection if a
+// default-zone connection initiated by the host network of this Node and matching it was ingested
+// during the current poll. Unlike correlation with a from-external default-zone connection, this
+// does not change the 5-tuple of the connection, so if the default-zone connection disappears
+// first, the connection store keeps the classification made when it first stored the connection.
+func (c *FromExternalCorrelator) markIfFromHostNetwork(conn *connection.Connection) {
+	if conn == nil || conn.IsFromExternal || len(c.hostNetworkConns) == 0 {
+		return
+	}
+	if _, ok := c.hostNetworkConns[hostNetworkKeyFromAntreaZoneConn(conn)]; ok {
+		conn.IsFromHostNetwork = true
+	}
+}
+
+// correlateIfExternal returns true if it correlates the connection to its default-zone counterpart
+// to preserve the SNAT'd source IP. The default-zone snapshot is either one ingested during the
+// current poll (see ingestDefaultZoneFlow for the flows that are retained), or, if the default-zone
+// half of the connection is no longer present, the snapshot used for this same Antrea-zone
+// conntrack entry during the previous poll.
+func (c *FromExternalCorrelator) correlateIfExternal(conn *connection.Connection) bool {
 	if conn == nil || conn.IsFromExternal {
 		return false
 	}
-	snapshot, ok := c.popMatching(conn)
+	key := keyFromAntreaZoneConn(conn)
+	identity := antreaZoneConnIdentityFromConn(conn, key)
+	snapshot, ok := c.popMatching(key)
 	if !ok {
-		return false
+		snapshot, ok = c.popMatchingTranslatedByHost(conn)
 	}
+	if !ok {
+		// The default-zone conntrack entry is gone, typically because it expired right before the
+		// Antrea-zone entry, between the Antrea-zone dump and the default-zone dump of this poll.
+		// Only reuse the previous snapshot for this same conntrack entry (see
+		// FromExternalCorrelator).
+		snapshot, ok = c.matched[identity]
+		if !ok {
+			return false
+		}
+	}
+	c.nextMatched[identity] = snapshot
 	correlateExternal(snapshot, conn)
+	// The connection may have been initiated by the host network of this Node, and translated by
+	// the host: see Correlate.
+	if c.isFromHostNetwork(snapshot.sourceIP) {
+		conn.IsFromHostNetwork = true
+	}
 	return true
 }
 
-// cleanUpLoop runs in an infinite loop and cleans up the store at the given interval.
-func (c *FromExternalCorrelator) cleanUpLoop(stopCh <-chan struct{}) {
-	ticker := time.NewTicker(c.cleanUpInterval)
-	defer ticker.Stop()
-
-	for {
-		select {
-		case <-stopCh:
-			return
-		case <-ticker.C:
-			c.cleanup(c.ttl)
-		}
-	}
-}
-
-// cleanup loops through the entire store and deleting connections that exceed the ttl.
-func (c *FromExternalCorrelator) cleanup(ttl time.Duration) {
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	now := time.Now()
-	for key, record := range c.connections {
-		if now.Sub(record.timestamp) > ttl {
-			delete(c.connections, key)
-		}
-	}
-}
-
 // add stores the given default-zone connection along with the NPL Service name resolved for it (if
-// any; empty for non-NPL flows).
-func (c *FromExternalCorrelator) add(conn *connection.Connection, nplServicePortName string) {
-	key := keyFromDefaultZoneConn(conn)
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
+// any; empty for non-NPL flows), and whether its original destination was looked up and could not
+// be resolved to a Service.
+func (c *FromExternalCorrelator) add(conn *connection.Connection, nplServicePortName string, serviceUnresolved bool) {
 	snapshot := defaultZoneSnapshotFromConn(conn)
 	snapshot.nplServicePortName = nplServicePortName
-	c.connections[key] = connectionItem{
-		snapshot:  snapshot,
-		timestamp: time.Now(),
-	}
+	snapshot.serviceUnresolved = serviceUnresolved
+	snapshot.isFromHostNetworkTranslatedByHost = c.isFromHostNetwork(conn.FlowKey.SourceAddress) && isTranslatedByHost(conn)
+	c.connections[keyFromDefaultZoneConn(conn)] = snapshot
 }
 
-// popMatching removes and returns the default-zone snapshot that pairs with this Antrea-zone
-// connection, if any.
-func (c *FromExternalCorrelator) popMatching(conn *connection.Connection) (defaultZoneSnapshot, bool) {
-	key := keyFromAntreaZoneConn(conn)
-	c.lock.Lock()
-	defer c.lock.Unlock()
-
-	record, exists := c.connections[key]
+// popMatching removes and returns the default-zone snapshot ingested during the current poll for
+// the given Antrea-zone key, if any.
+func (c *FromExternalCorrelator) popMatching(key correlatorKey) (defaultZoneSnapshot, bool) {
+	snapshot, exists := c.connections[key]
 	if !exists {
 		return defaultZoneSnapshot{}, false
 	}
 	delete(c.connections, key)
-	return record.snapshot, true
+	return snapshot, true
+}
+
+// popMatchingTranslatedByHost removes and returns the default-zone snapshot ingested during the
+// current poll for the given Antrea-zone connection, if the connection was initiated by the host
+// network of this Node and translated by both the host and OVS. This happens with proxyAll, when
+// the host masquerades a connection to a Service handled by AntreaProxy: e.g., a client bound to
+// the Node IP which connects to a ClusterIP, or any client which connects to <NodeIP>:<NodePort>,
+// whose destination the host also translates to the virtual NodePort DNAT IP. The default-zone
+// entry is then keyed on the destination before the translation applied by OVS, i.e., the original
+// destination of the Antrea-zone connection, rather than on the Endpoint (see
+// hostNetworkKeyFromAntreaZoneConn). The other default-zone entries matching this key are not
+// correlated:
+//   - The entries of connections from external clients to a NodePort with proxyAll, which are not
+//     initiated by the host network of this Node.
+//   - The entries of connections from the host network of this Node to a Service handled by
+//     AntreaProxy, that the host did not translate (e.g., from the gateway IP to a ClusterIP). As
+//     for the ones to a Pod (see ingestDefaultZoneFlow), they are identified by
+//     markIfFromHostNetwork instead.
+func (c *FromExternalCorrelator) popMatchingTranslatedByHost(conn *connection.Connection) (defaultZoneSnapshot, bool) {
+	key := hostNetworkKeyFromAntreaZoneConn(conn)
+	snapshot, exists := c.connections[key]
+	if !exists || !snapshot.isFromHostNetworkTranslatedByHost {
+		return defaultZoneSnapshot{}, false
+	}
+	delete(c.connections, key)
+	return snapshot, true
 }
 
 // correlateExternal copies correlation fields from the default-zone snapshot onto the Antrea-zone
@@ -319,6 +507,7 @@ func correlateExternal(snap defaultZoneSnapshot, antreaZone *connection.Connecti
 	antreaZone.OriginalDestinationAddress = snap.originalDestinationIP
 	antreaZone.OriginalDestinationPort = snap.originalDestinationPort
 	antreaZone.IsFromExternal = true
+	antreaZone.IsServiceUnresolved = snap.serviceUnresolved
 	if snap.nplServicePortName != "" {
 		antreaZone.DestinationServicePortName = snap.nplServicePortName
 	}

@@ -60,10 +60,18 @@ enum FlowFilterDirection {
 
 // FlowFilter specifies optional criteria to narrow which flows are returned.
 // All specified filters are AND-ed; values within a repeated field are OR-ed.
-// An absent or fully-empty filter matches all flows.
+// An absent or fully-empty filter matches all flows. Filters match a record as
+// the client receives it, so a field withheld from the client matches as if
+// the record did not carry it.
 message FlowFilter {
-  // Match flows where source or destination Pod namespace is in this list
-  // (direction semantics are affected by the direction field).
+  // Match flows where source or destination namespace is in this list
+  // (direction semantics are affected by the direction field). An endpoint's
+  // namespace is its Pod's; a destination without a Pod namespace (e.g. the
+  // backend of default/kubernetes) is in its Service's namespace. The
+  // Service's namespace counts for filters only: GetFlowsRequest.namespaces
+  // admits a record by its Pod namespaces, so a flow from ns-a to
+  // default/kubernetes reaches a stream opened for ns-a, not one opened for
+  // default.
   //
   // A Namespace outside GetFlowsRequest.namespaces is allowed, and is how a
   // flow is selected by its peer rather than by its own end: every record that
@@ -78,10 +86,13 @@ message FlowFilter {
   // Match flows where source or destination Pod labels match this selector.
   // Uses the same syntax as Kubernetes label selectors (e.g. "app=frontend").
   string pod_label_selector = 3;
-  // Match flows where the destination Service name is in this list.
-  // Provide the plain Service name without a namespace prefix (e.g. "frontend",
-  // not "default/frontend"). The match is exact on the name only; to restrict
-  // to a specific namespace combine this filter with the namespaces field.
+  // Match flows where the destination Service is in this list. An entry is
+  // either a plain Service name (e.g. "frontend"), which matches a Service of
+  // that name in any namespace, or a Service name prefixed by its namespace
+  // (e.g. "default/frontend"), which matches that Service only. The namespaces
+  // field restricts the endpoints, not the Service: to restrict a Service to a
+  // namespace, prefix its name. This filter always matches the destination,
+  // whatever the direction.
   repeated string service_names = 4;
   // Match flows based on their type.
   repeated FlowType flow_types = 5;
@@ -89,7 +100,9 @@ message FlowFilter {
   // direction field). CIDR notation is supported (e.g. "10.0.0.0/8").
   repeated string ips = 6;
   // Controls which endpoint of a flow the directional filters (namespaces,
-  // pod_names, pod_label_selector, ips) are matched against.
+  // pod_names, pod_label_selector, ips) are matched against. All of them are
+  // matched against the same endpoint, so that e.g. namespaces and pod_names
+  // together select a Pod by namespace and name.
   // FROM applies filters to the source (sender) side, TO applies them to the
   // destination (receiver) side, and BOTH (default) matches either side.
   //   BOTH (default) - match source OR destination
@@ -98,6 +111,41 @@ message FlowFilter {
   // Cannot combine FROM with service_names (services are always a
   // destination-side concept).
   FlowFilterDirection direction = 7;
+  // Match flows by the outcome of the network policy rules recorded for them
+  // taking both ingress and egress network policy rule action into account
+  // (see NetworkPolicyOutcome). Every flow has exactly one outcome, so a flow
+  // allowed by an egress rule but dropped by an ingress rule is DENIED, and
+  // [NETWORK_POLICY_OUTCOME_UNPROTECTED,  NETWORK_POLICY_OUTCOME_ALLOWED]
+  // selects every flow that was not denied. This filter always matches the
+  // flow as a whole, whatever the direction. Rule actions are disclosed to
+  // every client that receives a record, so redaction never affects this
+  // filter; like every filter, it only ever narrows the records a stream is
+  // authorized to receive. NETWORK_POLICY_OUTCOME_UNSPECIFIED is rejected with
+  // INVALID_ARGUMENT, as is any value NetworkPolicyOutcome does not define.
+  repeated NetworkPolicyOutcome network_policy_outcomes = 8;
+}
+
+// NetworkPolicyOutcome is the outcome of the network policy rules recorded for
+// a flow, its ingress and egress sides taken together.
+//
+// UNPROTECTED means that no rule was recorded for the flow, not that no policy
+// applies to it. The two differ for a connection established before a policy
+// selecting its endpoints was applied (an established connection is not
+// evaluated against new rules), a connection established before the exporting
+// agent had its policies ready after a restart, a connection passed by a Pass
+// rule and matched by no rule afterwards, and a connection whose rule could not
+// be looked up when it was exported, which can make even a denied connection
+// read as UNPROTECTED.
+enum NetworkPolicyOutcome {
+  NETWORK_POLICY_OUTCOME_UNSPECIFIED = 0;
+  // No rule was recorded on either side.
+  NETWORK_POLICY_OUTCOME_UNPROTECTED = 1;
+  // A rule allowed the flow on at least one side, and no rule denied it.
+  NETWORK_POLICY_OUTCOME_ALLOWED = 2;
+  // A rule dropped or rejected the flow, on either side. In rare cases, a
+  // record carries a drop on one side and a reject on the other; a client that
+  // needs to tell drops from rejects can read the per-side rule actions.
+  NETWORK_POLICY_OUTCOME_DENIED = 3;
 }
 
 // GetFlowsRequest is sent once by the client when opening a GetFlows stream.
@@ -111,7 +159,11 @@ message GetFlowsRequest {
   // Maximum number of flows to return in total. 0 means no limit.
   uint32 max_count = 3;
   // If true, keep the stream open and push new flows as they arrive after
-  // historical flows have been sent. If false, close after historical flows.
+  // historical flows have been sent. If false, close once every flow held when
+  // the stream was opened has been accounted for, without waiting for new ones:
+  // the last response's resume_token then names the last of those (or, if
+  // max_count ends the stream first, the last flow examined), so a client
+  // resuming from it picks up exactly where this stream ended.
   bool follow = 4;
   // Request flows cluster-wide, including records that cannot be attributed to
   // any Namespace: both endpoints external, or no Kubernetes metadata at all.
@@ -119,8 +171,10 @@ message GetFlowsRequest {
   // can grant, and is the only scope in which nothing is redacted.
   bool cluster_wide = 5;
   // The Namespaces the client is asking for flows in: a record is streamed if
-  // its source or its destination Pod Namespace is one of them. This is the
-  // scope of the request, not a filter; use filters to narrow it further.
+  // its source Pod Namespace is one of them, or if its destination Pod
+  // Namespace is one of them and the connection reached that Namespace (it was
+  // allowed, or denied by a policy of that Namespace). This is the scope of the
+  // request, not a filter; use filters to narrow it further.
   //
   // The client must be authorized to observe the Namespace it names, or the
   // request is rejected with PERMISSION_DENIED. A subset is never silently
@@ -141,13 +195,89 @@ message GetFlowsRequest {
   // naming the empty Namespace. The field stays repeated so that the limit can
   // be raised without a breaking change.
   repeated string namespaces = 6;
+  // Resume a previous stream from the same Flow Aggregator process at a
+  // specific sequence number, with a (stream_epoch, sequence_number) pair
+  // returned from GetFlowsResponse from that previous stream.
+  //
+  // A token whose stream_epoch does not match the server's current one (the
+  // Flow Aggregator restarted, which resets its ring buffer and sequence
+  // numbering to zero) is not an error. It is treated exactly like an unset
+  // resume: consume from the oldest record in the ring buffer. A client that
+  // needs to know whether its resume was honored compares the stream_epoch it
+  // sent against the one the first GetFlowsResponse carries, which is always
+  // the server's current one.
+  //
+  // A token whose sequence_number is at or beyond the position the server
+  // will assign to its next record, under a matching stream_epoch, is
+  // rejected with INVALID_ARGUMENT as it cannot come from an
+  // honestly-replayed token. A sequence_number below -1, the lowest value a
+  // server ever issues, is rejected the same way.
+  ResumeToken resume = 7;
+}
+
+// ResumeToken is opaque to clients: store the stream_epoch and sequence_number
+// a GetFlowsResponse carried, and echo the pair back verbatim as
+// GetFlowsRequest.resume to continue that stream without a gap.
+message ResumeToken {
+  // Identifies the Flow Aggregator process sequence_number was issued by.
+  string stream_epoch = 1;
+  // The sequence_number carried by the last GetFlowsResponse received on the
+  // previous stream. It can be past the last flow the client observed, since
+  // records that were dropped, or removed by authorization or the client's
+  // filters, advance it too.
+  int64 sequence_number = 2;
 }
 
 // GetFlowsResponse carries a batch of flow records from the server.
+// The complete serialized protobuf response is at most 4 MiB, so clients can use
+// the default gRPC receive limit. Some space is reserved for response metadata.
+// An individual authorized flow too large to fit in a response on its own is
+// skipped and counted in dropped_count; it does not count towards the request's
+// max_count.
 message GetFlowsResponse {
-  // The matching flow records.
+  // The matching flow records. Empty in the first response of every stream,
+  // and in any later response sent only to report dropped_count or move
+  // resume_token forward. This happens when every record read was dropped,
+  // removed by authorization or the client's filters, or both.
   repeated Flow flows = 1;
   // Number of flows dropped because the consumer fell behind and the ring
-  // buffer wrapped around. Cumulative since the start of the stream.
+  // buffer wrapped around, or because a resume request named a
+  // sequence_number that had already fallen out of the ring buffer, or because
+  // an individual authorized flow was too large to fit in a response.
+  // Cumulative since the start of the stream.
+  //
+  // A 0 is a confirmed "nothing was lost" only once records have been
+  // accounted for: it is also 0 in the first response of every stream, which
+  // is sent before anything is read.
+  //
+  // It likewise cannot account for a resume that was not honored because its
+  // stream_epoch did not match. With the previous epoch's ring buffer gone,
+  // there is no way to know whether records the client had not yet seen
+  // existed after its last-seen position and before the restart, so such a
+  // stream counts only from the oldest record it replays. A client that
+  // cares about the distinction must treat that pre-restart gap as unknown
+  // rather than as the zero this field reports for it.
+  //
+  // It is not inferrable from consecutive resume_token sequence numbers:
+  // authorization and the client's own filters also remove records from
+  // flows without those being drops, so a client comparing sequence-number
+  // deltas against the length of flows cannot tell a redacted or filtered-out
+  // record from a dropped one.
   uint64 dropped_count = 2;
+  // The ring-buffer position accounted for as of this response: every
+  // record up to and including it was either sent in flows, counted in
+  // dropped_count, withheld by authorization, or removed by the client's own
+  // filters. On the very first response of a stream nothing has been read yet,
+  // so it names the position just before where the stream starts: the resume
+  // point the request asked for, or, when there is no usable resume point
+  // (none was sent, or it was not honored), the position just before the
+  // oldest record the ring buffer held when the stream started (-1 if nothing
+  // has been evicted yet). Clients that want to continue this stream later
+  // from the next flow record they have not yet received store this and pass
+  // it back as GetFlowsRequest.resume.
+  //
+  // stream_epoch is always this server's current one, which is how a
+  // resuming client learns whether its own token was honored: an epoch
+  // different from the one it sent means it was not.
+  ResumeToken resume_token = 3;
 }

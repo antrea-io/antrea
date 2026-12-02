@@ -31,12 +31,23 @@ jobs:
     outputs:
       versions: ${{ steps.get-versions.outputs.versions }}
     steps:
-      - name: Get latest 3 versions
+      - name: Get latest 2 released versions
         id: get-versions
         shell: bash
         run: |
-          versions=($(git ls-remote --sort -version:refname --branches https://github.com/antrea-io/antrea.git refs/heads/release-\* | awk '{print $2}' | awk -F/ '{print $3}' | head -3))
-          if [ ${#versions[@]} -eq 3 ]; then
+          branches=($(git ls-remote --sort -version:refname --branches https://github.com/antrea-io/antrea.git refs/heads/release-\* | awk '{print $2}' | awk -F/ '{print $3}'))
+          tags=$(git ls-remote --tags https://github.com/antrea-io/antrea.git "refs/tags/v*.*.0" | awk '{print $2}')
+          versions=()
+          for branch in "${branches[@]}"; do
+            ver="${branch#release-}"
+            if echo "$tags" | grep -Fxq "refs/tags/v${ver}.0"; then
+              versions+=("$branch")
+              if [ ${#versions[@]} -eq 2 ]; then
+                break
+              fi
+            fi
+          done
+          if [ ${#versions[@]} -eq 2 ]; then
             versions_string="${versions[*]}"
             echo "versions=$versions_string" >> $GITHUB_OUTPUT
           else
@@ -49,7 +60,7 @@ jobs:
     needs: check-version
     if: ${{ needs.check-version.outputs.version != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: main
@@ -67,7 +78,7 @@ jobs:
           fi
           git cherry-pick "$commit_hash"
       - name: Create Pull Request
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ secrets.ANTREA_BOT_WRITE_PAT }}
           branch: "update-changelog-${{ needs.check-version.outputs.version }}"
@@ -88,7 +99,7 @@ jobs:
     needs: check-version
     if: ${{ needs.check-version.outputs.version != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: main
@@ -147,7 +158,7 @@ jobs:
           git add .
           git commit --signoff -m "Bump VERSION to $new_version"
       - name: Create Pull Request
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ secrets.ANTREA_BOT_WRITE_PAT }}
           branch: "bump-version-${{ steps.update_version_step.outputs.new_version }}"
@@ -162,7 +173,7 @@ jobs:
     needs: get-latest-monitored-versions
     if: ${{ needs.get-latest-monitored-versions.outputs.versions != '' }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
           ref: main
@@ -180,12 +191,12 @@ jobs:
             git commit --signoff -m "chore(renovate): update baseBranches configuration"
           fi
       - name: Create Pull Request
-        uses: peter-evans/create-pull-request@v8
+        uses: peter-evans/create-pull-request@3ffccacd46053766916f087ce41d627c0b8cf2d1 # v8.1.3
         with:
           token: ${{ secrets.ANTREA_BOT_WRITE_PAT }}
           branch: "renovate-config-base-branches-update"
           delete-branch: true
           title: "chore(renovate): update baseBranches configuration"
           body: |
-            Update renovate configuration to monitor latest 3 minor versions.
+            Update renovate configuration to monitor latest 2 minor versions.
             PR was opened automatically from Github Actions

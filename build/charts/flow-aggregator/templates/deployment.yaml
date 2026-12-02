@@ -1,4 +1,5 @@
 {{- include "validateReplicas" . }}
+{{- include "validateFlowStreamService" . }}
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -106,11 +107,48 @@ spec:
           - name: grpc
             containerPort: 14739
             protocol: TCP
-          {{- if .Values.flowStreamService.enable }}
+          {{- if eq (include "flow-aggregator.flowStreamServiceEnabled" .) "true" }}
           - name: flowstream-grpc
             containerPort: 14740
             protocol: TCP
           {{- end }}
+          - name: api
+            containerPort: {{ .Values.apiServer.apiPort }}
+            protocol: TCP
+        # Both probes are served by the Flow Aggregator's own apiserver, which reflects
+        # FlowStreamService's state (see pkg/flowaggregator/apiserver), not by a check on the
+        # FlowStreamService port itself.
+        # They are always present, even when flowStreamService.enable is false: the checks
+        # themselves report healthy when the feature is disabled, so there is nothing to gate on.
+        #
+        # /readyz fails whenever FlowStreamService is not serving: while it is starting, while it
+        # is stopping, and when it has failed. A certificate update does not restart it.
+        # /livez fails only once FlowStreamService has failed (it could not start, stopped serving
+        # on its own, or could not update its certificate). Restarting the container is the
+        # intended recovery.
+        #
+        # No "host" override here (unlike antrea-agent/antrea-controller's own probes): those
+        # always run with hostNetwork true, so "localhost" resolves to the same network
+        # namespace for both kubelet and Pod. flow-aggregator does not (hostNetwork defaults to
+        # false), so an explicit "localhost" would have the kubelet dial its own Node instead of
+        # the Pod. Leaving "host" unset defaults to the Pod IP, which is correct either way.
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: api
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          timeoutSeconds: 5
+          periodSeconds: 10
+          failureThreshold: 5
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: api
+            scheme: HTTPS
+          timeoutSeconds: 5
+          periodSeconds: 10
+          failureThreshold: 5
         volumeMounts:
         - mountPath: /etc/flow-aggregator
           name: flow-aggregator-config

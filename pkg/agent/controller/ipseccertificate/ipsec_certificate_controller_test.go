@@ -26,7 +26,9 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -43,8 +45,6 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	certutil "k8s.io/client-go/util/cert"
-	"k8s.io/utils/clock"
-	testingclock "k8s.io/utils/clock/testing"
 
 	ovsconfigtest "antrea.io/antrea/v2/pkg/ovs/ovsconfig/testing"
 )
@@ -60,11 +60,10 @@ type fakeController struct {
 	caKey            crypto.Signer
 }
 
-func newFakeController(t *testing.T, clock clock.WithTicker) *fakeController {
+func newFakeController(t *testing.T) *fakeController {
 	mockController := gomock.NewController(t)
 	mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(mockController)
 	fakeClient := fake.NewSimpleClientset()
-	listCSRAction := k8stesting.NewRootListAction(certificatesv1.SchemeGroupVersion.WithResource("certificatesigningrequests"), certificatesv1.SchemeGroupVersion.WithKind("CertificateSigningRequest"), metav1.ListOptions{})
 
 	// add an reactor to fill the Name and UID in the Create request.
 	fakeClient.PrependReactor("create", "certificatesigningrequests", k8stesting.ReactionFunc(
@@ -80,38 +79,52 @@ func newFakeController(t *testing.T, clock clock.WithTicker) *fakeController {
 	)
 	// add an reactor to honor the fieldsSelector in the List request.
 	fakeClient.PrependReactor("list", "certificatesigningrequests", func(action k8stesting.Action) (bool, runtime.Object, error) {
-		var csrList *certificatesv1.CertificateSigningRequestList
-		// list CSRs using the original reactors.
-		for _, reactor := range fakeClient.Fake.ReactionChain[1:] {
-			if !reactor.Handles(listCSRAction) {
-				continue
-			}
-			handled, ret, err := reactor.React(listCSRAction)
-			if !handled {
-				continue
-			}
-			if err != nil {
-				return false, nil, err
-			}
-			csrList = ret.(*certificatesv1.CertificateSigningRequestList)
-		}
 		actionList, ok := action.(k8stesting.ListActionImpl)
 		if !ok {
 			return true, nil, fmt.Errorf("unexpected action type, expected %T, got %T", k8stesting.ListActionImpl{}, action)
 		}
-		listFieldsSelector := actionList.GetListRestrictions().Fields
-		var filtered []certificatesv1.CertificateSigningRequest
-		for _, c := range csrList.Items {
-			csrSpecificFieldsSet := make(fields.Set)
-			csrSpecificFieldsSet["metadata.name"] = c.Name
-			if listFieldsSelector.Matches(csrSpecificFieldsSet) {
-				filtered = append(filtered, c)
-			}
+		obj, err := fakeClient.Tracker().List(actionList.GetResource(), actionList.GetKind(), actionList.GetNamespace(), actionList.ListOptions)
+		if err != nil {
+			return true, nil, err
 		}
-		return true, &certificatesv1.CertificateSigningRequestList{
-			Items: filtered,
-		}, nil
+		csrList := obj.(*certificatesv1.CertificateSigningRequestList)
+		listFieldsSelector := actionList.GetListRestrictions().Fields
+		csrList.Items = slices.DeleteFunc(csrList.Items, func(c certificatesv1.CertificateSigningRequest) bool {
+			return !listFieldsSelector.Matches(fields.Set{"metadata.name": c.Name})
+		})
+		return true, csrList, nil
 	})
+	// add a reactor to honor the fieldsSelector in the Watch request.
+	fakeClient.PrependWatchReactor(
+		"certificatesigningrequests",
+		func(action k8stesting.Action) (bool, watch.Interface, error) {
+			wa, ok := action.(k8stesting.WatchActionImpl)
+			if !ok {
+				return false, nil, nil
+			}
+			w, err := fakeClient.Tracker().Watch(action.GetResource(), action.GetNamespace(), wa.ListOptions)
+			if err != nil {
+				return true, nil, err
+			}
+			fieldSelector := wa.GetWatchRestrictions().Fields
+			if fieldSelector == nil || fieldSelector.Empty() {
+				return true, w, nil
+			}
+			fw := watch.Filter(w, func(in watch.Event) (watch.Event, bool) {
+				csr, ok := in.Object.(*certificatesv1.CertificateSigningRequest)
+				if !ok {
+					return in, true
+				}
+				fieldsSet := make(fields.Set)
+				fieldsSet["metadata.name"] = csr.Name
+				if fieldSelector.Matches(fieldsSet) {
+					return in, true
+				}
+				return in, false
+			})
+			return true, fw, nil
+		},
+	)
 
 	originDefaultPath := defaultCertificatesPath
 	cfg := certutil.Config{
@@ -133,7 +146,7 @@ func newFakeController(t *testing.T, clock clock.WithTicker) *fakeController {
 	err = certutil.WriteCert(filepath.Join(defaultCertificatesPath, "ca", "ca.crt"), caData)
 	require.NoError(t, err)
 
-	c := newIPSecCertificateControllerWithCustomClock(fakeClient, mockOVSBridgeClient, fakeNodeName, clock)
+	c := NewIPSecCertificateController(fakeClient, mockOVSBridgeClient, fakeNodeName)
 	return &fakeController{
 		Controller:       c,
 		mockController:   mockController,
@@ -146,7 +159,7 @@ func newFakeController(t *testing.T, clock clock.WithTicker) *fakeController {
 
 func TestController_syncConfigurations(t *testing.T) {
 	t.Run("rotate certificate if current certificates are empty", func(t *testing.T) {
-		fakeController := newFakeController(t, clock.RealClock{})
+		fakeController := newFakeController(t)
 		ch := make(chan struct{})
 		fakeController.rotateCertificate = func() (*certificateKeyPair, error) {
 			close(ch)
@@ -158,7 +171,7 @@ func TestController_syncConfigurations(t *testing.T) {
 		<-ch
 	})
 	t.Run("should not touch existing certificate if rotate certificate failed", func(t *testing.T) {
-		fakeController := newFakeController(t, clock.RealClock{})
+		fakeController := newFakeController(t)
 		defer fakeController.mockController.Finish()
 		fakeController.certificateKeyPair = &certificateKeyPair{
 			certificatePath: "cert.crt",
@@ -177,7 +190,7 @@ func TestController_syncConfigurations(t *testing.T) {
 		<-ch
 	})
 	t.Run("should clean up new certificate if it is not valid", func(t *testing.T) {
-		fakeController := newFakeController(t, clock.RealClock{})
+		fakeController := newFakeController(t)
 		defer fakeController.mockController.Finish()
 		certPath := filepath.Join(fakeController.certificateFolderPath, "cert-1.crt")
 		keyPath := filepath.Join(fakeController.certificateFolderPath, "key-1.key")
@@ -202,7 +215,7 @@ func TestController_syncConfigurations(t *testing.T) {
 	t.Run("request and configure new certificates", func(t *testing.T) {
 		ch := make(chan struct{})
 		defer close(ch)
-		fakeController := newFakeController(t, clock.RealClock{})
+		fakeController := newFakeController(t)
 		defer fakeController.mockController.Finish()
 		assert.Equal(t, 0, fakeController.queue.Len())
 		ctx, cancel := context.WithCancel(context.Background())
@@ -269,68 +282,75 @@ func TestController_syncConfigurations(t *testing.T) {
 }
 
 func TestController_RotateCertificates(t *testing.T) {
-	// It is important to truncate to the second, because the accuracy of notAfter in the
-	// certificate is at the second level. If we don't, the certificate may actually be rotated
-	// before 7s.
-	// We use a time in the future (1 hour), because newFakeController will create self-signed
-	// root certificates using the wall-clock time. We want to make sure that the root
-	// certificates are valid for this virtual time.
-	now := time.Now().Add(1 * time.Hour).Truncate(time.Second)
-	fakeClock := testingclock.NewFakeClock(now)
-	fakeController := newFakeController(t, fakeClock)
-	defer fakeController.mockController.Finish()
-	assert.Equal(t, 0, fakeController.queue.Len())
-	ctx, cancel := context.WithCancel(context.Background())
-	defer cancel()
-	watcher, err := fakeController.kubeClient.CertificatesV1().CertificateSigningRequests().Watch(ctx, metav1.ListOptions{})
-	defer watcher.Stop()
-	require.NoError(t, err)
-	// start a fake signer in background to sign CSRs.
-	signCh := make(chan struct{})
-	go func() {
-		defer close(signCh)
-		counter := 0
-		for ev := range watcher.ResultChan() {
-			switch ev.Type {
-			case watch.Added:
-				csr, ok := ev.Object.(*certificatesv1.CertificateSigningRequest)
-				assert.True(t, ok)
-				// issue a certificate with lifetime of 10 seconds.
-				signCSR(t, fakeController, csr, time.Second*10)
-				signCh <- struct{}{}
-				counter++
-				if counter == 2 {
-					return
+	synctest.Test(t, func(t *testing.T) {
+		fakeController := newFakeController(t)
+		defer fakeController.mockController.Finish()
+		assert.Equal(t, 0, fakeController.queue.Len())
+		ctx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		watcher, err := fakeController.kubeClient.CertificatesV1().CertificateSigningRequests().Watch(
+			ctx,
+			metav1.ListOptions{},
+		)
+		defer watcher.Stop()
+		require.NoError(t, err)
+		// start a fake signer in background to sign CSRs. It sends the NotBefore time of each
+		// issued certificate to signCh, so that the test never reads the controller's
+		// certificateKeyPair, which the controller replaces when rotating the certificate.
+		signCh := make(chan time.Time)
+		go func() {
+			defer close(signCh)
+			counter := 0
+			for ev := range watcher.ResultChan() {
+				switch ev.Type {
+				case watch.Added:
+					csr, ok := ev.Object.(*certificatesv1.CertificateSigningRequest)
+					assert.True(t, ok)
+					// issue a certificate with lifetime of 10 seconds.
+					signCh <- signCSR(t, fakeController, csr, time.Second*10)
+					counter++
+					if counter == 2 {
+						return
+					}
 				}
 			}
+		}()
+		fakeController.mockBridgeClient.EXPECT().GetOVSOtherConfig().Times(1)
+		fakeController.mockBridgeClient.EXPECT().UpdateOVSOtherConfig(gomock.Any()).MinTimes(1)
+		stopCh := make(chan struct{})
+		controllerDone := make(chan struct{})
+		go func() {
+			defer close(controllerDone)
+			fakeController.Run(stopCh)
+		}()
+		defer func() {
+			close(stopCh)
+			<-controllerDone
+		}()
+		notBefore := <-signCh
+		// Wait for the controller to finish syncing the first certificate.
+		synctest.Wait()
+		require.True(t, fakeController.HasSynced())
+
+		// the rotation interval is determined by nextRotationDeadline as notBefore + (notAfter -
+		// notBefore) * k, where k is >= 0.7 and <= 0.9. We would therefore expect the rotation
+		// interval to be between [7, 9] seconds.
+		// Verify that CSR should not be signed before the minimum rotation deadline (7s).
+		time.Sleep(time.Until(notBefore.Add(time.Millisecond * 6999)))
+		select {
+		case <-signCh:
+			t.Fatal("CSR should not be signed before the rotation deadline")
+		default:
 		}
-	}()
-	fakeController.mockBridgeClient.EXPECT().GetOVSOtherConfig().Times(1)
-	fakeController.mockBridgeClient.EXPECT().UpdateOVSOtherConfig(gomock.Any()).MinTimes(1)
-	stopCh := make(chan struct{})
-	defer close(stopCh)
-	go fakeController.Run(stopCh)
-	<-signCh
-	// the rotation interval is determined by nextRotationDeadline as notBefore + (notAfter -
-	// notBefore) * k, where k is >= 0.7 and <= 0.9. We would therefore expect the rotation
-	// interval to be between [7, 9] seconds.
-	fakeClock.SetTime(now.Add(time.Millisecond * 6999))
-	select {
-	case <-signCh:
-		t.Fatal("CSR should not be signed before the rotation deadline")
-	case <-time.After(2 * time.Second):
-	}
-	fakeClock.SetTime(now.Add(time.Second * 9))
-	// wait for the signer to finish signing two CSRs.
-	select {
-	case <-signCh:
-		break
-	case <-time.After(5 * time.Second):
-		t.Fatal("Timeout while waiting for second CSR to be signed")
-	}
-	list, err := fakeController.kubeClient.CertificatesV1().CertificateSigningRequests().List(context.TODO(), metav1.ListOptions{})
-	assert.NoError(t, err)
-	assert.Len(t, list.Items, 2)
+		// Wait for the signer to finish signing two CSRs.
+		<-signCh
+		list, err := fakeController.kubeClient.CertificatesV1().CertificateSigningRequests().List(
+			context.TODO(),
+			metav1.ListOptions{},
+		)
+		assert.NoError(t, err)
+		assert.Len(t, list.Items, 2)
+	})
 }
 
 func newIPsecCertTemplate(t *testing.T, nodeName string, notBefore, notAfter time.Time) *x509.Certificate {
@@ -359,7 +379,7 @@ func createCertificate(
 	publicKey crypto.PublicKey,
 	currentTime time.Time,
 	expirationDuration time.Duration,
-) []byte {
+) ([]byte, *x509.Certificate) {
 	template := newIPsecCertTemplate(t, nodeName, currentTime, currentTime.Add(expirationDuration))
 	derBytes, err := x509.CreateCertificate(rand.Reader, template, caCert, publicKey, caKey)
 	require.NoError(t, err)
@@ -368,7 +388,7 @@ func createCertificate(
 	assert.Len(t, certs, 1)
 	encoded, err := certutil.EncodeCertificates(certs...)
 	require.NoError(t, err)
-	return encoded
+	return encoded, certs[0]
 }
 
 func signCSR(
@@ -376,19 +396,14 @@ func signCSR(
 	controller *fakeController,
 	csr *certificatesv1.CertificateSigningRequest,
 	expirationDuration time.Duration,
-) {
+) time.Time {
 	assert.Empty(t, csr.Status.Certificate)
 	block, remain := pem.Decode(csr.Spec.Request)
 	assert.Empty(t, remain)
 	req, err := x509.ParseCertificateRequest(block.Bytes)
 	assert.NoError(t, err)
 
-	// Wait one second as the fake clientset doesn't support watching with specific resourceVersion.
-	// Otherwise the update event would be missed by the watcher used in csrutil.WaitForCertificate()
-	// if it happens to be generated in-between the List and Watch calls.
-	time.Sleep(1 * time.Second)
-
-	newCert := createCertificate(t, req.Subject.CommonName, controller.caCert,
+	newCert, cert := createCertificate(t, req.Subject.CommonName, controller.caCert,
 		controller.caKey, req.PublicKey, controller.clock.Now(), expirationDuration)
 	toUpdate := csr.DeepCopy()
 	toUpdate.Status.Conditions = append(toUpdate.Status.Conditions, certificatesv1.CertificateSigningRequestCondition{
@@ -405,6 +420,7 @@ func signCSR(
 		UpdateStatus(context.TODO(), toUpdate, metav1.UpdateOptions{})
 	assert.NoError(t, err)
 	t.Logf("Sign CSR %q successfully", csr.Name)
+	return cert.NotBefore
 }
 
 func Test_jitteryDuration(t *testing.T) {

@@ -17,6 +17,8 @@ package flowaggregator
 import (
 	"bytes"
 	"context"
+	"errors"
+	"net"
 	"net/netip"
 	"os"
 	"path/filepath"
@@ -25,9 +27,9 @@ import (
 	"testing"
 	"testing/synctest"
 	"time"
+	"uuid"
 
 	"github.com/fsnotify/fsnotify"
-	"github.com/gofrs/uuid/v5"
 	"github.com/google/go-cmp/cmp"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -49,6 +51,7 @@ import (
 	collectortesting "antrea.io/antrea/v2/pkg/flowaggregator/collector/testing"
 	"antrea.io/antrea/v2/pkg/flowaggregator/exporter"
 	exportertesting "antrea.io/antrea/v2/pkg/flowaggregator/exporter/testing"
+	"antrea.io/antrea/v2/pkg/flowaggregator/flowstreamservice"
 	"antrea.io/antrea/v2/pkg/flowaggregator/intermediate"
 	intermediatetesting "antrea.io/antrea/v2/pkg/flowaggregator/intermediate/testing"
 	"antrea.io/antrea/v2/pkg/flowaggregator/options"
@@ -664,7 +667,7 @@ func TestFlowAggregator_Run(t *testing.T) {
 	mockNodeStore.EXPECT().HasSynced().Return(true)
 	mockServiceStore := objectstoretest.NewMockServiceStore(ctrl)
 	mockServiceStore.EXPECT().HasSynced().Return(true)
-	clusterUUID := uuid.Must(uuid.NewV4())
+	clusterUUID := uuid.NewV4()
 	clusterID := clusterUUID.String()
 	// This will validate that the correct UUID / ID is provided by the
 	// FlowAggregator when instantiating exporters.
@@ -969,6 +972,38 @@ func TestFlowAggregator_GetRecordMetrics(t *testing.T) {
 	assert.Equal(t, want, got)
 }
 
+func TestFlowAggregator_FlowStreamServiceReadyAndLive(t *testing.T) {
+	tests := []struct {
+		name      string
+		enabled   bool
+		state     flowstreamservice.State
+		wantReady bool
+		wantLive  bool
+	}{
+		// With the feature disabled the chart still installs the probes, so both must pass whatever
+		// the never-consulted state happens to be.
+		{name: "disabled, starting", enabled: false, state: flowstreamservice.StateStarting, wantReady: true, wantLive: true},
+		{name: "disabled, failed", enabled: false, state: flowstreamservice.StateFailed, wantReady: true, wantLive: true},
+		// Not serving yet is neither ready nor a failure a restart could fix.
+		{name: "enabled, starting", enabled: true, state: flowstreamservice.StateStarting, wantReady: false, wantLive: true},
+		{name: "enabled, serving", enabled: true, state: flowstreamservice.StateServing, wantReady: true, wantLive: true},
+		// Draining during shutdown is not ready either, but must not get the container restarted.
+		{name: "enabled, stopping", enabled: true, state: flowstreamservice.StateStopping, wantReady: false, wantLive: true},
+		{name: "enabled, failed", enabled: true, state: flowstreamservice.StateFailed, wantReady: false, wantLive: false},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			fa := &flowAggregator{}
+			if tc.enabled {
+				fa.flowStreamService = &fakeFlowStreamService{}
+			}
+			fa.setFlowStreamServiceState(tc.state)
+			assert.Equal(t, tc.wantReady, fa.FlowStreamServiceReady())
+			assert.Equal(t, tc.wantLive, fa.FlowStreamServiceLive())
+		})
+	}
+}
+
 func TestFlowAggregator_InitCollectors(t *testing.T) {
 	tests := []struct {
 		name                        string
@@ -1156,7 +1191,7 @@ func TestNewFlowAggregator(t *testing.T) {
 			mockPodStore := objectstoretest.NewMockPodStore(ctrl)
 			mockNodeStore := objectstoretest.NewMockNodeStore(ctrl)
 			mockServiceStore := objectstoretest.NewMockServiceStore(ctrl)
-			clusterUUID := uuid.Must(uuid.NewV4())
+			clusterUUID := uuid.NewV4()
 			clusterID := tc.config.ClusterID
 			if clusterID == "" {
 				clusterID = clusterUUID.String()
@@ -1253,12 +1288,33 @@ func TestFillServiceUID(t *testing.T) {
 // fakeFlowStreamService is a test implementation of flowStreamProvider.
 // Run blocks until stopCh is closed.
 type fakeFlowStreamService struct {
-	runCount atomic.Int64
+	runCount    atomic.Int64
+	stopCount   atomic.Int64
+	updateCount atomic.Int64
+	// listenErr, if set, is returned by Listen.
+	listenErr error
+	// updateErr, if set, is returned by UpdateCertificate.
+	updateErr error
 }
 
-func (f *fakeFlowStreamService) Run(_, _ []byte, stopCh <-chan struct{}) error {
+func (f *fakeFlowStreamService) UpdateCertificate(_, _ []byte) error {
+	if f.updateErr != nil {
+		return f.updateErr
+	}
+	f.updateCount.Add(1)
+	return nil
+}
+
+func (f *fakeFlowStreamService) Listen() (net.Listener, error) {
+	return nil, f.listenErr
+}
+
+func (f *fakeFlowStreamService) Run(_ net.Listener, stopCh <-chan struct{}, setState func(flowstreamservice.State)) error {
 	f.runCount.Add(1)
+	setState(flowstreamservice.StateServing)
 	<-stopCh
+	setState(flowstreamservice.StateStopping)
+	f.stopCount.Add(1)
 	return nil
 }
 
@@ -1324,7 +1380,45 @@ func TestFlowAggregator_runFlowStreamService(t *testing.T) {
 		// Send the cert-ready signal.
 		fssCh <- struct{}{}
 		synctest.Wait()
+		assert.Equal(t, int64(1), fakeRunner.updateCount.Load(), "certificate should be set before Run")
 		assert.Equal(t, int64(1), fakeRunner.runCount.Load(), "Run should start after cert update signal")
+		// Confirms the real wiring, not just the fake: runFlowStreamService must pass
+		// fa.setFlowStreamServiceState itself as Run's setState callback.
+		assert.True(t, fa.FlowStreamServiceReady(), "FlowStreamServiceReady should reflect the running fake server")
+	})
+}
+
+// TestFlowAggregator_runFlowStreamService_ListenFailure verifies that a failure to bind the
+// listener is reported as a failure (so the liveness probe gets the container restarted) without
+// Run being entered, and that a later certificate update retries and recovers from it.
+func TestFlowAggregator_runFlowStreamService_ListenFailure(t *testing.T) {
+	certProvider := certificate.NewProvider(fake.NewSimpleClientset(), "")
+	synctest.Test(t, func(t *testing.T) {
+		fakeRunner := &fakeFlowStreamService{listenErr: errors.New("address already in use")}
+		fssCh := make(chan struct{}, 1)
+		fa := &flowAggregator{
+			flowStreamService:     fakeRunner,
+			flowStreamSvcUpdateCh: fssCh,
+			certificateProvider:   certProvider,
+		}
+
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		go fa.runFlowStreamService(stopCh)
+
+		fssCh <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, int64(0), fakeRunner.runCount.Load(), "Run must not be entered without a listener")
+		assert.False(t, fa.FlowStreamServiceLive(), "a failed bind must fail the liveness check")
+		assert.False(t, fa.FlowStreamServiceReady())
+
+		// A later certificate update retries, and a successful attempt clears the failure.
+		fakeRunner.listenErr = nil
+		fssCh <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, int64(1), fakeRunner.runCount.Load())
+		assert.True(t, fa.FlowStreamServiceLive())
+		assert.True(t, fa.FlowStreamServiceReady())
 	})
 }
 
@@ -1352,8 +1446,48 @@ func TestFlowAggregator_runFlowStreamService_StopBeforeCert(t *testing.T) {
 	})
 }
 
-// TestFlowAggregator_runFlowStreamService_CertRotation verifies that a second cert
-// update stops the running server and restarts it with new cert material.
+// TestFlowAggregator_runFlowStreamService_CertificateUpdateFailure verifies that a certificate that
+// cannot be used is reported as a failure, both on the first update, where the server must not be
+// started and a later update retries, and on a rotation, where the server would keep presenting a
+// certificate that the published CA no longer verifies.
+func TestFlowAggregator_runFlowStreamService_CertificateUpdateFailure(t *testing.T) {
+	certProvider := certificate.NewProvider(fake.NewSimpleClientset(), "")
+	synctest.Test(t, func(t *testing.T) {
+		fakeRunner := &fakeFlowStreamService{updateErr: errors.New("invalid key pair")}
+		fssCh := make(chan struct{}, 1)
+		fa := &flowAggregator{
+			flowStreamService:     fakeRunner,
+			flowStreamSvcUpdateCh: fssCh,
+			certificateProvider:   certProvider,
+		}
+
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		go fa.runFlowStreamService(stopCh)
+
+		fssCh <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, int64(0), fakeRunner.runCount.Load(), "Run must not be entered without a certificate")
+		assert.False(t, fa.FlowStreamServiceLive(), "an unusable certificate must fail the liveness check")
+
+		fakeRunner.updateErr = nil
+		fssCh <- struct{}{}
+		synctest.Wait()
+		assert.Equal(t, int64(1), fakeRunner.runCount.Load())
+		assert.True(t, fa.FlowStreamServiceLive())
+		assert.True(t, fa.FlowStreamServiceReady())
+
+		fakeRunner.updateErr = errors.New("invalid key pair")
+		fssCh <- struct{}{}
+		synctest.Wait()
+		assert.False(t, fa.FlowStreamServiceLive(), "a failed rotation must fail the liveness check")
+		assert.Equal(t, int64(1), fakeRunner.runCount.Load())
+	})
+}
+
+// TestFlowAggregator_runFlowStreamService_CertRotation verifies that a cert rotation updates the
+// certificate of the running server instead of restarting it, as a restart would have to wait for
+// every open follow stream to end, and that the server stays ready throughout.
 func TestFlowAggregator_runFlowStreamService_CertRotation(t *testing.T) {
 	certProvider := certificate.NewProvider(fake.NewSimpleClientset(), "")
 	synctest.Test(t, func(t *testing.T) {
@@ -1366,7 +1500,6 @@ func TestFlowAggregator_runFlowStreamService_CertRotation(t *testing.T) {
 		}
 
 		stopCh := make(chan struct{})
-		defer close(stopCh)
 		go fa.runFlowStreamService(stopCh)
 
 		// Trigger first start.
@@ -1374,10 +1507,19 @@ func TestFlowAggregator_runFlowStreamService_CertRotation(t *testing.T) {
 		synctest.Wait()
 		assert.Equal(t, int64(1), fakeRunner.runCount.Load(), "first Run should have started")
 
-		// Send a cert-rotation signal — this should stop the first server
-		// and restart with the new certs.
-		fssCh <- struct{}{}
+		// Send cert-rotation signals: each one should update the certificate, without stopping
+		// or restarting the server.
+		for i := 2; i <= 3; i++ {
+			fssCh <- struct{}{}
+			synctest.Wait()
+			assert.Equal(t, int64(i), fakeRunner.updateCount.Load(), "certificate should be updated after cert rotation")
+			assert.True(t, fa.FlowStreamServiceReady(), "server should stay ready across cert rotation")
+		}
+		assert.Equal(t, int64(1), fakeRunner.runCount.Load(), "Run should not be called again after cert rotation")
+		assert.Equal(t, int64(0), fakeRunner.stopCount.Load(), "server should not be stopped by cert rotation")
+
+		close(stopCh)
 		synctest.Wait()
-		assert.Equal(t, int64(2), fakeRunner.runCount.Load(), "Run should be called again after cert rotation")
+		assert.Equal(t, int64(1), fakeRunner.stopCount.Load(), "Run should return when stopCh is closed")
 	})
 }

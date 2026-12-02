@@ -33,7 +33,7 @@
   - [FlowStreamService (alpha)](#flowstreamservice-alpha)
     - [Authenticating to the FlowStreamService](#authenticating-to-the-flowstreamservice)
     - [Authorizing flow visibility](#authorizing-flow-visibility)
-    - [What a client sees of each endpoint](#what-a-client-sees-of-each-endpoint)
+    - [What a client sees of a flow](#what-a-client-sees-of-a-flow)
     - [What administrators should know](#what-administrators-should-know)
   - [Version skew between Flow Aggregator and Antrea Agent](#version-skew-between-flow-aggregator-and-antrea-agent)
 - [Quick Deployment](#quick-deployment)
@@ -199,7 +199,7 @@ Flow Exporter are listed below:
 | sourcePodName                  | 101      | string      |                                                                                                                                                                             |
 | destinationPodNamespace        | 102      | string      |                                                                                                                                                                             |
 | destinationPodName             | 103      | string      |                                                                                                                                                                             |
-| sourceNodeName                 | 104      | string      |                                                                                                                                                                             |
+| sourceNodeName                 | 104      | string      | Name of the Node running the source Pod, or of the Node whose host network initiated a From External flow (e.g., a hostNetwork Pod).                                        |
 | destinationNodeName            | 105      | string      |                                                                                                                                                                             |
 | destinationClusterIPv4         | 106      | ipv4Address | DEPRECATED in favor of destinationServiceIPv4.                                                                                                                              |
 | destinationClusterIPv6         | 107      | ipv6Address | DEPRECATED in favor of destinationServiceIPv6.                                                                                                                              |
@@ -250,6 +250,55 @@ Agent. In other words, flow records are only complete for intra-Node flows, but
 incomplete for inter-Node flows. It is the responsibility of the [Flow Aggregator](#flow-aggregator)
 to correlate flows from the source and destination Nodes and produce complete flow
 records.
+
+Connections initiated by the host network of a Node towards Pods, e.g., kubelet
+probes or connections from `hostNetwork` Pods, are reported as From External
+flows, as their source is not a Pod. `hostNetwork` Pods cannot be told apart
+from the Node itself, so the source Pod information is empty. On Linux Nodes,
+when the connection goes through the Antrea gateway of the source Node, the
+flow is reported by that Node, and `sourceNodeName` is set to its name. This is
+the case for connections to local Pods, and to Pods running on other Nodes when
+the traffic to these Nodes is tunneled (in `encap` mode, and in `hybrid` mode
+for Nodes in other subnets), including connections to Services whose Endpoint
+is such a Pod. With WireGuard encryption, this is only the case for connections
+to Services handled by AntreaProxy with `proxyAll` enabled. When the Node
+masquerades the connection, e.g., when it connects to a ClusterIP handled by
+kube-proxy, when it connects to a NodePort on its own IP, or when a client bound
+to its Node IP connects to a Pod or to a ClusterIP, the reported source is the
+IP that the Node used before masquerading. Only the Node IPs, the transport IPs
+and the gateway IPs of the Node are recognized as its own: the connections from
+its other local addresses (e.g., the address of a secondary network interface)
+are not identified, and are reported without `sourceNodeName`, if at all.
+
+The following connections from the host network of a Node are not fully
+supported yet:
+
+* With `proxyAll` enabled, the Node does not track its connections to the
+  LoadBalancer IPs and the external IPs of Services, so it neither masquerades
+  nor identifies them. The ones to a local Endpoint are reported as From
+  External flows, without `sourceNodeName`, from the gateway IP of the Node, or
+  from the Node IP when the client is bound to it (e.g., a `hostNetwork` Pod
+  using `status.hostIP`). The ones to an Endpoint running on another Node are
+  reported as described in the next bullet in `noEncap` mode and in `hybrid`
+  mode for Nodes in the same subnet, and otherwise are exported by the
+  destination Node as Inter-Node flows from the gateway IP of the source Node,
+  which the Flow Aggregator drops.
+* In `noEncap` mode, and in `hybrid` mode for Nodes in the same subnet, the
+  source Node routes the connections to Pods running on other Nodes through its
+  uplink, either directly, or after AntreaProxy translated the Service with
+  `proxyAll` enabled, in which case it masquerades them with its own IP. The
+  destination Node reports them as From External flows from an IP of the source
+  Node, without `sourceNodeName`.
+* With WireGuard encryption, the connections to Pods running on other Nodes
+  bypass OVS on the source Node, unless they are connections to Services
+  handled by AntreaProxy with `proxyAll` enabled. As `antrea-wg0` has the
+  gateway IP of the source Node, the destination Node exports them as
+  Inter-Node flows from that IP, which the Flow Aggregator drops.
+* In `networkPolicyOnly` mode, only the connections to local Pods are reported.
+* On Windows Nodes, the connections initiated by the host network are never
+  identified. In particular, the ones to local Pods, whose source is the
+  gateway IP of the Node, are exported as Inter-Node flows, which the Flow
+  Aggregator drops.
 
 Both Flow Exporter and Flow Aggregator are supported in IPv4 clusters, IPv6 clusters and dual-stack clusters.
 
@@ -515,6 +564,9 @@ the Flow Aggregator adds the following fields to the flow records.
 
 ##### IEs from Antrea IE Registry
 
+The per-Node fields listed below may be 0 when only one Node reports an inter-Node flow;
+see [Correlation of Flow Records](#correlation-of-flow-records).
+
 | IPFIX Information Element                 | Field ID | Type        | Description |
 |-------------------------------------------|----------|-------------|-------------|
 | packetTotalCountFromSourceNode            | 120      | unsigned64  | The cumulative number of packets for this flow as reported by the source Node, since the flow started. |
@@ -563,7 +615,29 @@ Node, where the destination Pod resides. Both the flow records contain incomplet
 information as mentioned [here](#types-of-flows-and-associated-information). Flow
 Aggregator provides support for the correlation of the flow records from the
 source Node and the destination Node, and it exports a single flow record with complete
-information for both inter-Node and intra-Node flows.
+information for both inter-Node and intra-Node flows. This includes inter-Node From
+External flows, i.e., connections from external clients received by one Node and
+forwarded to a Pod running on another Node, and connections initiated by the host
+network of one Node towards a Pod running on another Node. In both cases, the source
+Node reports a From External flow, while the destination Node reports an Inter-Node
+flow, and the correlated flow record is a From External flow.
+
+Inter-Node flows denied by an egress Drop / Reject or an ingress Reject rule are
+an exception, as the other Node may never report them. A record for such a flow
+is exported without waiting for the other Node, and the Flow Aggregator fills in
+the missing Pod information from its own Pod cache. If the record from the other
+Node arrives first, the two records are correlated. If it arrives later, only its
+statistics are aggregated: its Kubernetes and NetworkPolicy information is not
+added, e.g., the egress NetworkPolicy of an ingress-rejected flow.
+
+If a Node never reports the flow, its per-Node fields remain 0. For example, the
+`*FromDestinationNode` fields remain 0 for an inter-Node flow denied by an egress
+Drop / Reject rule. Similarly, the `*FromSourceNode` fields typically remain 0 for
+an inter-Node TCP flow denied by an ingress Reject rule, as the source Node usually
+never reports the flow. This also applies to `flowEndSecondsFromSourceNode` and
+`flowEndSecondsFromDestinationNode`: 0 represents the Unix epoch
+(`1970-01-01T00:00:00Z`) when stored as a timestamp in ClickHouse, while S3 stores
+these fields as numeric Unix timestamps with value 0.
 
 ##### Aggregation of Flow Records
 
@@ -610,7 +684,12 @@ helm install flow-aggregator antrea/flow-aggregator --set mode=Proxy,flowCollect
 
 In `Proxy` mode, not all configuration parameters are applicable.
 `flowCollector` is the only supported collector, and `activeFlowRecordTimeout` /
-`inactiveFlowRecordTimeout` are not applicable.
+`inactiveFlowRecordTimeout` are not applicable. The
+[FlowStreamService](#flowstreamservice-alpha) is not supported either: it is
+disabled by default in `Proxy` mode, and the Flow Aggregator refuses to start if
+`flowStreamService.enable` is set to `true`. If you start from the release
+manifest, remove the `flowstream-grpc` port and the
+`observability.antrea.io/flow-stream-service` label from the Service.
 
 #### IPFIX Information Elements (IEs) in a Proxied Flow Record
 
@@ -633,15 +712,48 @@ forwarding them to the external collector:
 The Flow Aggregator can expose a gRPC server-streaming API, `FlowStreamService`,
 on port 14740, which streams flow records out of its in-memory record buffer to
 consumers such as `antrea-ui`: historical records first, then live ones if the
-client asked to follow. It is alpha, and disabled by default:
+client asked to follow. It is alpha, and enabled by default in `Aggregate` mode.
+It is not supported in `Proxy` mode: records are not correlated in that mode, so
+a record only carries the policy information of the Node which exported it,
+while the redaction described in
+[What a client sees of a flow](#what-a-client-sees-of-a-flow)
+relies on records describing the whole connection. It can be disabled with:
 
 ```yaml
 flowStreamService:
-  enable: true
+  enable: false
 ```
 
 The connection uses server-side TLS with the same self-signed certificate as the
 gRPC collector.
+
+Each `GetFlowsResponse` contains at most 100 flows and its complete serialized
+protobuf payload is at most 4 MiB, including its resume token and counters.
+Clients can use the default gRPC receive limit. The service reserves some space
+for response metadata, with the remaining byte budget used for encoded flow entries.
+Large batches are split without changing flow order, authorized fields, or labels.
+Each response's resume token accounts
+only for records already delivered, filtered out, withheld by authorization, or
+reported as dropped; resuming after an intermediate response does not skip the
+remaining flows.
+
+If a single flow's authorized form exceeds this byte budget when encoded,
+the service skips that flow and continues. Such flows increment `dropped_count`,
+along with records lost to ring-buffer eviction. This counter is cumulative for
+the stream, including across split responses. Skipped flows do not count towards
+the request's `max_count`, which limits delivered flows. A response can contain
+no flows when it reports drops or advances the resume token.
+
+When the `FlowStreamService` is enabled, the Flow Aggregator Service carries the
+label `observability.antrea.io/flow-stream-service: "true"`; it does not carry
+it otherwise. As a cluster can run several Flow Aggregators, and only some of
+them may expose the `FlowStreamService` (for example, a Flow Aggregator running
+in Proxy mode for IPFIX export does not), clients can use this label to discover
+the FlowStreamService to connect to, instead of hardcoding its Namespace and name:
+
+```bash
+kubectl get services -A -l observability.antrea.io/flow-stream-service=true
+```
 
 #### Authenticating to the FlowStreamService
 
@@ -665,7 +777,14 @@ kube-apiserver itself tries them in; if that certificate does not verify, the
 bearer token is tried next.
 
 A stream whose credential is missing, malformed or invalid is rejected with
-`UNAUTHENTICATED` before any record is read.
+`UNAUTHENTICATED` before any record is read. The exception is a call carrying a
+client certificate before the Flow Aggregator has loaded the client CA bundle,
+such as right after it starts: the certificate cannot be checked yet, so if it
+is the call's only credential, the stream is rejected with `UNAVAILABLE` and the
+client should retry. A bearer token on the same call is still checked as usual,
+and a rejected one still yields `UNAUTHENTICATED`. On a cluster whose
+kube-apiserver publishes no client CA bundle, this never clears, and clients must
+use a bearer token instead.
 
 #### Authorizing flow visibility
 
@@ -683,10 +802,12 @@ Two permissions exist:
 | stream that Namespace's flows, and see full detail on its endpoints | `flows`, verbs `list` and `watch` |
 | recognize that Namespace's workloads inside records the subject receives through *other* Namespaces | `flows/identity`, verb `get` |
 
-`flows` in a Namespace implies `flows/identity` there: an endpoint in a Namespace
-the stream was authorized for is disclosed in full, and costs no separate identity
-check. Granting `flows/identity` on its own is for the other case — being
-recognizable inside records someone receives through a *different* Namespace.
+`flows` in a Namespace implies `flows/identity` there: an endpoint in that
+Namespace is disclosed in full without a separate identity check, provided the
+`flows` verbs held there include the one the stream was opened with (`watch`
+for a following stream, `list` otherwise). Granting `flows/identity` on its own
+is for the remaining case — being recognizable inside records someone receives
+through a *different* Namespace.
 
 `list` authorizes a stream that drains the record buffer and closes; `watch`
 authorizes one that then follows live records. Granting only `list` therefore
@@ -711,10 +832,21 @@ something the Flow Aggregator can answer, which is why the scope is always expli
 The same distinction surfaces in the Antrea UI: selecting a Namespace is mandatory
 on the flow visibility tab unless the user has cluster-wide visibility.
 
-A record is streamed if either of its endpoints is in the Namespaces the client
-was authorized for. Requiring both would hide exactly the cross-Namespace flows
-users are looking for — "my egress to a service I cannot see was dropped" is the
-common case.
+Whether a stream receives a record depends on the Namespace the stream was opened
+for, and on whether that Namespace initiated the connection or received it:
+
+- **The stream's Namespace initiated the connection.** The record is always
+  received, whether the connection was established or dropped. If it was
+  dropped, this is exactly what the client wants to find out: what dropped its
+  egress to that service, and where.
+- **The stream's Namespace received the connection.** The record is received only
+  if the connection reached that Namespace's boundary, i.e. it was allowed, or it
+  was dropped by a policy of that Namespace. A connection that a peer Namespace
+  initiated and that was dropped before reaching the boundary, either by a policy
+  of the peer's Namespace or by a cluster-scoped policy, never became the
+  destination Namespace's concern. It is only received on a stream opened for the
+  peer's Namespace, or on a cluster-wide stream, regardless of what the client
+  holds in the peer's Namespace.
 
 Two ClusterRoles are shipped by default: `antrea-flow-viewer`, which grants
 `flows`, and `antrea-flow-identity-viewer`, which grants `flows/identity`. Each
@@ -752,7 +884,16 @@ Both roles are cluster singletons: their names are fixed, they name no
 ServiceAccount and no release, and one copy of each serves every Flow Aggregator
 in the cluster. A second Helm release in the same cluster must instead set
 `flowStreamService.installClusterRoles=false` and bind against the roles the first
-release installed, since Helm will not adopt objects another release owns.
+release installed, since Helm will not adopt objects another release owns. A
+release in which the FlowStreamService is disabled, as is always the case in
+`Proxy` mode, does not install the roles.
+
+The chart also binds each Flow Aggregator's own ServiceAccount to
+`antrea-flow-viewer`, cluster-wide, so that `antctl observe` run inside the Flow
+Aggregator Pod works without further setup. That binding is named after the
+release (and `clusterScopedNameSuffix`), so every release has its own, including
+one that sets `installClusterRoles=false`. It exposes nothing the Flow
+Aggregator does not already hold in memory.
 
 Ownership follows the release that installed them, so uninstalling that release
 deletes both roles even while other Flow Aggregator releases are still running.
@@ -773,47 +914,54 @@ kubectl get rolebindings,clusterrolebindings -A -o json | \
   jq '.items[] | select(.roleRef.name | startswith("antrea-flow-"))'
 ```
 
-#### What a client sees of each endpoint
+#### What a client sees of a flow
 
-Each endpoint of a record — source and destination — is disclosed
-independently, according to the client's permissions in *that endpoint's*
-Namespace. A single record could carry one endpoint in full and the other
-redacted.
+A connection crosses three segments, and each is disclosed according to what the
+client holds in that segment:
 
-| Tier     | Fields                                                                                                                                                                                                                                                                            | Requires                                                      |
-|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|---------------------------------------------------------------|
-| Flow     | addresses, ports, protocol, statistics and throughput, timestamps, flow type, direction, end reason, TCP state, and the **type and action** of the network policies evaluated on the endpoint's side                                                                              | receiving the record at all                                   |
-| Identity | Namespace, Pod name/UID/labels, the destination Service's `destination_service_port`, `destination_service_port_name`, `destination_service_uid` and `destination_service_ip` (plus the deprecated `destination_cluster_ip`), and the network policy namespace/name/UID/rule name | `get flows/identity` in the endpoint's Namespace              |
-| Full     | Node name/UID, Egress name/IP/Node. Node co-tenancy with the client's own workloads can survive redaction at Flow/Identity tiers, as the flow type paragraph below explains                                                                                                       | the endpoint's Namespace is one the stream was authorized for |
+```text
+┌────────────────────────────┐    ┌────────────────────────────┐    ┌────────────────────────────┐
+│      SOURCE NAMESPACE      │    │          CLUSTER           │    │   DESTINATION NAMESPACE    │
+│                            │    │                            │    │                            │
+│ source workload            │    │ cluster-scoped policies    │    │ ingress policies           │
+│   └▶ egress policies       │───▶│   (ACNP, K8s CNP)          │───▶│   (K8sNP, ANNP)            │
+│      (K8sNP, ANNP)         │    │   egress, then ingress     │    │   └▶ destination workload  │
+└────────────────────────────┘    └────────────────────────────┘    └────────────────────────────┘
+```
 
-A destination Service's IP sits at the Identity tier rather than the Flow tier,
-because it maps back to the Service it belongs to, so granting `flows/identity`
-in a Namespace discloses the IPs of that Namespace's Services along with their
-names. There is no field carrying a Service's name on its own: the name rides
-inside `destination_service_port_name`, which the Flow Exporter sets to
-`namespace/name:portName`, so that one field carries the Service's Namespace and
-name as well as the port's name.
+A Kubernetes NetworkPolicy or Antrea NetworkPolicy belongs to the Namespace of
+the Pod it selects; an Antrea ClusterNetworkPolicy or Kubernetes
+ClusterNetworkPolicy belongs to the cluster segment, in either direction.
 
-Those Service fields follow the tier of the *destination endpoint*, which is
-resolved from `destination_pod_namespace` — the Namespace of the Pod that
-received the connection, after DNAT. The Service's own Namespace, the `ns/`
-prefix of `destination_service_port_name`, is normally that same Namespace, but
-the two can differ, because a Service's endpoints are not constrained to its own
-Namespace: a selector-less Service in `ns-a` can be pointed at a Pod IP in `ns-b`
-by a manually created EndpointSlice, which AntreaProxy accepts. **If a Service
-has endpoints in another Namespace, its name, UID and ClusterIP are disclosed to
-whoever may observe flows in the Namespace its backends live in, whatever the
-Service's own Namespace has granted** — the Service fields were tiered against
-`ns-b`'s consent, not `ns-a`'s. This is a documented caveat rather than something
-the tiering tries to undo: creating such a Service takes EndpointSlice write
-access in `ns-a`, and a Service's name and ClusterIP are discoverable through
-cluster DNS by any Pod anyway.
+The two Namespace segments are disclosed at one of these tiers, independently:
 
-The converse also holds. A destination endpoint with no Namespace at all, e.g. a
-`hostNetwork` backend, or a Multicluster endpoint in another cluster — sits at the
-Flow tier on every non-cluster-wide stream, so the Service fields are withheld even
-on a stream opened for the Service's own Namespace. Nothing is over-disclosed there;
-the client simply cannot see which of its own Services such a flow went through.
+| Tier     | Fields                                                                                                                                                                                                                                                                                                                                              | Requires                                                                                                              |
+|----------|-----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|-----------------------------------------------------------------------------------------------------------------------|
+| Flow     | addresses, ports, protocol, statistics and throughput, timestamps, flow type, direction, end reason, TCP state, the **type and action** of every network policy evaluated, and the endpoint's Pod Namespace (see below)                                                                                                                              | receiving the record at all                                                                                           |
+| Identity | endpoint's Pod Namespace regardless of policy action, Pod name/UID/labels, and the namespace/name/UID/rule name of the segment's policies                                                                                                                                                                                                           | `get flows/identity` in the endpoint's Namespace                                                                      |
+| Full     | Node name/UID, Egress name/IP/Node. Node co-tenancy with the client's own workloads can survive redaction at Flow/Identity tiers, as the flow type paragraph below explains                                                                                                                                                                         | the endpoint's Namespace is one the stream was authorized for, or the client holds the stream's verb on `flows` there |
+
+The cluster segment discloses the name/UID/rule name of cluster-scoped policies
+to a client holding `get flows/identity` or the stream's verb on `flows`
+cluster-wide. No Namespace grant does.
+
+The destination Service, i.e. `destination_service_port`,
+`destination_service_port_name`, `destination_service_uid` and
+`destination_service_ip` (plus the deprecated `destination_cluster_ip`), is
+disclosed at the tier of *the Service's own Namespace*, with the same
+requirements as an endpoint of that Namespace, and withheld at the Flow tier. That
+Namespace is the `ns/` prefix of `destination_service_port_name`, which the Flow
+Exporter sets to `namespace/name:portName`. It is normally the destination
+endpoint's Namespace, but need not be: a Service's endpoints may have no Namespace
+at all (`hostNetwork` Pods, external addresses, Multicluster endpoints, or the
+API server behind `default/kubernetes`), or be Pods of another Namespace, pointed
+at by a manually created EndpointSlice. Either way, the Service's tier is
+resolved in its own Namespace, not in its endpoints'. Its IP goes with its name
+because a ClusterIP maps back to the Service it belongs to. On a stream that is
+not cluster-wide, a Service whose name could not be resolved has no Namespace to
+authorize against, and is withheld. The Service is also withheld, whatever its
+own Namespace grants, when a denied connection withholds the destination
+endpoint's Namespace (see below).
 
 The flow type is deliberately not redacted, so `FLOW_TYPE_INTRA_NODE` still
 reports that the two endpoints share a Node. Paired with an endpoint the client
@@ -827,29 +975,37 @@ collapsing `INTRA_NODE` to `INTER_NODE` would make the field mean something
 different on every stream. The peer's Node is never named.
 
 Each endpoint's tier is reported on the record itself (`source_disclosure` /
-`destination_disclosure`), so that a client can tell a field that was withheld
-from one the Flow Aggregator never had — an empty policy Namespace, for
-instance, is what a cluster-scoped policy legitimately looks like. `FULL` is the
-zero value of both fields, so a record that was never redacted, and every record
-reaching a cluster-wide stream, reports both endpoints as fully disclosed
-without the Flow Aggregator having to modify anything.
-An unidentified endpoint keeps its Namespace only if the connection was allowed:
-withholding it for denied connections is what keeps a client from scanning the
-Pod CIDR and mapping IPs to Namespaces by reading back its own denied flows.
+`destination_disclosure`), and so is the destination Service's
+(`destination_service_disclosure`), so that a client can tell a field that was
+withheld from one the Flow Aggregator never had — an empty policy Namespace, for
+instance, is what a cluster-scoped policy legitimately looks like, and empty
+Service fields what a connection that did not go through a Service looks like.
+`FULL` is the zero value of all three fields, so a record that was never
+redacted, and every record reaching a cluster-wide stream, reports everything as
+fully disclosed without the Flow Aggregator having to modify anything.
+
+At the Flow tier, an endpoint keeps its Namespace unless it is the destination of
+a denied connection. When the Namespace that client opened the stream with initiated
+the connection, the destination is an address the client chose. If a denied
+connection disclosed the destination's Namespace, the client could probe every
+address in the Pod CIDR and build an IP-to-Namespace map of the cluster from its
+own denials.
+
 Anything other than an explicit drop or reject counts as allowed, including "no
 policy applied at all", so the mitigation only bites where the traffic really was
-denied by a policy: in a cluster without default-deny every scan probe reads as
-allowed and the peer Namespace is disclosed anyway. That is an accepted limit
-rather than an oversight: such a cluster is not segmented in the first place, and
-its Namespace names were trivially discoverable by other means.
+denied by a policy: in a cluster without default-deny, scan probes not explicitly
+dropped or rejected read as allowed and disclose the peer Namespace. That is an
+accepted limit rather than an oversight. Namespace names may also be discoverable
+through CoreDNS reverse lookups for Service IPs and their endpoint IPs, though
+this does not cover every Pod.
 
 A few fields belong to the record rather than to either endpoint. `ipfix`, which
 carries the IP of the Node that exported the record, is withheld unless *both*
 endpoints are disclosed in full: it is present on every record, including a
 Pod-to-Pod flow where neither Node is named. Because it is a record-level field,
 an endpoint can lose it from a record while its own `source_disclosure` /
-`destination_disclosure` still reports `FULL`: a marker describes an endpoint,
-not the record it arrives on.
+`destination_disclosure` still reports `FULL`: a marker describes an endpoint or
+the destination Service, not the record it arrives on.
 
 `proxy_snat_ip` and `proxy_snat_port` are not redacted, even though they too
 hold a Node address. Only a from-external flow carries them — they are the
@@ -858,30 +1014,22 @@ destination Pod actually observed as its peer. Such a flow has no source
 Namespace for a stream to be authorized for, so it only ever reaches a stream
 through its destination, a Namespace that stream may observe in full.
 
-A rule *action* and the policy *type* are disclosed at every tier, even for a
-policy the client may not otherwise know about: losing them would lose "why did my
-connection fail", which is most of the troubleshooting value, and knowing whether
-a cluster-scoped or a namespaced policy dropped the connection tells a client
-whether to escalate to the platform team or to the peer. The policy's *identity*
-(its Namespace, name, UID and rule name) comes with the Identity tier, so that
-"which of your policies dropped my traffic" is answerable once the peer's
-Namespace has granted `flows/identity`. Below that tier it stays hidden, which is
-what keeps a client from mapping the policy set of a Namespace that never
-consented to being identified.
+A policy's *type* and rule *action* are disclosed at every tier, so a client
+always learns which segment stopped its connection, and whether to escalate to
+the platform team or to the peer Namespace. Its *identity* (Namespace, name, UID,
+rule name) follows its segment's tier. A cluster-scoped policy always has a name,
+so an empty one means it was withheld.
 
-Consequently, the same flow looks different depending on which Namespace a stream
-was opened for. Take a subject holding `antrea-flow-viewer` in both `ns-a` and
-`ns-b`, and `antrea-flow-identity-viewer` in both as well: it sees an
-`ns-a`-to-`ns-b` flow with the `ns-b` endpoint at the Identity tier on its `ns-a`
-stream, and with the `ns-a` endpoint at the Identity tier on its `ns-b` stream;
-only a cluster-wide stream shows both endpoints in full. Both halves of that
-example are load-bearing: flow visibility in `ns-b` puts that Namespace's
-endpoints at the Full tier on a stream opened *for* `ns-b`, but it does not
-identify them on a stream opened for another Namespace, since the Identity tier
-is resolved from `flows/identity` alone. Without the identity bindings, each peer
-falls back to the Flow tier on the other's stream. A stream is always opened with
-exactly the scope the client named — a request is authorized in full or rejected
-outright, never narrowed — so there is nothing for the server to report back.
+So the same flow can look different, or be absent, depending on the stream. A
+subject holding `antrea-flow-viewer` in `ns-a` and `ns-b` sees an
+`ns-a`-to-`ns-b` flow in full on either stream. Holding it in `ns-a` only, it
+sees the `ns-b` segment at the Identity tier if it holds
+`antrea-flow-identity-viewer` in `ns-b`, and at the Flow tier otherwise. Holding
+only `list` on `flows` in `ns-b`, it sees that segment in full on a non-following
+`ns-a` stream but not on a following one. If `ns-b` initiated a connection to
+`ns-a` that `ns-b`'s egress policy denied, only the `ns-b` stream receives it. A
+stream always has exactly the scope the client named: a request is authorized in
+full or rejected, never narrowed.
 
 #### What administrators should know
 
@@ -889,21 +1037,21 @@ outright, never narrowed — so there is nothing for the server to report back.
   grant.** `kube-system`, ingress, monitoring and service-mesh control planes have
   connections to nearly everything, so flow visibility there exposes flows
   involving nearly every workload.
-- **A wildcard Role confers flow visibility, and endpoint identity with it.** A
+- **A wildcard Role confers flow visibility, and full disclosure with it.** A
   namespaced Role granting `apiGroups: ["*"], resources: ["*"]`, as tenants are
-  sometimes given, includes `flows` in that Namespace — and `flows/identity`
-  too, because an RBAC rule listing `*` under `resources` matches before the
-  subresource is ever looked at. Such a Role therefore also lets its holder
-  identify that Namespace's endpoints inside records it receives through some
-  *other* Namespace — the same thing binding `view`, `edit` or `admin` there
-  grants deliberately, just reached by a route that is easy to miss. RBAC
-  cannot express "not reachable via a wildcard", and there is no query for "who
-  can do X", so a cluster that hands out wildcard Roles should scan for them.
-- **A Service with endpoints in another Namespace discloses itself there.** The
-  Service fields of a record are tiered by the Namespace of the Pod that received
-  the connection, so a Service whose EndpointSlices point outside its own
-  Namespace is named to whoever may observe flows where its backends are. See the
-  paragraph on the Service tier above.
+  sometimes given, includes `flows` in that Namespace. Its holder therefore sees
+  that Namespace's endpoints in full, Node and Egress details included, even in
+  records received through some *other* Namespace, as long as the Role grants the
+  verb that stream was opened with. Binding `admin` there has the same effect,
+  because `antrea-flow-viewer` is aggregated to it. Binding `view` or `edit` does
+  not: they stop at the Identity tier. RBAC cannot express "not reachable via a
+  wildcard", and there is no query for "who can do X", so a cluster that hands out
+  wildcard Roles should scan for inadvertent `flows` grants.
+- **`flows/identity` cluster-wide names every cluster-scoped policy.** The
+  `view` Role is aggregated to `antrea-flow-identity-viewer`, so binding it in a
+  ClusterRoleBinding gives the subject the names of all Antrea ClusterNetworkPolicies
+  and Kubernetes ClusterNetworkPolicies that applied to any flow it receives, in
+  addition to the identity of every peer Namespace.
 - **Revoking a grant takes up to 11 minutes to end an established stream.**
   Authorization decisions, both allow and deny, are cached for 10 minutes — the
   shortest lifetime Kubernetes gives a projected ServiceAccount token — and an
@@ -911,14 +1059,20 @@ outright, never narrowed — so there is nothing for the server to report back.
   answered from that cache. The two add up in the worst case. Granting access is
   subject to the same delay. Opening a *new* stream is never served from a stale
   allow decision beyond the 10-minute window, and fails closed if the API server
-  is unreachable; an established stream survives a control-plane blip.
+  is unreachable; an established stream survives a control-plane blip. Peer
+  disclosure that rests on a cluster-wide grant is kept the same way while its
+  re-check cannot complete; disclosure that rests on a grant in the peer's own
+  Namespace falls back to what the subject holds cluster-wide instead, which is
+  the Flow tier if it holds nothing there.
 - **Flow visibility is not derived from read access to the objects involved, but
   identity is.** A subject granted `watch flows` in a Namespace sees Pod names
   and labels for it even without `get pods` there — `flows` and object read
   access are separate grants. `flows/identity` is the exception:
-  `antrea-flow-identity-viewer` is aggregated to `view`, so anyone bound to the
-  built-in `view`, `edit` or `admin` Role in a Namespace already holds it there,
-  with no `antrea-flow-*` binding to show up in the audit command above.
+  `antrea-flow-identity-viewer` is aggregated to the `view` ClusterRole, so a
+  RoleBinding in a Namespace to `view`, `edit` or `admin` (which inherit it
+  through `view`) already grants it there, and a ClusterRoleBinding grants it in
+  every Namespace, with no `antrea-flow-*` binding to show up in the audit
+  command above.
 - **Identity changes mid-stream are invisible.** The credential is resolved when
   the stream opens, so a token revoked or a group membership changed afterwards
   takes effect on the next connection, not on the current one.

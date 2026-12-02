@@ -27,8 +27,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+	"uuid"
 
-	"github.com/gofrs/uuid/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	ipfixregistry "github.com/vmware/go-ipfix/pkg/registry"
@@ -221,7 +221,7 @@ func setupFlowAggregatorTest(t *testing.T, options flowVisibilityTestOptions) (*
 	}
 
 	faNamespace := flowAggregatorNamespaces[options.flowAggregator.selectedAggregator]
-	if err := getAndCheckFlowAggregatorMetrics(t, data, options.databaseURL != "", faNamespace); err != nil {
+	if err := getAndCheckFlowAggregatorMetrics(t, data, options.databaseURL != "", true, faNamespace); err != nil {
 		t.Fatalf("Error when checking metrics of Flow Aggregator: %v", err)
 	}
 
@@ -386,7 +386,7 @@ func getPodUID(t *testing.T, data *TestData, namespace, name string) string {
 }
 
 func k8sUIDAsHexString(uid string) string {
-	v := uuid.Must(uuid.FromString(uid))
+	v := uuid.MustParse(uid)
 	return hex.EncodeToString(v[:])
 }
 
@@ -450,7 +450,7 @@ func checkIntraNodeFlows(t *testing.T, data *TestData, podAIPs, podBIPs *PodIPs,
 }
 
 func testHelper(t *testing.T, data *TestData, isIPv6 bool) {
-	_, svcB, svcC, svcD, svcE, err := createPerftestServices(data, isIPv6)
+	svcA, svcB, svcC, svcD, svcE, err := createPerftestServices(data, isIPv6)
 	if err != nil {
 		t.Fatalf("Error when creating perftest Services: %v", err)
 	}
@@ -543,6 +543,35 @@ func testHelper(t *testing.T, data *TestData, isIPv6 bool) {
 		} else {
 			testFlow1.srcIP, testFlow1.dstIP, testFlow2.srcIP, testFlow2.dstIP = podAIPs.IPv6.String(), podBIPs.IPv6.String(), podDIPs.IPv6.String(), podAIPs.IPv6.String()
 			checkRecordsForDenyFlows(t, data, testFlow1, testFlow2, isIPv6, true, false, false, label)
+		}
+	})
+
+	// IntraNodeDenyConnNPThroughSvc tests the case, where Pods are deployed on same Node with an ingress and an egress
+	// deny policy rule applied to one destination Pod, one source Pod, respectively and their flow information is
+	// exported as IPFIX flow records. The test also verifies that the policy and Service information is well filled
+	// in the record when the traffic goes through a Service.
+	// perftest-a -> svcB -> perftest-b (Ingress deny), perftest-d (Egress deny) -> svcA -> perftest-a
+	t.Run("IntraNodeDenyConnNPThroughSvc", func(t *testing.T) {
+		skipIfAntreaPolicyDisabled(t)
+		label := "IntraNodeDenyConnNPThroughSvc"
+		addLabelToTestPods(t, data, label, podNames)
+		deployDenyNetworkPolicies(t, data, "perftest-b", "perftest-d", controlPlaneNodeName(), controlPlaneNodeName())
+		testFlow1 := testFlow{
+			srcPodName: "perftest-a",
+			dstPodName: "perftest-b",
+			svcIP:      svcB.Spec.ClusterIP,
+		}
+		testFlow2 := testFlow{
+			srcPodName: "perftest-d",
+			dstPodName: "perftest-a",
+			svcIP:      svcA.Spec.ClusterIP,
+		}
+		if !isIPv6 {
+			testFlow1.srcIP, testFlow1.dstIP, testFlow2.srcIP, testFlow2.dstIP = podAIPs.IPv4.String(), podBIPs.IPv4.String(), podDIPs.IPv4.String(), podAIPs.IPv4.String()
+			checkRecordsForDenyFlows(t, data, testFlow1, testFlow2, isIPv6, true, false, true, label)
+		} else {
+			testFlow1.srcIP, testFlow1.dstIP, testFlow2.srcIP, testFlow2.dstIP = podAIPs.IPv6.String(), podBIPs.IPv6.String(), podDIPs.IPv6.String(), podAIPs.IPv6.String()
+			checkRecordsForDenyFlows(t, data, testFlow1, testFlow2, isIPv6, true, false, true, label)
 		}
 	})
 
@@ -646,6 +675,10 @@ func testHelper(t *testing.T, data *TestData, isIPv6 bool) {
 		}
 	})
 
+	t.Run("InterNodeIngressRejectSourceFirst", func(t *testing.T) {
+		testInterNodeIngressRejectSourceFirst(t, data, isIPv6)
+	})
+
 	// InterNodeDenyConnEgressANP tests the case, where Pods are deployed on different Nodes with an Antrea egress deny policy rule
 	// applied to source Pod (one reject rule, one drop rule) and their flow information is exported as IPFIX flow records.
 	// perftest-a (Egress reject) -> perftest-c, perftest-a (Egress drop)-> perftest-e
@@ -693,6 +726,35 @@ func testHelper(t *testing.T, data *TestData, isIPv6 bool) {
 		} else {
 			testFlow1.srcIP, testFlow1.dstIP, testFlow2.srcIP, testFlow2.dstIP = podAIPs.IPv6.String(), podCIPs.IPv6.String(), podBIPs.IPv6.String(), podEIPs.IPv6.String()
 			checkRecordsForDenyFlows(t, data, testFlow1, testFlow2, isIPv6, false, false, false, label)
+		}
+	})
+
+	// InterNodeDenyConnNPThroughSvc tests the case, where Pods are deployed on different Nodes with an ingress and an
+	// egress deny policy rule applied to one destination Pod, one source Pod, respectively and their flow information
+	// is exported as IPFIX flow records. The test also verifies that the policy and Service information is well
+	// filled in the record when the traffic goes through a Service.
+	// perftest-a -> svcC -> perftest-c (Ingress deny), perftest-b (Egress deny) -> svcE -> perftest-e
+	t.Run("InterNodeDenyConnNPThroughSvc", func(t *testing.T) {
+		skipIfAntreaPolicyDisabled(t)
+		label := "InterNodeDenyConnNPThroughSvc"
+		addLabelToTestPods(t, data, label, podNames)
+		deployDenyNetworkPolicies(t, data, "perftest-c", "perftest-b", workerNodeName(1), controlPlaneNodeName())
+		testFlow1 := testFlow{
+			srcPodName: "perftest-a",
+			dstPodName: "perftest-c",
+			svcIP:      svcC.Spec.ClusterIP,
+		}
+		testFlow2 := testFlow{
+			srcPodName: "perftest-b",
+			dstPodName: "perftest-e",
+			svcIP:      svcE.Spec.ClusterIP,
+		}
+		if !isIPv6 {
+			testFlow1.srcIP, testFlow1.dstIP, testFlow2.srcIP, testFlow2.dstIP = podAIPs.IPv4.String(), podCIPs.IPv4.String(), podBIPs.IPv4.String(), podEIPs.IPv4.String()
+			checkRecordsForDenyFlows(t, data, testFlow1, testFlow2, isIPv6, false, false, true, label)
+		} else {
+			testFlow1.srcIP, testFlow1.dstIP, testFlow2.srcIP, testFlow2.dstIP = podAIPs.IPv6.String(), podCIPs.IPv6.String(), podBIPs.IPv6.String(), podEIPs.IPv6.String()
+			checkRecordsForDenyFlows(t, data, testFlow1, testFlow2, isIPv6, false, false, true, label)
 		}
 	})
 
@@ -789,7 +851,7 @@ func testHelper(t *testing.T, data *TestData, isIPv6 bool) {
 			t.Fatalf("Error when waiting for Egress to be realized: %v", err)
 		}
 		t.Logf("Egress %s is realized with Egress IP %s", egress.Name, egressNodeIP)
-		defer data.CRDClient.CrdV1beta1().Egresses().Delete(context.TODO(), egress.Name, metav1.DeleteOptions{})
+		defer data.CRDClient.CrdV1beta2().Egresses().Delete(context.TODO(), egress.Name, metav1.DeleteOptions{})
 		if !isIPv6 {
 			if clientIPs.IPv4 != nil && serverIPs.IPv4 != nil {
 				checkRecordsForToExternalFlows(t, data, nodeName(0), clientName, clientIPs.IPv4.String(), serverIPs.IPv4.String(), serverPodPort, isIPv6, egress.Name, egressNodeIP, egressNodeName, label)
@@ -831,7 +893,7 @@ func testHelper(t *testing.T, data *TestData, isIPv6 bool) {
 			t.Fatalf("Error when waiting for Egress to be realized: %v", err)
 		}
 		t.Logf("Egress %s is realized with Egress IP %s", egress.Name, egressNodeIP)
-		defer data.CRDClient.CrdV1beta1().Egresses().Delete(context.TODO(), egress.Name, metav1.DeleteOptions{})
+		defer data.CRDClient.CrdV1beta2().Egresses().Delete(context.TODO(), egress.Name, metav1.DeleteOptions{})
 		if !isIPv6 {
 			if clientIPs.IPv4 != nil && serverIPs.IPv4 != nil {
 				checkRecordsForToExternalFlows(t, data, nodeName(0), clientName, clientIPs.IPv4.String(), serverIPs.IPv4.String(), serverPodPort, isIPv6, egress.Name, egressNodeIP, egressNodeName, label)
@@ -920,6 +982,10 @@ func testHelper(t *testing.T, data *TestData, isIPv6 bool) {
 	// ExternalToPod flows tests the case where connections are made to pods from outside the cluster and their flow information is exported
 	// while maintaining the original source IP.
 	t.Run("ExternalToPodFlows", func(t *testing.T) { testExternalToPodFlows(t, data, isIPv6) })
+
+	// HostNetworkToPodFlows tests the case where connections are made to Pods by the host network
+	// of a Node (e.g., by a hostNetwork Pod, or by kubelet).
+	t.Run("HostNetworkToPodFlows", func(t *testing.T) { testHostNetworkToPodFlows(t, data, isIPv6) })
 }
 
 func checkAntctlGetFlowRecordsJson(t *testing.T, data *TestData, podName string, podAIPs, podBIPs *PodIPs, isIPv6 bool) {
@@ -1192,6 +1258,111 @@ func checkRecordsForToExternalFlows(t *testing.T, data *TestData, srcNodeName st
 	}
 }
 
+// testInterNodeIngressRejectSourceFirst forces the source record to reach the Flow Aggregator
+// before the ingress Reject record. Without this ordering, TCP rejection usually removes the
+// source conntrack entry before the Flow Exporter can observe it.
+func testInterNodeIngressRejectSourceFirst(t *testing.T, data *TestData, isIPv6 bool) {
+	skipIfAntreaPolicyDisabled(t)
+	const label = "InterNodeIngressRejectSourceFirst"
+	addLabelToTestPods(t, data, label, podNames)
+	deployDenyAntreaNetworkPolicies(t, data, "perftest-a", "perftest-c", "perftest-e",
+		controlPlaneNodeName(), workerNodeName(1), true)
+	flowAggPods, err := data.getFlowAggregators(flowAggregatorNamespace)
+	require.NoError(t, err)
+	require.NotEmpty(t, flowAggPods)
+
+	srcIP, dstIP := podAIPs.IPv4.String(), podCIPs.IPv4.String()
+	if isIPv6 {
+		srcIP, dstIP = podAIPs.IPv6.String(), podCIPs.IPv6.String()
+	}
+	// Use a different destination port from the other iperf tests so antctl cannot
+	// match an earlier flow, even before Pod labels have been added to the record.
+	const dstPort = "5202"
+	command := []string{"timeout", "3", "iperf3", "-c", dstIP, "-p", dstPort, "-n", "1"}
+	if isIPv6 {
+		command = append(command, "-6")
+	}
+	signalAgent := func(signal string) error {
+		cmd := "pkill -" + signal + " -x antrea-agent"
+		rc, stdout, stderr, err := data.RunCommandOnNodeExt(workerNodeName(1), cmd, nil, "", true)
+		if err != nil || rc != 0 {
+			return fmt.Errorf("failed to signal destination Agent with %s: rc=%d, stdout=%s, stderr=%s, error=%v",
+				signal, rc, stdout, stderr, err)
+		}
+		return nil
+	}
+	// Pausing the Agent holds back both the reject response and the deny flow record,
+	// while OVS continues forwarding packets to the installed policy rule. Always
+	// resume it on failure, including a failure while sending the STOP signal.
+	paused := true
+	t.Cleanup(func() {
+		if paused {
+			assert.NoError(t, signalAgent("CONT"), "Failed to resume destination Agent")
+		}
+	})
+	require.NoError(t, signalAgent("STOP"))
+	_, _, err = data.RunCommandFromPod(data.testNamespace, "perftest-a", "iperf", command)
+	require.Error(t, err, "The ingress policy should prevent the connection from succeeding")
+
+	var sourceRecord apis.FlowRecordsResponse
+	command = []string{"antctl", "get", "flowrecords", "-o", "json",
+		"--srcip", srcIP, "--dstip", dstIP, "--dstport", dstPort, "--proto", "6"}
+	sourceRecordTimeout := exporterFlowPollInterval + exporterActiveFlowExportTimeout + 2*time.Second
+	err = wait.PollUntilContextTimeout(context.Background(), 200*time.Millisecond, sourceRecordTimeout, true,
+		func(ctx context.Context) (bool, error) {
+			stdout, stderr, err := runAntctl(flowAggPods[0].Name, command, data)
+			if err != nil {
+				return false, fmt.Errorf("failed to query pending flow records: %w: %s", err, stderr)
+			}
+			var records []apis.FlowRecordsResponse
+			if err := json.Unmarshal([]byte(stdout), &records); err != nil {
+				return false, err
+			}
+			if len(records) == 0 {
+				return false, nil
+			}
+			if len(records) != 1 {
+				return false, fmt.Errorf("expected one pending source record, got %d", len(records))
+			}
+			sourceRecord = records[0]
+			return true, nil
+		})
+	// Resume immediately after polling, before reporting any assertion failure.
+	require.NoError(t, signalAgent("CONT"))
+	paused = false
+	require.NoError(t, err, "The source record must reach the Flow Aggregator before the reject record")
+	require.Equal(t, "perftest-a", sourceRecord["sourcePodName"])
+	require.Empty(t, sourceRecord["destinationPodName"])
+	require.EqualValues(t, ipfixregistry.NetworkPolicyRuleActionNoAction, sourceRecord["ingressNetworkPolicyRuleAction"])
+	srcPort := fmt.Sprint(sourceRecord["sourceTransportPort"])
+
+	records := getCollectorOutput(t, srcIP, dstIP, srcPort, false, false, isIPv6, data, label,
+		getCollectorOutputDefaultTimeout)
+	require.NotEmpty(t, records)
+	for _, record := range records {
+		checkPodAndNodeData(t, record, "perftest-a", controlPlaneNodeName(), "perftest-c", workerNodeName(1), data.testNamespace)
+		checkFlowType(t, record, ipfixregistry.FlowTypeInterNode)
+		assert.Contains(t, record, fmt.Sprintf("ingressNetworkPolicyRuleAction: %d", ipfixregistry.NetworkPolicyRuleActionReject))
+		assert.Contains(t, record, "ingressNetworkPolicyName: "+ingressRejectANPName)
+		assert.Contains(t, record, "ingressNetworkPolicyNamespace: "+data.testNamespace)
+		assert.Contains(t, record, "ingressNetworkPolicyRuleName: "+testIngressRuleName)
+		assert.Contains(t, record, fmt.Sprintf("ingressNetworkPolicyType: %d", ipfixregistry.PolicyTypeAntreaNetworkPolicy))
+		assert.Contains(t, record, "egressNetworkPolicyName: "+egressAllowANPName)
+	}
+	clickHouseRecords := getClickHouseOutput(t, data, srcIP, dstIP, srcPort, false, false, label)
+	require.NotEmpty(t, clickHouseRecords)
+	for _, record := range clickHouseRecords {
+		checkPodAndNodeDataClickHouse(data, t, record, "perftest-a", controlPlaneNodeName(), "perftest-c", workerNodeName(1))
+		checkFlowTypeClickHouse(t, record, ipfixregistry.FlowTypeInterNode)
+		assert.Equal(t, ipfixregistry.NetworkPolicyRuleActionReject, record.IngressNetworkPolicyRuleAction)
+		assert.Equal(t, ingressRejectANPName, record.IngressNetworkPolicyName)
+		assert.Equal(t, data.testNamespace, record.IngressNetworkPolicyNamespace)
+		assert.Equal(t, testIngressRuleName, record.IngressNetworkPolicyRuleName)
+		assert.Equal(t, ipfixregistry.PolicyTypeAntreaNetworkPolicy, record.IngressNetworkPolicyType)
+		assert.Equal(t, egressAllowANPName, record.EgressNetworkPolicyName)
+	}
+}
+
 func checkRecordsForDenyFlows(t *testing.T, data *TestData, testFlow1, testFlow2 testFlow, isIPv6, isIntraNode, isANP, useSvcIP bool, labelFilter string) {
 	var cmdStr1, cmdStr2 string
 	if !isIPv6 {
@@ -1231,12 +1402,13 @@ func checkRecordsForDenyFlowsCollector(t *testing.T, data *TestData, testFlow1, 
 	for _, record := range records {
 		var srcPodName, dstPodName string
 		var svcIP string
-		var checkSrcNodeInfo bool
+		var checkSrcNodeInfo, isFlow1 bool
 		if strings.Contains(record, src_flow1) && strings.Contains(record, dst_flow1) {
 			srcPodName = testFlow1.srcPodName
 			dstPodName = testFlow1.dstPodName
 			svcIP = testFlow1.svcIP
 			checkSrcNodeInfo = !testFlow1.srcNodeInfoNotAvailable
+			isFlow1 = true
 		} else if strings.Contains(record, src_flow2) && strings.Contains(record, dst_flow2) {
 			srcPodName = testFlow2.srcPodName
 			dstPodName = testFlow2.dstPodName
@@ -1260,10 +1432,13 @@ func checkRecordsForDenyFlowsCollector(t *testing.T, data *TestData, testFlow1, 
 			}
 			assert := assert.New(t)
 			if !isANP { // K8s Network Policies
-				if strings.Contains(record, ingressDropStr) && !strings.Contains(record, ingressDropANPName) {
-					assert.Contains(record, testFlow1.dstIP)
-				} else if strings.Contains(record, egressDropStr) && !strings.Contains(record, egressDropANPName) {
-					assert.Contains(record, testFlow2.dstIP)
+				// testFlow1 is denied by an ingress K8s NetworkPolicy, and testFlow2 by an egress one.
+				if isFlow1 {
+					assert.Contains(record, ingressDropStr, "Record does not have the correct NetworkPolicy RuleAction with the ingress drop rule")
+					assert.Contains(record, fmt.Sprintf("ingressNetworkPolicyType: %d", ipfixregistry.PolicyTypeK8sNetworkPolicy), "Record does not have the correct NetworkPolicy Type with the ingress drop rule")
+				} else {
+					assert.Contains(record, egressDropStr, "Record does not have the correct NetworkPolicy RuleAction with the egress drop rule")
+					assert.Contains(record, fmt.Sprintf("egressNetworkPolicyType: %d", ipfixregistry.PolicyTypeK8sNetworkPolicy), "Record does not have the correct NetworkPolicy Type with the egress drop rule")
 				}
 			} else { // Antrea Network Policies
 				if strings.Contains(record, ingressRejectStr) {
@@ -1314,13 +1489,14 @@ func checkRecordsForDenyFlowsClickHouse(t *testing.T, data *TestData, testFlow1,
 	for _, record := range records {
 		var srcPodName, dstPodName string
 		var svcIP string
-		var checkSrcNodeInfo bool
+		var checkSrcNodeInfo, isFlow1 bool
 		// TODO(yang) use DestinationServiceIP once the ClickHouse schema is updated
 		if record.SourceIP == testFlow1.srcIP && (record.DestinationIP == testFlow1.dstIP || record.DestinationClusterIP == testFlow1.dstIP) {
 			srcPodName = testFlow1.srcPodName
 			dstPodName = testFlow1.dstPodName
 			svcIP = testFlow1.svcIP
 			checkSrcNodeInfo = !testFlow1.srcNodeInfoNotAvailable
+			isFlow1 = true
 		} else if record.SourceIP == testFlow2.srcIP && (record.DestinationIP == testFlow2.dstIP || record.DestinationClusterIP == testFlow2.dstIP) {
 			srcPodName = testFlow2.srcPodName
 			dstPodName = testFlow2.dstPodName
@@ -1346,10 +1522,13 @@ func checkRecordsForDenyFlowsClickHouse(t *testing.T, data *TestData, testFlow1,
 		}
 		assert := assert.New(t)
 		if !isANP { // K8s Network Policies
-			if (record.IngressNetworkPolicyRuleAction == ipfixregistry.NetworkPolicyRuleActionDrop) && (record.IngressNetworkPolicyName != ingressDropANPName) {
-				assert.Equal(record.DestinationIP, testFlow1.dstIP)
-			} else if (record.EgressNetworkPolicyRuleAction == ipfixregistry.NetworkPolicyRuleActionDrop) && (record.EgressNetworkPolicyName != egressDropANPName) {
-				assert.Equal(record.DestinationIP, testFlow2.dstIP)
+			// testFlow1 is denied by an ingress K8s NetworkPolicy, and testFlow2 by an egress one.
+			if isFlow1 {
+				assert.Equal(ipfixregistry.NetworkPolicyRuleActionDrop, record.IngressNetworkPolicyRuleAction, "Record does not have the correct NetworkPolicy RuleAction with the ingress drop rule")
+				assert.Equal(ipfixregistry.PolicyTypeK8sNetworkPolicy, record.IngressNetworkPolicyType, "Record does not have the correct NetworkPolicy Type with the ingress drop rule")
+			} else {
+				assert.Equal(ipfixregistry.NetworkPolicyRuleActionDrop, record.EgressNetworkPolicyRuleAction, "Record does not have the correct NetworkPolicy RuleAction with the egress drop rule")
+				assert.Equal(ipfixregistry.PolicyTypeK8sNetworkPolicy, record.EgressNetworkPolicyType, "Record does not have the correct NetworkPolicy Type with the egress drop rule")
 			}
 		} else { // Antrea Network Policies
 			if record.IngressNetworkPolicyRuleAction == ipfixregistry.NetworkPolicyRuleActionReject {
@@ -1519,32 +1698,13 @@ func getCollectorOutput(t require.TestingT, srcIP, dstIP, srcPort string, isDstS
 func getCollectorOutputWithName(t require.TestingT, name, srcIP, dstIP, srcPort string, isDstService bool, lookForFlowEnd bool, isIPv6 bool, data *TestData, labelFilter string, timeout time.Duration) []string {
 	var allRecords, records []string
 	err := wait.PollUntilContextTimeout(context.Background(), 500*time.Millisecond, timeout, true, func(ctx context.Context) (bool, error) {
-		var rc int
 		var err error
-		var cmd string
-		ipfixCollectorIP, err := testData.podWaitForIPs(defaultTimeout, name, testData.testNamespace)
-		if err != nil || len(ipfixCollectorIP.IPStrings) == 0 {
-			require.NoErrorf(t, err, "Should be able to get IP from IPFIX collector Pod")
-		}
-		if !isIPv6 {
-			cmd = fmt.Sprintf("curl http://%s:8080/records", ipfixCollectorIP.IPv4.String())
-		} else {
-			cmd = fmt.Sprintf("curl http://[%s]:8080/records", ipfixCollectorIP.IPv6.String())
-		}
-		rc, collectorOutput, _, err := data.RunCommandOnNode(controlPlaneNodeName(), cmd)
-		if err != nil || rc != 0 {
-			return false, fmt.Errorf("failed to run curl command to retrieve flow records, rc: %d - err: %v", rc, err)
+		allRecords, err = getAllCollectorRecords(data, name, isIPv6)
+		if err != nil {
+			return false, err
 		}
 		// Checking that all the data records which correspond to the iperf flow are received
 		src, dst := matchSrcAndDstAddress(srcIP, dstIP, isDstService, isIPv6)
-		var response IPFIXCollectorResponse
-		if err := json.Unmarshal([]byte(collectorOutput), &response); err != nil {
-			return false, fmt.Errorf("error when unmarshalling output from IPFIX collector Pod: %w", err)
-		}
-		allRecords = make([]string, len(response.FlowRecords))
-		for idx := range response.FlowRecords {
-			allRecords[idx] = response.FlowRecords[idx].Data
-		}
 		records = filterCollectorRecords(allRecords, labelFilter, src, dst, srcPort)
 		if lookForFlowEnd {
 			for _, record := range records {
@@ -1569,6 +1729,34 @@ func getCollectorOutputWithName(t require.TestingT, name, srcIP, dstIP, srcPort 
 
 	require.NoErrorf(t, err, "IPFIX collector did not receive the expected records, source IP: %s, dest IP: %s, source port: %s, total records count: %d, filtered records count: %d", srcIP, dstIP, srcPort, len(allRecords), len(records))
 	return records
+}
+
+// getAllCollectorRecords returns all the records received so far by the go-ipfix collector with
+// the given name.
+func getAllCollectorRecords(data *TestData, name string, isIPv6 bool) ([]string, error) {
+	ipfixCollectorIP, err := data.podWaitForIPs(defaultTimeout, name, data.testNamespace)
+	if err != nil {
+		return nil, fmt.Errorf("failed to get IP of IPFIX collector Pod: %w", err)
+	}
+	var cmd string
+	if !isIPv6 {
+		cmd = fmt.Sprintf("curl http://%s:8080/records", ipfixCollectorIP.IPv4.String())
+	} else {
+		cmd = fmt.Sprintf("curl http://[%s]:8080/records", ipfixCollectorIP.IPv6.String())
+	}
+	rc, collectorOutput, _, err := data.RunCommandOnNode(controlPlaneNodeName(), cmd)
+	if err != nil || rc != 0 {
+		return nil, fmt.Errorf("failed to run curl command to retrieve flow records, rc: %d - err: %v", rc, err)
+	}
+	var response IPFIXCollectorResponse
+	if err := json.Unmarshal([]byte(collectorOutput), &response); err != nil {
+		return nil, fmt.Errorf("error when unmarshalling output from IPFIX collector Pod: %w", err)
+	}
+	records := make([]string, len(response.FlowRecords))
+	for idx := range response.FlowRecords {
+		records[idx] = response.FlowRecords[idx].Data
+	}
+	return records, nil
 }
 
 // getClickHouseOutput queries clickhouse with built-in client and checks if we have
@@ -1986,7 +2174,7 @@ func createToExternalTestServer(t *testing.T, data *TestData) *PodIPs {
 	return serverIPs
 }
 
-func getAndCheckFlowAggregatorMetrics(t *testing.T, data *TestData, withClickHouseExporter bool, namespace string) error {
+func getAndCheckFlowAggregatorMetrics(t *testing.T, data *TestData, withClickHouseExporter, withIPFIXExporter bool, namespace string) error {
 	flowAggPods, err := data.getFlowAggregators(namespace)
 	if err != nil {
 		return fmt.Errorf("error when getting flow-aggregator Pod: %w", err)
@@ -2016,13 +2204,13 @@ func getAndCheckFlowAggregatorMetrics(t *testing.T, data *TestData, withClickHou
 			numRecordsExported += metrics.NumRecordsExported
 			hasAllClickHouseExporter = hasAllClickHouseExporter && metrics.WithClickHouseExporter
 			hasAnyClickHouseExporter = hasAnyClickHouseExporter || metrics.WithClickHouseExporter
-			hasExpectedIPFIXExporter = hasExpectedIPFIXExporter && metrics.WithIPFIXExporter
+			hasExpectedIPFIXExporter = hasExpectedIPFIXExporter && metrics.WithIPFIXExporter == withIPFIXExporter
 		}
 
 		hasExpectedClickHouseExporter = (withClickHouseExporter && hasAllClickHouseExporter) || (!withClickHouseExporter && !hasAnyClickHouseExporter)
 
 		if numConnToCollector != int64(clusterInfo.numNodes) || !hasExpectedClickHouseExporter || !hasExpectedIPFIXExporter || numRecordsExported == 0 {
-			t.Logf("Metrics are not correct. Current metrics: NumConnToCollector=%d, NumRecordsExported=%d, HasExpectedClickHouseExporter=%v, HasExpectedIPFIXExporter=%v. Expecting ClickHouseExporter=%v, IPFIXExporter=true", numConnToCollector, numRecordsExported, hasExpectedClickHouseExporter, hasExpectedIPFIXExporter, withClickHouseExporter)
+			t.Logf("Metrics are not correct. Current metrics: NumConnToCollector=%d, NumRecordsExported=%d, HasExpectedClickHouseExporter=%v, HasExpectedIPFIXExporter=%v. Expecting ClickHouseExporter=%v, IPFIXExporter=%v", numConnToCollector, numRecordsExported, hasExpectedClickHouseExporter, hasExpectedIPFIXExporter, withClickHouseExporter, withIPFIXExporter)
 			return false, nil
 		}
 		return true, nil
@@ -2290,6 +2478,199 @@ func testExternalToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 			assert.Contains(t, record, wantDstServiceIPField, "Record should include destinationServiceIP as the NPL node IP")
 			assert.Contains(t, record, fmt.Sprintf("destinationServicePort: %d", nplNodePort), "Record should include destinationServicePort as the NPL node port")
 			assertIPFIXRecordProxySnatUnset(t, record, isIPv6)
+		}
+	})
+}
+
+// testHostNetworkToPodFlows validates the flows for connections initiated by the host network of a
+// Node towards Pods. A plain hostNetwork Pod is used as the client, so the source address is
+// selected by the host itself. As it depends on the routing configuration, it is discovered rather
+// than assumed: in encap mode, the host uses the IP of its Antrea gateway to connect to any Pod,
+// while in noEncap mode, it uses its transport IP to connect to a Pod running on another Node.
+// The source is not a Pod, so the flows are reported as FROM_EXTERNAL flows, and the source Node is
+// reported when the source address is its gateway IP.
+func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
+	const destinationNodeIndex = 1
+	dstNodeName := nodeName(destinationNodeIndex)
+	nginxPodName, nginxIPs, cleanupFunc := createAndWaitForPod(t, data, data.createNginxPodOnNode, "host-net-to-pod-flows", dstNodeName, data.testNamespace, false)
+	defer cleanupFunc()
+	dstIP := nginxIPs.IPv4.String()
+	if isIPv6 {
+		dstIP = nginxIPs.IPv6.String()
+	}
+
+	// connectFromHostNetwork connects to url from a hostNetwork Pod running on the Node with the
+	// given index, and returns the source IP and source port selected by the host.
+	connectFromHostNetwork := func(t *testing.T, nodeIndex int, url string) (string, string) {
+		clientPodName, _, cleanupFunc := createAndWaitForPod(t, data, data.createToolboxPodOnNode, "host-net-client", nodeName(nodeIndex), data.testNamespace, true)
+		t.Cleanup(cleanupFunc)
+		cmd := fmt.Sprintf("curl -sS -o /dev/null -w '%%{local_ip} %%{local_port}' --connect-timeout 5 --retry 3 --retry-connrefused %s", url)
+		stdout, stderr, err := data.RunCommandFromPod(data.testNamespace, clientPodName, toolboxContainerName, []string{"sh", "-c", cmd})
+		require.NoErrorf(t, err, "curl from hostNetwork Pod %s failed; stdout: %s, stderr: %s", clientPodName, stdout, stderr)
+		fields := strings.Fields(stdout)
+		require.Len(t, fields, 2, "Unexpected curl output: %s", stdout)
+		return fields[0], fields[1]
+	}
+	gatewayIP := func(nodeIndex int) string {
+		gwIPv4, gwIPv6 := nodeGatewayIPs(nodeIndex)
+		if isIPv6 {
+			return gwIPv6
+		}
+		return gwIPv4
+	}
+	recordField := func(t *testing.T, record, field string) string {
+		value, ok := ipfixRecordFieldValue(record, field)
+		require.Truef(t, ok, "Record has no %s field, record: %s", field, record)
+		return value
+	}
+	// checkRecords checks the records for a connection from the host network of a Node to the
+	// nginx Pod. sourceNodeName is the expected source Node name, which is empty if the source
+	// cannot be identified as a Node.
+	checkRecords := func(t *testing.T, records []string, sourceNodeName string) {
+		for _, record := range records {
+			checkFlowType(t, record, ipfixregistry.FlowTypeFromExternal)
+			assert.Empty(t, recordField(t, record, "sourcePodName"), "Record should not have a source Pod")
+			assert.Equal(t, sourceNodeName, recordField(t, record, "sourceNodeName"), "Record does not have the expected source Node")
+			assert.Equal(t, nginxPodName, recordField(t, record, "destinationPodName"), "Record does not have the expected destination Pod")
+			assert.Equal(t, data.testNamespace, recordField(t, record, "destinationPodNamespace"), "Record does not have the expected destination Pod Namespace")
+			assert.Equal(t, dstNodeName, recordField(t, record, "destinationNodeName"), "Record does not have the expected destination Node")
+		}
+	}
+	url := "http://" + net.JoinHostPort(dstIP, "80")
+
+	t.Run("SameNode", func(t *testing.T) {
+		sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, url)
+		// The route to the local Pod subnet goes through the Antrea gateway, so its IP is
+		// used as the source address, regardless of the traffic mode.
+		require.Equal(t, gatewayIP(destinationNodeIndex), sourceIP, "The host should use its gateway IP to connect to a local Pod")
+		records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+		checkRecords(t, records, dstNodeName)
+	})
+
+	t.Run("DifferentNode", func(t *testing.T) {
+		const sourceNodeIndex = 0
+		srcNodeName := nodeName(sourceNodeIndex)
+		encapMode, err := data.GetEncapMode()
+		require.NoError(t, err)
+		encryptionMode, err := data.GetEncryptionnMode()
+		require.NoError(t, err)
+		if encryptionMode == config.TrafficEncryptionModeWireGuard {
+			// The connection goes through the WireGuard device rather than through OVS on
+			// the source Node, so the source Node cannot report it.
+			t.Skip("Skipping test as connections from the host network to Pods running on other Nodes are not supported with WireGuard encryption")
+		}
+		sourceIP, sourcePort := connectFromHostNetwork(t, sourceNodeIndex, url)
+		fromGateway := sourceIP == gatewayIP(sourceNodeIndex)
+		if encapMode == config.TrafficEncapModeEncap {
+			require.True(t, fromGateway, "In encap mode, the host should use its gateway IP to connect to a remote Pod, but used %s", sourceIP)
+		}
+		records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+		if !fromGateway {
+			// The source address is the transport IP of the source Node, and the connection
+			// does not go through OVS on the source Node: only the destination Node reports
+			// it, as a connection from an external client.
+			checkRecords(t, records, "")
+			return
+		}
+		// Both Nodes report the connection, and the FlowAggregator correlates the records.
+		checkRecords(t, records, srcNodeName)
+		for _, record := range records {
+			for _, field := range []string{"octetTotalCountFromSourceNode", "octetTotalCountFromDestinationNode"} {
+				value, err := strconv.ParseUint(recordField(t, record, field), 10, 64)
+				require.NoError(t, err)
+				assert.NotZerof(t, value, "Record should have stats from both Nodes, but %s is 0, record: %s", field, record)
+			}
+		}
+	})
+
+	t.Run("ClusterIP", func(t *testing.T) {
+		svcName := "host-net-to-pod-svc"
+		ipFamily := corev1.IPv4Protocol
+		if isIPv6 {
+			svcName += "v6"
+			ipFamily = corev1.IPv6Protocol
+		}
+		svc, err := data.CreateServiceWithAnnotations(svcName, data.testNamespace, 80, containerPort, corev1.ProtocolTCP, map[string]string{"antrea-e2e": nginxPodName}, false, false, corev1.ServiceTypeClusterIP, &ipFamily, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = data.clientset.CoreV1().Services(data.testNamespace).Delete(context.Background(), svcName, metav1.DeleteOptions{})
+		})
+		svcURL := "http://" + net.JoinHostPort(svc.Spec.ClusterIP, "80")
+		// The source address selected by the host is the one used to reach the ClusterIP, which
+		// may be translated before reaching the Pod.
+		sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
+		records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+		// The source Node is identified when the source address is one of its IPs known to
+		// the agent: its gateway IP (e.g., when AntreaProxy handles the ClusterIP), or its
+		// Node IP (e.g., when kube-proxy handles the ClusterIP, in which case the connection
+		// may also be masqueraded).
+		knownNodeIP := nodeIPv4(destinationNodeIndex)
+		if isIPv6 {
+			knownNodeIP = nodeIPv6(destinationNodeIndex)
+		}
+		expectedSourceNodeName := ""
+		if sourceIP == gatewayIP(destinationNodeIndex) || sourceIP == knownNodeIP {
+			expectedSourceNodeName = dstNodeName
+		} else {
+			t.Logf("The source address %s is neither the gateway IP nor the Node IP, the source Node cannot be identified", sourceIP)
+		}
+		for _, record := range records {
+			checkFlowType(t, record, ipfixregistry.FlowTypeFromExternal)
+			assert.Equal(t, expectedSourceNodeName, recordField(t, record, "sourceNodeName"), "Record does not have the expected source Node")
+			assert.Equal(t, nginxPodName, recordField(t, record, "destinationPodName"), "Record does not have the expected destination Pod")
+			assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
+		}
+
+		// If the connection was masqueraded, the destination Node also sees it with the SNAT
+		// address (the gateway IP) as the source. It must be correlated with its default-zone
+		// counterpart, and not be reported again as a connection from the host network.
+		snatIPField, unspecified := proxySnatIPField(isIPv6)
+		snatIP := recordField(t, records[0], snatIPField)
+		snatPort := recordField(t, records[0], "proxySnatPort")
+		if snatIP == unspecified || snatPort == "0" {
+			return
+		}
+		src, dst := matchSrcAndDstAddress(snatIP, dstIP, false, isIPv6)
+		assert.Never(t, func() bool {
+			allRecords, err := getAllCollectorRecords(data, "ipfix-collector", isIPv6)
+			if err != nil {
+				return false
+			}
+			return len(filterCollectorRecords(allRecords, src, dst, "sourceTransportPort: "+snatPort)) > 0
+		}, exporterActiveFlowExportTimeout+aggregatorActiveFlowRecordTimeout, time.Second,
+			"The masqueraded connection from %s:%s should only be reported with its original source", snatIP, snatPort)
+	})
+
+	t.Run("NodePort", func(t *testing.T) {
+		svcName := "host-net-to-pod-nodeport"
+		ipFamily := corev1.IPv4Protocol
+		nodeIP := nodeIPv4(destinationNodeIndex)
+		if isIPv6 {
+			svcName += "v6"
+			ipFamily = corev1.IPv6Protocol
+			nodeIP = nodeIPv6(destinationNodeIndex)
+		}
+		svc, err := data.CreateServiceWithAnnotations(svcName, data.testNamespace, 80, containerPort, corev1.ProtocolTCP, map[string]string{"antrea-e2e": nginxPodName}, false, false, corev1.ServiceTypeNodePort, &ipFamily, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = data.clientset.CoreV1().Services(data.testNamespace).Delete(context.Background(), svcName, metav1.DeleteOptions{})
+		})
+		svcURL := "http://" + net.JoinHostPort(nodeIP, strconv.Itoa(int(svc.Spec.Ports[0].NodePort)))
+		// The destination is local, so the host selects it as the source address. Whether
+		// kube-proxy or AntreaProxy (with proxyAll) handles the NodePort, the host translates the
+		// destination, and masquerades the connection with its gateway IP when sending it to
+		// antrea-gw0. The record reports the source address used by the host before SNAT, and the
+		// NodePort Service.
+		sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
+		require.Equal(t, nodeIP, sourceIP, "The host should use its Node IP to connect to a NodePort on its Node IP")
+		records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+		snatIPField, _ := proxySnatIPField(isIPv6)
+		for _, record := range records {
+			checkFlowType(t, record, ipfixregistry.FlowTypeFromExternal)
+			assert.Equal(t, dstNodeName, recordField(t, record, "sourceNodeName"), "Record does not have the expected source Node")
+			assert.Equal(t, nginxPodName, recordField(t, record, "destinationPodName"), "Record does not have the expected destination Pod")
+			assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
+			assert.Equal(t, gatewayIP(destinationNodeIndex), recordField(t, record, snatIPField), "Record does not have the expected ProxySnat address")
 		}
 	})
 }

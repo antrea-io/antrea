@@ -305,8 +305,9 @@ data:
       # Which records a client then receives is decided by Kubernetes RBAC on the virtual
       # "flows.observability.antrea.io" resource. See docs/network-flow-visibility.md for
       # more details.
-      # Disabled by default.
-      enable: false
+      # The FlowStreamService is not supported in Proxy mode.
+      # Defaults to true in Aggregate mode, false in Proxy mode.
+      #enable:
 
       # MaxStreamsPerClientIP is the maximum number of concurrent flow streams the server accepts
       # from one client IP address. A stream refused by this limit, or by maxTotalStreams, is rejected
@@ -406,6 +407,25 @@ subjects:
 roleRef:
   kind: ClusterRole
   name: system:auth-delegator
+  apiGroup: rbac.authorization.k8s.io
+---
+# Source: flow-aggregator/templates/clusterrolebindings.yaml
+# Required to run "antctl observe" inside the Flow Aggregator Pod, using the Pod's SA.
+# This grant is needed for FlowStreamService's RBAC to pass. It grants access to "flows"
+# at cluster level, which also implies "flows/identity".
+kind: ClusterRoleBinding
+apiVersion: rbac.authorization.k8s.io/v1
+metadata:
+  labels:
+    app: flow-aggregator
+  name: flow-aggregator-flow-viewer
+subjects:
+  - kind: ServiceAccount
+    name: flow-aggregator
+    namespace: flow-aggregator
+roleRef:
+  kind: ClusterRole
+  name: antrea-flow-viewer
   apiGroup: rbac.authorization.k8s.io
 ---
 # Source: flow-aggregator/templates/id-reader-clusterrole.yaml
@@ -531,6 +551,8 @@ kind: Service
 metadata:
   labels:
     app: flow-aggregator
+    # Lets FlowStreamService clients discover this Service when several Flow Aggregators are deployed.
+    observability.antrea.io/flow-stream-service: "true"
   name: flow-aggregator
   namespace: flow-aggregator
 spec:
@@ -549,6 +571,10 @@ spec:
     port: 14739
     protocol: TCP
     targetPort: grpc
+  - name: flowstream-grpc
+    port: 14740
+    protocol: TCP
+    targetPort: flowstream-grpc
 ---
 # Source: flow-aggregator/templates/deployment.yaml
 apiVersion: apps/v1
@@ -568,7 +594,7 @@ spec:
       annotations:
         # Automatically restart Pod if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: 51e5e714dc0634bfa384c116a270b4fe015875e091dc640a77a221d0e44856fc
+        checksum/config: cb68a1f66d111eb05fa38a58fb7d8a796045b9e5415caa0efdb2a18f1282d08a
       labels:
         app: flow-aggregator
     spec:
@@ -630,6 +656,46 @@ spec:
           - name: grpc
             containerPort: 14739
             protocol: TCP
+          - name: flowstream-grpc
+            containerPort: 14740
+            protocol: TCP
+          - name: api
+            containerPort: 10348
+            protocol: TCP
+        # Both probes are served by the Flow Aggregator's own apiserver, which reflects
+        # FlowStreamService's state (see pkg/flowaggregator/apiserver), not by a check on the
+        # FlowStreamService port itself.
+        # They are always present, even when flowStreamService.enable is false: the checks
+        # themselves report healthy when the feature is disabled, so there is nothing to gate on.
+        #
+        # /readyz fails whenever FlowStreamService is not serving: while it is starting, while it
+        # is stopping, and when it has failed. A certificate update does not restart it.
+        # /livez fails only once FlowStreamService has failed (it could not start, stopped serving
+        # on its own, or could not update its certificate). Restarting the container is the
+        # intended recovery.
+        #
+        # No "host" override here (unlike antrea-agent/antrea-controller's own probes): those
+        # always run with hostNetwork true, so "localhost" resolves to the same network
+        # namespace for both kubelet and Pod. flow-aggregator does not (hostNetwork defaults to
+        # false), so an explicit "localhost" would have the kubelet dial its own Node instead of
+        # the Pod. Leaving "host" unset defaults to the Pod IP, which is correct either way.
+        readinessProbe:
+          httpGet:
+            path: /readyz
+            port: api
+            scheme: HTTPS
+          initialDelaySeconds: 5
+          timeoutSeconds: 5
+          periodSeconds: 10
+          failureThreshold: 5
+        livenessProbe:
+          httpGet:
+            path: /livez
+            port: api
+            scheme: HTTPS
+          timeoutSeconds: 5
+          periodSeconds: 10
+          failureThreshold: 5
         volumeMounts:
         - mountPath: /etc/flow-aggregator
           name: flow-aggregator-config
