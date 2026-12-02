@@ -25,7 +25,11 @@ import (
 	"k8s.io/klog/v2"
 )
 
-const maxRequestBodySize = 7 * 1024 * 1024 // 7 MiB
+// maxRequestBodySize caps the size of admission webhook request bodies. kube-apiserver
+// limits incoming API requests to 3 MiB, and an UPDATE AdmissionReview carries both the
+// object and oldObject, so we use the same 7 MiB limit as controller-runtime
+// (2 x 3 MiB + 1 MiB of overhead).
+const maxRequestBodySize = 7 * 1024 * 1024
 
 type validateFunc func(*admv1.AdmissionReview) *admv1.AdmissionResponse
 
