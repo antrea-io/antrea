@@ -16,7 +16,6 @@ package yaml
 
 import (
 	"bytes"
-	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -41,19 +40,19 @@ func TestNewDumper(t *testing.T) {
 	}
 
 	tests := []struct {
-		name           string
-		indent         int
-		expectedIndent string
+		name     string
+		indent   int
+		expected string
 	}{
 		{
-			name:           "indent 2",
-			indent:         2,
-			expectedIndent: "  message: hello world\n",
+			name:     "indent 2",
+			indent:   2,
+			expected: "longField: " + longString + "\nnested:\n  message: hello world\n",
 		},
 		{
-			name:           "indent 4",
-			indent:         4,
-			expectedIndent: "    message: hello world\n",
+			name:     "indent 4",
+			indent:   4,
+			expected: "longField: " + longString + "\nnested:\n    message: hello world\n",
 		},
 	}
 
@@ -65,22 +64,10 @@ func TestNewDumper(t *testing.T) {
 			require.NoError(t, dumper.Dump(cfg))
 			require.NoError(t, dumper.Close())
 
-			output := buf.String()
-
-			// Verify long string is not wrapped
-			expectedLine := "longField: " + longString
-			assert.Contains(t, output, expectedLine)
-
-			// Verify no line wrapping inside longField
-			lines := strings.Split(output, "\n")
-			for _, line := range lines {
-				if strings.HasPrefix(line, "longField:") {
-					assert.Equal(t, expectedLine, line)
-				}
-			}
-
-			// Verify indentation
-			assert.Contains(t, output, tt.expectedIndent)
+			// Compare against the full expected output to make sure the long
+			// string is not wrapped onto multiple lines and that the
+			// indentation is exactly as expected.
+			assert.Equal(t, tt.expected, buf.String())
 		})
 	}
 }

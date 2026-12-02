@@ -143,8 +143,12 @@ func updateRunE(cmd *cobra.Command, args []string) error {
 	if err != nil {
 		return err
 	}
-	defer enc.Close()
 	if err := enc.Dump(&flowAggregatorConf); err != nil {
+		return err
+	}
+	// Close the dumper explicitly (instead of deferring it) so that any
+	// remaining data is flushed before buf is read below.
+	if err := enc.Close(); err != nil {
 		return err
 	}
 	b := buf.Bytes()
