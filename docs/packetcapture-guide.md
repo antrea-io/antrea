@@ -84,7 +84,7 @@ spec:
     # Host public key (as a base64-encoded string) that will be accepted when connecting to the file server.
     # Get this key from your SSH server configuration, or from a known_hosts file.
     # Specify this key unless you explicitly disable host key verification.
-    hostPublicKey: AAAAC3NzaC1lZDI1NTE5AAAAIBCUI6Yi9KbkiPXK2MzqYYtlluw7v_WQz071JZPdZEKr # Replace with your own.
+    hostPublicKey: AAAAC3NzaC1lZDI1NTE5AAAAIBCUI6Yi9KbkiPXK2MzqYYtlluw7v/WQz071JZPdZEKr # Replace with your own.
   timeout: 60
   captureConfig:
     firstN:
