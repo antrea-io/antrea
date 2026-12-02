@@ -645,7 +645,7 @@ func (c *Controller) uploadPackets(ctx context.Context, pc *crdv1alpha1.PacketCa
 		return fmt.Errorf("failed to generate SSH client config: %w", err)
 	}
 	if pc.Spec.FileServer.InsecureSkipHostKeyVerification {
-		klog.Warningln(sftp.HostKeyVerificationWarning, "for PacketCapture", pc.Name)
+		klog.InfoS(sftp.HostKeyVerificationWarning, "packetCapture", pc.Name)
 	}
 	return uploader.Upload(pc.Spec.FileServer.URL, c.generatePacketsPathForServer(pc.Name), cfg, outputFile)
 }

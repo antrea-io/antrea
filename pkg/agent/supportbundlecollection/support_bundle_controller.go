@@ -310,7 +310,7 @@ func (c *SupportBundleController) uploadSupportBundle(supportBundle *cpv1b2.Supp
 		return fmt.Errorf("failed to generate SSH client config: %w", err)
 	}
 	if supportBundle.FileServer.InsecureSkipHostKeyVerification {
-		klog.Warningln(sftp.HostKeyVerificationWarning, "for SupportBundleCollection", supportBundle.Name)
+		klog.InfoS(sftp.HostKeyVerificationWarning, "supportBundleCollection", supportBundle.Name)
 	}
 	return uploader.Upload(supportBundle.FileServer.URL, fileName, cfg, outputFile)
 }

@@ -130,12 +130,20 @@ func TestValidate(t *testing.T) {
 			expectedResponse: &admv1.AdmissionResponse{Allowed: true},
 		},
 		{
+			name:      "HTTPS URL containing an SFTP URL is rejected",
+			operation: admv1.Create,
+			pc:        newPacketCapture("https://example.com/sftp://host:22", hostPublicKey.Marshal()),
+			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{
+				Message: "spec.fileServer.url: not sftp protocol",
+			}},
+		},
+		{
 			name:      "SFTP without host public key is rejected",
 			operation: admv1.Create,
 			pc: &crdv1alpha1.PacketCapture{Spec: crdv1alpha1.PacketCaptureSpec{
 				FileServer: &crdv1alpha1.PacketCaptureFileServer{URL: trustedURL},
 			}},
-			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
+			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
 		},
 		{
 			name:      "SFTP with malformed host public key is rejected",
@@ -143,7 +151,7 @@ func TestValidate(t *testing.T) {
 			pc: &crdv1alpha1.PacketCapture{Spec: crdv1alpha1.PacketCaptureSpec{
 				FileServer: &crdv1alpha1.PacketCaptureFileServer{URL: trustedURL, HostPublicKey: []byte("abc")},
 			}},
-			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "invalid host public key: ssh: short read"}},
+			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer: invalid host public key: ssh: short read"}},
 		},
 		{
 			name:      "explicit opt-out returns a warning",
@@ -232,7 +240,7 @@ func TestValidate(t *testing.T) {
 			oldPC:     newPacketCapture(trustedURL, nil),
 			pc:        newPacketCapture(attackerURL, nil),
 			expectedResponse: &admv1.AdmissionResponse{Result: &metav1.Status{
-				Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true",
+				Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 			}},
 		},
 		{

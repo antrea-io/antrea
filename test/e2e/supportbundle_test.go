@@ -234,12 +234,15 @@ func TestSupportBundleCollection(t *testing.T) {
 	}
 
 	t.Run("with ssh host key", func(t *testing.T) {
-		testSupportBundleCollection(t, data, "sbc-0", nodeNames, clientPod, svc.Spec.ClusterIP, pubKeys[0].Marshal(), expectedStatusSuccess)
+		testSupportBundleCollection(t, data, "sbc-0", nodeNames, clientPod, svc.Spec.ClusterIP, pubKeys[0].Marshal(), false, expectedStatusSuccess)
 	})
 	t.Run("without ssh host key is rejected", func(t *testing.T) {
 		sbc := newTestSupportBundleCollection("sbc-1", nodeNames, svc.Spec.ClusterIP, nil)
 		_, err := data.CRDClient.CrdV1alpha1().SupportBundleCollections().Create(t.Context(), sbc, metav1.CreateOptions{})
 		require.ErrorContains(t, err, "specify hostPublicKey or set insecureSkipHostKeyVerification to true")
+	})
+	t.Run("with host key verification disabled", func(t *testing.T) {
+		testSupportBundleCollection(t, data, "sbc-insecure", nodeNames, clientPod, svc.Spec.ClusterIP, nil, true, expectedStatusSuccess)
 	})
 	t.Run("with invalid ssh host key", func(t *testing.T) {
 		expectedStatus := crdv1alpha1.SupportBundleCollectionStatus{
@@ -267,7 +270,7 @@ func TestSupportBundleCollection(t *testing.T) {
 			},
 		}
 		// The key is correctly formatted but does not match the server's keys.
-		testSupportBundleCollection(t, data, "sbc-2", nodeNames, clientPod, svc.Spec.ClusterIP, invalidPubKey.Marshal(), expectedStatus)
+		testSupportBundleCollection(t, data, "sbc-2", nodeNames, clientPod, svc.Spec.ClusterIP, invalidPubKey.Marshal(), false, expectedStatus)
 	})
 }
 
@@ -279,6 +282,7 @@ func testSupportBundleCollection(
 	clientPod string,
 	sftpServerIP string,
 	pubKey []byte,
+	skipHostKeyVerification bool,
 	expectedStatus crdv1alpha1.SupportBundleCollectionStatus,
 ) {
 	sftpURL := fmt.Sprintf("sftp://%s/%s", sftpServerIP, sftpUploadDir)
@@ -289,6 +293,7 @@ func testSupportBundleCollection(
 	require.NoErrorf(t, err, "failed to create upload directory with sftp, stdout: %s, stderr: %s", stdout, stderr)
 
 	sbc := newTestSupportBundleCollection(bundleName, nodeNames, sftpServerIP, pubKey)
+	sbc.Spec.FileServer.InsecureSkipHostKeyVerification = skipHostKeyVerification
 	_, err = data.CRDClient.CrdV1alpha1().SupportBundleCollections().Create(context.TODO(), sbc, metav1.CreateOptions{})
 	require.NoError(t, err)
 	defer data.CRDClient.CrdV1alpha1().SupportBundleCollections().Delete(context.TODO(), bundleName, metav1.DeleteOptions{})

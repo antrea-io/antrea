@@ -84,8 +84,11 @@ func (v *Validator) Validate(review *admv1.AdmissionReview) *admv1.AdmissionResp
 }
 
 func (v *Validator) validateFileServer(fileServer *crdv1alpha1.PacketCaptureFileServer, userInfo authenticationv1.UserInfo) error {
+	if _, err := sftp.ParseSFTPUploadUrl(fileServer.URL); err != nil {
+		return fmt.Errorf("spec.fileServer.url: %w", err)
+	}
 	if err := sftp.ValidateHostKey(fileServer.HostPublicKey, fileServer.InsecureSkipHostKeyVerification); err != nil {
-		return err
+		return fmt.Errorf("spec.fileServer: %w", err)
 	}
 	// The agent reads the fixed authentication Secret using its own ServiceAccount.
 	// Require the requester to have access to the Secret before the agent can use it

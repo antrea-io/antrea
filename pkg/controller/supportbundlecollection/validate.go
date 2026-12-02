@@ -87,7 +87,7 @@ func (c *Controller) Validate(review *admv1.AdmissionReview) *admv1.AdmissionRes
 				return fmt.Errorf("spec.fileServer.url: %w", err)
 			}
 			if err := sftp.ValidateHostKey(fileServer.HostPublicKey, fileServer.InsecureSkipHostKeyVerification); err != nil {
-				return err
+				return fmt.Errorf("spec.fileServer: %w", err)
 			}
 			if fileServer.InsecureSkipHostKeyVerification {
 				response.Warnings = []string{sftp.HostKeyVerificationWarning}

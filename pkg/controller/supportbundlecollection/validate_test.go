@@ -294,13 +294,13 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			requestOperation: adminv1.Create,
 			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
 				fileServerURL: "sftp://example.com:22/upload"},
-			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
 		}, {
 			name:             "create SFTP without scheme or host public key",
 			requestOperation: adminv1.Create,
 			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
 				fileServerURL: "example.com:22/upload"},
-			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
 		}, {
 			name:             "update legacy SFTP without host public key unchanged",
 			requestOperation: adminv1.Update,
@@ -323,7 +323,7 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			collection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication,
 				"kube-system", "sftp://other.example.com:22/upload", nil),
 			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{
-				Message: "specify hostPublicKey or set insecureSkipHostKeyVerification to true",
+				Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 			}},
 		}, {
 			name:             "create HTTPS is rejected",
@@ -350,7 +350,7 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 				skipHostKeyVerification: true,
 			},
 			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{
-				Message: "hostPublicKey must be omitted when insecureSkipHostKeyVerification is true",
+				Message: "spec.fileServer: hostPublicKey must be omitted when insecureSkipHostKeyVerification is true",
 			}},
 		}, {
 			name:             "create with host public key",
@@ -373,7 +373,7 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			expectedResponse: &adminv1.AdmissionResponse{
 				Allowed: false,
 				Result: &metav1.Status{
-					Message: "invalid host public key: ssh: short read",
+					Message: "spec.fileServer: invalid host public key: ssh: short read",
 				},
 			},
 		}, {
