@@ -34,6 +34,14 @@ import (
 	"antrea.io/antrea/v2/third_party/goautoneg"
 )
 
+// maxConversionRequestBodySize caps the size of conversion webhook request bodies.
+// kube-apiserver limits write request bodies to 3 MiB, and it currently sends one object
+// per ConversionReview: even when serving a list, items are converted individually as they
+// are decoded from storage. We use the same 4 MiB limit (3 MiB + 1 MiB of overhead) as
+// controller-runtime's conversion webhook, introduced in
+// https://github.com/kubernetes-sigs/controller-runtime/pull/3611.
+const maxConversionRequestBodySize = 4 * 1024 * 1024
+
 // convertFunc is the user defined function for any conversion. The code in this file is a
 // template that can be use for any CR conversion given this function.
 type convertFunc func(Object *unstructured.Unstructured, version string) (*unstructured.Unstructured, metav1.Status)
@@ -112,8 +120,13 @@ func HandleCRDConversion(crdConvertFunc convertFunc) http.HandlerFunc {
 		klog.V(2).Info("Received request to convert CRD version")
 		var body []byte
 		if r.Body != nil {
-			if data, err := io.ReadAll(r.Body); err == nil {
-				body = data
+			r.Body = http.MaxBytesReader(w, r.Body, maxConversionRequestBodySize)
+			var err error
+			body, err = io.ReadAll(r.Body)
+			if err != nil {
+				klog.ErrorS(err, "Failed to read conversion webhook request body")
+				http.Error(w, "failed to read request body", http.StatusBadRequest)
+				return
 			}
 		}
 		contentType := r.Header.Get("Content-Type")
