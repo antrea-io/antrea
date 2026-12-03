@@ -147,7 +147,11 @@ func TestWarnIfVersionMismatch(t *testing.T) {
 
 			warnIfVersionMismatch(cmd, apiGroupResources, dynamicClient, tt.selectedVersion)
 
-			assert.Contains(t, errOut.String(), tt.expectedWarning)
+			if tt.expectedWarning == "" {
+				assert.Empty(t, errOut.String())
+			} else {
+				assert.Contains(t, errOut.String(), tt.expectedWarning)
+			}
 		})
 	}
 }
