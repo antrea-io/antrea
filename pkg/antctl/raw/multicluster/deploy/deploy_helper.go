@@ -18,9 +18,6 @@ import (
 	"bytes"
 	"context"
 	"fmt"
-	"io"
-	"net/http"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
@@ -43,44 +40,12 @@ const (
 	leaderRole = "leader"
 	memberRole = "member"
 
-	latestVersionURL = "https://raw.githubusercontent.com/antrea-io/antrea/main/multicluster/build/yamls"
-	downloadURL      = "https://github.com/antrea-io/antrea/releases/download"
-	leaderYAML       = "antrea-multicluster-leader.yml"
-	memberYAML       = "antrea-multicluster-member.yml"
+	downloadURL = "https://github.com/antrea-io/antrea/releases/download"
+	leaderYAML  = "antrea-multicluster-leader.yml"
+	memberYAML  = "antrea-multicluster-member.yml"
 )
 
-var httpGet = http.Get
 var getAPIGroupResources = getAPIGroupResourcesWrapper
-
-func generateManifests(role string, version string) ([]string, error) {
-	var manifests []string
-	if version != "latest" && !strings.HasPrefix(version, "v") {
-		version = fmt.Sprintf("v%s", version)
-	}
-	switch role {
-	case leaderRole:
-		manifests = []string{
-			fmt.Sprintf("%s/%s", latestVersionURL, leaderYAML),
-		}
-		if version != "latest" {
-			manifests = []string{
-				fmt.Sprintf("%s/%s/%s", downloadURL, version, leaderYAML),
-			}
-		}
-	case memberRole:
-		manifests = []string{
-			fmt.Sprintf("%s/%s", latestVersionURL, memberYAML),
-		}
-		if version != "latest" {
-			manifests = []string{
-				fmt.Sprintf("%s/%s/%s", downloadURL, version, memberYAML),
-			}
-		}
-	default:
-		return nil, fmt.Errorf("invalid role: %s", role)
-	}
-	return manifests, nil
-}
 
 func createResources(cmd *cobra.Command, apiGroupResources []*restmapper.APIGroupResources, dynamicClient dynamic.Interface, content []byte) error {
 	var err error
@@ -143,7 +108,15 @@ func createResources(cmd *cobra.Command, apiGroupResources []*restmapper.APIGrou
 	return nil
 }
 
-func deploy(cmd *cobra.Command, role string, version string, namespace string, filename string) error {
+func deploy(cmd *cobra.Command, role string, version string, namespace string, filename string, checksum string) error {
+	content, err := loadManifest(cmd.Context(), role, version, filename, checksum)
+	if err != nil {
+		return err
+	}
+	if filename == "" && role == memberRole && namespace != common.DefaultMemberNamespace {
+		content = []byte(strings.ReplaceAll(string(content), common.DefaultMemberNamespace, namespace))
+	}
+
 	kubeconfig, err := raw.ResolveKubeconfig(cmd)
 	if err != nil {
 		return err
@@ -163,45 +136,10 @@ func deploy(cmd *cobra.Command, role string, version string, namespace string, f
 		return err
 	}
 
-	if filename != "" {
-		content, err := os.ReadFile(filename)
-		if err != nil {
-			return err
-		}
-		if err := createResources(cmd, apiGroupResources, dynamicClient, content); err != nil {
-			return err
-		}
-	} else {
-		manifests, err := generateManifests(role, version)
-		if err != nil {
-			return err
-		}
-		for _, manifest := range manifests {
-			// #nosec G107
-			resp, err := httpGet(manifest)
-			if resp.StatusCode == 404 {
-				return fmt.Errorf("manifest %s not found", manifest)
-			}
-			if err != nil {
-				return err
-			}
-			b, err := io.ReadAll(resp.Body)
-			if err != nil {
-				return err
-			}
-
-			content := string(b)
-			if role == leaderRole && strings.Contains(manifest, "namespaced") && namespace != common.DefaultLeaderNamespace {
-				content = strings.ReplaceAll(content, common.DefaultLeaderNamespace, namespace)
-			}
-			if role == memberRole && strings.Contains(manifest, "member") && namespace != common.DefaultMemberNamespace {
-				content = strings.ReplaceAll(content, common.DefaultMemberNamespace, namespace)
-			}
-			if err := createResources(cmd, apiGroupResources, dynamicClient, []byte(content)); err != nil {
-				return err
-			}
-		}
+	if err := createResources(cmd, apiGroupResources, dynamicClient, content); err != nil {
+		return err
 	}
+
 	fmt.Fprintf(cmd.OutOrStdout(), "Antrea Multi-cluster successfully deployed\n")
 	return nil
 }

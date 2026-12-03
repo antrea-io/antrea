@@ -15,12 +15,12 @@ simplicity, the diagram just shows two Nodes for each cluster).
 
 ## Preparation
 
-We assume an Antrea version >= `v1.8.0` is used in this guide, and the Antrea
-version is set to an environment variable `TAG`. For example, the following
-command sets the Antrea version to `v1.8.0`.
+This guide uses Antrea `v2.8.0` or later, whose release antctl binaries include
+Multi-cluster deployment manifests. Set the Antrea version in the environment
+variable `TAG` and use the antctl binary from that release.
 
 ```bash
-export TAG=v1.8.0
+export TAG=v2.8.0
 ```
 
 To use the latest version of Antrea Multi-cluster from the Antrea main branch,
@@ -66,6 +66,11 @@ cluster's API server, and it needs a kubeconfig file for that. Please refer to
 the [`antctl` Multi-cluster manual](antctl.md) to learn more about the
 kubeconfig file configuration, and the `antctl` Multi-cluster commands. For
 installation of `antctl`, please refer to the [installation guide](../antctl.md#installation).
+
+The deployment commands below install the version of the antctl binary in use.
+Use the release antctl binary from `$TAG` to deploy its embedded manifests.
+To deploy a development manifest from `main`, download and review it first, then use `-f`.
+See [manifest verification](antctl.md#antctl-mc-deploy) for other versions and build types.
 
 ### Set up Leader and Member in Cluster A
 

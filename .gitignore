@@ -22,3 +22,5 @@ bin
 vendor
 
 ci/jenkins/jobs/defaults.yml
+
+/pkg/antctl/raw/multicluster/deploy/manifests/

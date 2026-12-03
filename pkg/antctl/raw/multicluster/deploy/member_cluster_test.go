@@ -15,55 +15,106 @@
 package deploy
 
 import (
+	"os"
+	"path/filepath"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 )
 
 func TestMemberValidateAndComplete(t *testing.T) {
+	setEmbeddedManifests(t, nil, nil)
+	filename := filepath.Join(t.TempDir(), "manifest.yml")
+	require.NoError(t, os.WriteFile(filename, []byte("manifest"), 0600))
 	tests := []struct {
 		name            string
 		namespace       string
 		version         string
+		filename        string
+		checksum        string
 		expectedVersion string
 		expectedErr     string
 	}{
 		{
-			name:        "empty Namesapace",
-			expectedErr: "Namespace must be specified",
+			name:        "empty namespace",
+			version:     "v2.4.0",
+			expectedErr: "namespace must be specified",
 		},
 		{
-			name:            "set version",
+			name:            "explicit version",
 			namespace:       "default",
-			version:         "1.10",
-			expectedVersion: "1.10",
+			version:         "2.4.0",
+			expectedVersion: "v2.4.0",
 		},
 		{
-			name:            "not set version",
+			name:        "missing version and manifest",
+			namespace:   "default",
+			expectedErr: "this antctl has no embedded manifests",
+		},
+		{
+			name:      "local manifest without version",
+			namespace: "default",
+			filename:  filename,
+		},
+		{
+			name:            "local manifest ignores version",
 			namespace:       "default",
-			expectedVersion: "latest",
+			version:         "main",
+			filename:        filename,
+			expectedVersion: "main",
+		},
+		{
+			name:        "missing local manifest",
+			namespace:   "default",
+			filename:    filename + ".missing",
+			expectedErr: filename + ".missing",
+		},
+		{
+			name:            "explicit checksum",
+			namespace:       "default",
+			version:         "v2.4.0",
+			checksum:        strings.Repeat("a", 64),
+			expectedVersion: "v2.4.0",
+		},
+		{
+			name:        "invalid checksum",
+			namespace:   "default",
+			version:     "v2.4.0",
+			checksum:    "invalid",
+			expectedErr: "invalid --manifest-sha256",
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			opts := &leaderClusterOptions{
-				namespace:     tt.namespace,
-				antreaVersion: tt.version,
+			opts := &memberClusterOptions{
+				namespace:      tt.namespace,
+				antreaVersion:  tt.version,
+				filename:       tt.filename,
+				manifestSHA256: tt.checksum,
 			}
-			gotErr := opts.validateAndComplete()
-			if gotErr != nil {
-				assert.Equal(t, tt.expectedErr, gotErr.Error())
-			} else {
-				assert.Equal(t, tt.expectedVersion, opts.antreaVersion)
+			err := opts.validateAndComplete()
+			if tt.expectedErr != "" {
+				require.ErrorContains(t, err, tt.expectedErr)
+				return
 			}
+			require.NoError(t, err)
+			assert.Equal(t, tt.expectedVersion, opts.antreaVersion)
 		})
 	}
 }
 
 func TestNewMemberClusterCmd(t *testing.T) {
 	cmd := NewMemberClusterCmd()
-	assert.Equal(t, cmd.Use, "membercluster")
-	assert.NotNil(t, cmd.Flags().Lookup("namespace"))
-	assert.NotNil(t, cmd.Flags().Lookup("antrea-version"))
-	assert.NotNil(t, cmd.Flags().Lookup("manifest-file"))
+	assert.Equal(t, "membercluster", cmd.Use)
+	for _, flag := range []string{"namespace", "antrea-version", "manifest-file", "manifest-sha256"} {
+		assert.NotNil(t, cmd.Flags().Lookup(flag))
+	}
+}
+
+func TestNewMemberClusterCmdEmbeddedDefault(t *testing.T) {
+	setEmbeddedManifests(t, []byte("leader"), []byte("member"))
+	cmd := NewMemberClusterCmd()
+	assert.Equal(t, "v2.8.0", cmd.Flags().Lookup("antrea-version").DefValue)
 }
