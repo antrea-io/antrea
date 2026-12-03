@@ -85,7 +85,7 @@ require (
 
 require (
 	github.com/clipperhouse/uax29/v2 v2.2.0 // indirect
-	github.com/pion/dtls/v3 v3.1.13 // indirect
+	github.com/pion/dtls/v3 v3.1.14 // indirect
 	github.com/pion/transport/v5 v5.0.0 // indirect
 	go.opentelemetry.io/otel/log v1.47.0 // indirect
 )
