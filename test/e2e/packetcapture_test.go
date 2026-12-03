@@ -152,6 +152,12 @@ func packetCaptureHostPublicKey(pubKey []byte) packetCaptureOption {
 	}
 }
 
+func packetCaptureSkipHostKeyVerification() packetCaptureOption {
+	return func(pc *crdv1alpha1.PacketCapture) {
+		pc.Spec.FileServer.InsecureSkipHostKeyVerification = true
+	}
+}
+
 func packetCaptureSourcePod(namespace, name string) packetCaptureOption {
 	return func(pc *crdv1alpha1.PacketCapture) {
 		pc.Spec.Source.Pod = &crdv1alpha1.PodReference{
@@ -252,6 +258,7 @@ func testPacketCaptureBasic(t *testing.T, data *TestData, sftpServerIP string, p
 				packetCaptureDestinationPod(data.testNamespace, udpServerPodName),
 				packetCaptureTimeout(ptr.To[int32](15)),
 				packetCaptureFirstN(500),
+				packetCaptureSkipHostKeyVerification(),
 			),
 			expectedStatus: crdv1alpha1.PacketCaptureStatus{
 				NumberCaptured: 10,
@@ -286,6 +293,7 @@ func testPacketCaptureBasic(t *testing.T, data *TestData, sftpServerIP string, p
 				crdv1alpha1.CaptureDirectionSourceToDestination,
 				packetCaptureSourcePod(data.testNamespace, clientPodName),
 				packetCaptureDestinationPod(data.testNamespace, nonExistingPodName),
+				packetCaptureHostPublicKey(pubKey1),
 			),
 			expectedStatus: crdv1alpha1.PacketCaptureStatus{
 				Conditions: []crdv1alpha1.PacketCaptureCondition{
@@ -402,6 +410,7 @@ func testPacketCaptureBasic(t *testing.T, data *TestData, sftpServerIP string, p
 				crdv1alpha1.CaptureDirectionSourceToDestination,
 				packetCaptureSourcePod(data.testNamespace, clientPodName),
 				packetCaptureDestinationPod(data.testNamespace, tcpServerPodName),
+				packetCaptureHostPublicKey(pubKey1),
 			),
 			expectedStatus: crdv1alpha1.PacketCaptureStatus{
 				NumberCaptured: 5,

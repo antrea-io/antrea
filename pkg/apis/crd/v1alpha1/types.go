@@ -173,13 +173,16 @@ type BundleExternalNodes struct {
 
 // BundleFileServer specifies the bundle file server information.
 type BundleFileServer struct {
-	// The URL of the bundle file server. It is set with format: scheme://host[:port][/path],
-	// e.g, https://api.example.com:8443/v1/supportbundles/. If scheme is not set, https is used by default.
+	// URL is the address of the SFTP server, for example sftp://files.example.com:22/upload.
+	// SFTP is the only supported scheme and may be omitted. The port is required.
 	URL string `json:"url"`
 	// HostPublicKey specifies the only host public key that will be accepted when connecting to
-	// the file server. If omitted, any host key will be accepted, which is not recommended.
-	// For SFTP, the key must be formatted for use in the SSH wire protocol according to RFC 4253, section 6.6.
+	// the SFTP server. It is required unless InsecureSkipHostKeyVerification is true. It must use
+	// the SSH wire format defined in RFC 4253, section 6.6.
 	HostPublicKey []byte `json:"hostPublicKey,omitempty"`
+	// InsecureSkipHostKeyVerification disables verification of the SFTP server's identity.
+	// It defaults to false and may only be set to true when HostPublicKey is omitted.
+	InsecureSkipHostKeyVerification bool `json:"insecureSkipHostKeyVerification,omitempty"`
 }
 
 // BundleServerAuthType defines the authentication type to access the BundleFileServer.
@@ -498,13 +501,15 @@ type CaptureConfig struct {
 
 // PacketCaptureFileServer specifies the PacketCapture file server information.
 type PacketCaptureFileServer struct {
-	// The URL of the file server. It is set with format: scheme://host[:port][/path],
-	// e.g., https://api.example.com:8443/v1/packets/. Currently only `sftp` protocol is supported.
+	// URL is the address of the SFTP server, for example sftp://files.example.com:22/upload.
 	URL string `json:"url"`
 	// HostPublicKey specifies the only host public key that will be accepted when connecting to
-	// the file server. If omitted, any host key will be accepted, which is not recommended.
-	// For SFTP, the key must be formatted for use in the SSH wire protocol according to RFC 4253, section 6.6.
+	// the SFTP server. It is required unless InsecureSkipHostKeyVerification is true. It must use
+	// the SSH wire format defined in RFC 4253, section 6.6.
 	HostPublicKey []byte `json:"hostPublicKey,omitempty"`
+	// InsecureSkipHostKeyVerification disables verification of the SFTP server's identity.
+	// It defaults to false and may only be set to true when HostPublicKey is omitted.
+	InsecureSkipHostKeyVerification bool `json:"insecureSkipHostKeyVerification,omitempty"`
 }
 
 type CaptureDirection string

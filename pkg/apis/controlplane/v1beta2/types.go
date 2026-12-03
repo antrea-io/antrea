@@ -588,8 +588,9 @@ type SupportBundleCollectionNodeStatus struct {
 }
 
 type BundleFileServer struct {
-	URL           string `json:"url" protobuf:"bytes,1,opt,name=url"`
-	HostPublicKey []byte `json:"hostPublicKey,omitempty" protobuf:"bytes,2,opt,name=hostPublicKey"`
+	URL                             string `json:"url" protobuf:"bytes,1,opt,name=url"`
+	HostPublicKey                   []byte `json:"hostPublicKey,omitempty" protobuf:"bytes,2,opt,name=hostPublicKey"`
+	InsecureSkipHostKeyVerification bool   `json:"insecureSkipHostKeyVerification,omitempty" protobuf:"varint,3,opt,name=insecureSkipHostKeyVerification"`
 }
 
 type BasicAuthentication struct {

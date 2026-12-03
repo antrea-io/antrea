@@ -19,7 +19,6 @@ import (
 	"fmt"
 	"reflect"
 
-	"golang.org/x/crypto/ssh"
 	admv1 "k8s.io/api/admission/v1"
 	authnv1 "k8s.io/api/authentication/v1"
 	corev1 "k8s.io/api/core/v1"
@@ -29,6 +28,7 @@ import (
 
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 	"antrea.io/antrea/v2/pkg/controller/validation"
+	"antrea.io/antrea/v2/pkg/util/sftp"
 )
 
 // validateAuthSecretAccess checks that the user who issued the admission request is themselves
@@ -66,6 +66,8 @@ func (c *Controller) Validate(review *admv1.AdmissionReview) *admv1.AdmissionRes
 		}
 	}
 
+	response := &admv1.AdmissionResponse{Allowed: true}
+
 	// oldBundle is the version of the object being replaced, and is nil for a CREATE request.
 	validate := func(bundle, oldBundle *crdv1alpha1.SupportBundleCollection) error {
 		// Uploading support bundles currently only supports SFTP with basic authentication.
@@ -78,9 +80,17 @@ func (c *Controller) Validate(review *admv1.AdmissionReview) *admv1.AdmissionRes
 			}
 			return fmt.Errorf("spec.authentication.authType %q is not supported, only %q is supported", bundle.Spec.Authentication.AuthType, crdv1alpha1.BasicAuthentication)
 		}
-		if bundle.Spec.FileServer.HostPublicKey != nil {
-			if _, err := ssh.ParsePublicKey(bundle.Spec.FileServer.HostPublicKey); err != nil {
-				return fmt.Errorf("invalid host public key: %w", err)
+		fileServerChanged := oldBundle == nil || !reflect.DeepEqual(oldBundle.Spec.FileServer, bundle.Spec.FileServer)
+		if fileServerChanged {
+			fileServer := bundle.Spec.FileServer
+			if _, err := sftp.ParseSFTPUploadUrl(fileServer.URL); err != nil {
+				return fmt.Errorf("spec.fileServer.url: %w", err)
+			}
+			if err := sftp.ValidateHostKey(fileServer.HostPublicKey, fileServer.InsecureSkipHostKeyVerification); err != nil {
+				return fmt.Errorf("spec.fileServer: %w", err)
+			}
+			if fileServer.InsecureSkipHostKeyVerification {
+				response.Warnings = []string{sftp.HostKeyVerificationWarning}
 			}
 		}
 		if secretRef := bundle.Spec.Authentication.AuthSecret; secretRef != nil {
@@ -104,9 +114,7 @@ func (c *Controller) Validate(review *admv1.AdmissionReview) *admv1.AdmissionRes
 			// the Secret could otherwise leave spec.authentication untouched and repoint
 			// spec.fileServer at a server they control, which is the same confused deputy, as
 			// the antrea-agents authenticate to that URL with the Secret's credentials.
-			if oldBundle == nil ||
-				!reflect.DeepEqual(oldBundle.Spec.Authentication, bundle.Spec.Authentication) ||
-				!reflect.DeepEqual(oldBundle.Spec.FileServer, bundle.Spec.FileServer) {
+			if fileServerChanged || !reflect.DeepEqual(oldBundle.Spec.Authentication, bundle.Spec.Authentication) {
 				if err := validateAuthSecretAccess(c.kubeClient, review.Request.UserInfo, secretRef); err != nil {
 					return err
 				}
@@ -150,7 +158,7 @@ func (c *Controller) Validate(review *admv1.AdmissionReview) *admv1.AdmissionRes
 		}
 	}
 
-	return &admv1.AdmissionResponse{Allowed: true}
+	return response
 }
 
 func newAdmissionResponseForErr(err error) *admv1.AdmissionResponse {

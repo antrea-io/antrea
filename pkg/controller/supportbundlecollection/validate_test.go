@@ -33,6 +33,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/apis/controlplane"
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
+	"antrea.io/antrea/v2/pkg/util/sftp"
 	sftptesting "antrea.io/antrea/v2/pkg/util/sftp/testing"
 )
 
@@ -83,13 +84,14 @@ const authSecretName = "sftp-auth" // #nosec G101: not actual credentials
 // newAuthSecretConfig returns a *bundleConfig referencing authSecretName in secretNamespace,
 // with the given authType and fileServerURL, for the tests exercising the authSecret
 // authorization check.
-func newAuthSecretConfig(name string, authType crdv1alpha1.BundleServerAuthType, secretNamespace, fileServerURL string) *bundleConfig {
+func newAuthSecretConfig(name string, authType crdv1alpha1.BundleServerAuthType, secretNamespace, fileServerURL string, hostPublicKey []byte) *bundleConfig {
 	return &bundleConfig{
 		name:            name,
 		authType:        authType,
 		secretName:      authSecretName,
 		secretNamespace: secretNamespace,
 		fileServerURL:   fileServerURL,
+		hostPublicKey:   hostPublicKey,
 	}
 }
 
@@ -288,6 +290,69 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			},
 			expectedResponse: &adminv1.AdmissionResponse{Allowed: true},
 		}, {
+			name:             "create SFTP without host public key",
+			requestOperation: adminv1.Create,
+			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
+				fileServerURL: "sftp://example.com:22/upload"},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
+		}, {
+			name:             "create SFTP without scheme or host public key",
+			requestOperation: adminv1.Create,
+			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
+				fileServerURL: "example.com:22/upload"},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true"}},
+		}, {
+			name:             "update legacy SFTP without host public key unchanged",
+			requestOperation: adminv1.Update,
+			requestUserInfo:  unauthorizedUserInfo,
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication,
+				"kube-system", "sftp://example.com:22/upload", nil),
+			collection: func() *bundleConfig {
+				bundle := newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication,
+					"kube-system", "sftp://example.com:22/upload", nil)
+				bundle.nodes = &bundleNodes{names: []string{"n1"}}
+				return bundle
+			}(),
+			expectedResponse: &adminv1.AdmissionResponse{Allowed: true},
+		}, {
+			name:             "update legacy SFTP URL without host public key is rejected",
+			requestOperation: adminv1.Update,
+			requestUserInfo:  authorizedUserInfo,
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication,
+				"kube-system", "sftp://example.com:22/upload", nil),
+			collection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication,
+				"kube-system", "sftp://other.example.com:22/upload", nil),
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{
+				Message: "spec.fileServer: specify hostPublicKey or set insecureSkipHostKeyVerification to true",
+			}},
+		}, {
+			name:             "create HTTPS is rejected",
+			requestOperation: adminv1.Create,
+			collection: &bundleConfig{name: name, authType: crdv1alpha1.BasicAuthentication,
+				fileServerURL: "https://example.com/upload"},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{Message: "spec.fileServer.url: not sftp protocol"}},
+		}, {
+			name:             "create with explicit opt-out returns a warning",
+			requestOperation: adminv1.Create,
+			collection: &bundleConfig{
+				name:                    name,
+				authType:                crdv1alpha1.BasicAuthentication,
+				skipHostKeyVerification: true,
+			},
+			expectedResponse: &adminv1.AdmissionResponse{Allowed: true, Warnings: []string{sftp.HostKeyVerificationWarning}},
+		}, {
+			name:             "create with host public key and opt-out is rejected",
+			requestOperation: adminv1.Create,
+			collection: &bundleConfig{
+				name:                    name,
+				authType:                crdv1alpha1.BasicAuthentication,
+				hostPublicKey:           hostPublicKey.Marshal(),
+				skipHostKeyVerification: true,
+			},
+			expectedResponse: &adminv1.AdmissionResponse{Result: &metav1.Status{
+				Message: "spec.fileServer: hostPublicKey must be omitted when insecureSkipHostKeyVerification is true",
+			}},
+		}, {
 			name:             "create with host public key",
 			requestOperation: adminv1.Create,
 			collection: &bundleConfig{
@@ -308,21 +373,21 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			expectedResponse: &adminv1.AdmissionResponse{
 				Allowed: false,
 				Result: &metav1.Status{
-					Message: "invalid host public key: ssh: short read",
+					Message: "spec.fileServer: invalid host public key: ssh: short read",
 				},
 			},
 		}, {
 			name:             "create referencing an authSecret the user can get",
 			requestOperation: adminv1.Create,
 			requestUserInfo:  authorizedUserInfo,
-			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
+			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse: &adminv1.AdmissionResponse{Allowed: true},
 			expectedSARSpec:  expectedSARSpecForUser(authorizedUserInfo),
 		}, {
 			name:             "create referencing an authSecret the user cannot get",
 			requestOperation: adminv1.Create,
 			requestUserInfo:  unauthorizedUserInfo,
-			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
+			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
 					Message: `user "unauthorized-user" is not authorized to get Secret kube-system/sftp-auth referenced in spec.authentication.authSecret`,
@@ -337,7 +402,7 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 				name:     name,
 				authType: crdv1alpha1.BasicAuthentication,
 			},
-			collection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
+			collection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
 					Message: `user "unauthorized-user" is not authorized to get Secret kube-system/sftp-auth referenced in spec.authentication.authSecret`,
@@ -351,8 +416,8 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:               "update leaving the authSecret unchanged",
 			requestOperation:   adminv1.Update,
 			requestUserInfo:    unauthorizedUserInfo,
-			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
-			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
+			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse:   &adminv1.AdmissionResponse{Allowed: true},
 		}, {
 			// The antrea-agents authenticate to spec.fileServer.url with the credentials
@@ -362,8 +427,8 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:               "update repointing the file server with an unchanged authSecret",
 			requestOperation:   adminv1.Update,
 			requestUserInfo:    unauthorizedUserInfo,
-			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://good.example.com:22/upload"),
-			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://evil.example.com:22/upload"),
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://good.example.com:22/upload", hostPublicKey.Marshal()),
+			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://evil.example.com:22/upload", hostPublicKey.Marshal()),
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
 					Message: `user "unauthorized-user" is not authorized to get Secret kube-system/sftp-auth referenced in spec.authentication.authSecret`,
@@ -377,8 +442,8 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:               "update changing the authType with an unchanged authSecret",
 			requestOperation:   adminv1.Update,
 			requestUserInfo:    unauthorizedUserInfo,
-			existingCollection: newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", ""),
-			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", "", hostPublicKey.Marshal()),
+			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
 					Message: `user "unauthorized-user" is not authorized to get Secret kube-system/sftp-auth referenced in spec.authentication.authSecret`,
@@ -389,8 +454,8 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:               "update changing an unsupported authType to BasicAuthentication",
 			requestOperation:   adminv1.Update,
 			requestUserInfo:    authorizedUserInfo,
-			existingCollection: newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", ""),
-			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", "", hostPublicKey.Marshal()),
+			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse:   &adminv1.AdmissionResponse{Allowed: true},
 			expectedSARSpec:    expectedSARSpecForUser(authorizedUserInfo),
 		}, {
@@ -399,8 +464,8 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:               "update repointing the file server after started",
 			requestOperation:   adminv1.Update,
 			requestUserInfo:    unauthorizedUserInfo,
-			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://good.example.com:22/upload"),
-			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://evil.example.com:22/upload"),
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://good.example.com:22/upload", hostPublicKey.Marshal()),
+			collection:         newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "sftp://evil.example.com:22/upload", hostPublicKey.Marshal()),
 			existsInCache:      true,
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
@@ -411,7 +476,7 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:             "create referencing an authSecret without a Namespace",
 			requestOperation: adminv1.Create,
 			requestUserInfo:  authorizedUserInfo,
-			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "", ""),
+			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "", "", hostPublicKey.Marshal()),
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
 					Message: "spec.authentication.authSecret must specify both name and namespace",
@@ -424,7 +489,7 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:             "create when the SubjectAccessReview fails",
 			requestOperation: adminv1.Create,
 			requestUserInfo:  authorizedUserInfo,
-			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", ""),
+			collection:       newAuthSecretConfig(name, crdv1alpha1.BasicAuthentication, "kube-system", "", hostPublicKey.Marshal()),
 			sarError:         errors.New("etcdserver: request timed out"),
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
@@ -450,7 +515,7 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 			name:             "create with unsupported authType and an authSecret the user cannot get",
 			requestOperation: adminv1.Create,
 			requestUserInfo:  unauthorizedUserInfo,
-			collection:       newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", ""),
+			collection:       newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse: &adminv1.AdmissionResponse{
 				Result: &metav1.Status{
 					Message: `spec.authentication.authType "APIKey" is not supported, only "BasicAuthentication" is supported`,
@@ -515,8 +580,8 @@ func TestValidateSupportBundleCollection(t *testing.T) {
 		}, {
 			name:               "update leaving an unsupported authType unchanged",
 			requestOperation:   adminv1.Update,
-			existingCollection: newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", ""),
-			collection:         newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", ""),
+			existingCollection: newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", "", hostPublicKey.Marshal()),
+			collection:         newAuthSecretConfig(name, crdv1alpha1.APIKey, "kube-system", "", hostPublicKey.Marshal()),
 			expectedResponse:   &adminv1.AdmissionResponse{Allowed: true},
 		}, {
 			name:             "update leaving an empty authType unchanged",

@@ -104,8 +104,19 @@ Assume we have a cluster with Nodes named "worker1" and "worker2". In addition,
 we have set up two external Nodes named "vm1" and "vm2" in the "vm-ns" Namespace
 by following the instruction of the [VM installation guide](external-node.md#install-antrea-agent-on-vm).
 In addition, an SFTP server needs to be provided in advance to collect the bundle.
-You can host the SFTP server by applying YAML `hack/externalnode/sftp-deployment.yml`
-or deploy one by yourself.
+You can use your own SFTP server or deploy the sample server. For the sample, create a
+dedicated Ed25519 host key once and store it in a Secret in the same Namespace as the
+Deployment. Replacement Pods will use the same key, so existing collections can still
+verify the server.
+
+```bash
+mkdir -p -m 700 ~/.ssh
+key_file=~/.ssh/antrea-sftp-host-ed25519
+ssh-keygen -q -t ed25519 -N '' -f "$key_file"
+kubectl create secret generic sftp-host-key --from-file=ssh_host_ed25519_key="$key_file"
+kubectl apply -f hack/externalnode/sftp-deployment.yml
+SFTP_HOST_PUBLIC_KEY=$(awk '{print $2}' "$key_file.pub")
+```
 
 A Secret needs to be created in advance with the username and password of the SFTP
 Server. The Secret will be referred as `authSecret` in the following YAML examples.
@@ -123,6 +134,27 @@ requires that permission as well. An update which leaves both fields untouched d
 # if the sftp server is deployed with sftp-deployment.yml
 kubectl create secret generic support-bundle-secret  --from-literal=username='your-sftp-username'  --from-literal=password='your-sftp-password'
 ```
+
+Starting with Antrea v2.8, SFTP uploads verify the server's identity by default. Set
+`spec.fileServer.hostPublicKey` to the base64-encoded SSH wire-format public key. The sample
+setup above sets `SFTP_HOST_PUBLIC_KEY` from the matching public key. For your own server,
+obtain the key from a trusted server administrator or a verified `known_hosts` entry.
+Use the second field of an OpenSSH `.pub` file or the third field of a `known_hosts` entry.
+For example:
+
+```bash
+SFTP_HOST_PUBLIC_KEY=$(awk '{print $2}' /path/to/verified/ssh_host_ed25519_key.pub)
+```
+
+If you deliberately want to skip verification, set
+`spec.fileServer.insecureSkipHostKeyVerification: true` and omit `hostPublicKey`. An upload
+in this mode may send support bundles and credentials to an impersonating server. The
+opt-out requires the Antrea v2.8 CRDs.
+
+Before upgrading to Antrea v2.8, update existing SupportBundleCollection resources and
+manifests that use SFTP with a verified key. Uploads without either setting will fail after
+the upgrade. Started or completed collections cannot be updated. Create a new collection
+with the updated configuration if another collection is needed.
 
 Then we can apply the following YAML files. The first one is to collect support
 bundle on K8s Nodes "worker1" and "worker2": "worker1" is specified by the name,
@@ -148,8 +180,7 @@ spec:
     url: sftp://yourtestdomain.com:22/root/test
     # Host public key (as a base64-encoded string) that will be accepted when connecting to the file server.
     # Get this key from your SSH server configuration, or from a known_hosts file.
-    # If omitted, any host key will be accepted, which is insecure and not recommended.
-    # hostPublicKey: ...
+    hostPublicKey: ${SFTP_HOST_PUBLIC_KEY}
   authentication:
     authType: "BasicAuthentication"
     authSecret:
@@ -176,8 +207,7 @@ spec:
     url: yourtestdomain.com:22/root/test # Scheme sftp can be omitted. The url of "$controlplane_node_ip:30010/upload" is used if deployed with sftp-deployment.yml.
     # Host public key (as a base64-encoded string) that will be accepted when connecting to the file server.
     # Get this key from your SSH server configuration, or from a known_hosts file.
-    # If omitted, any host key will be accepted, which is insecure and not recommended.
-    # hostPublicKey: ...
+    hostPublicKey: ${SFTP_HOST_PUBLIC_KEY}
   authentication:
     authType: "BasicAuthentication"
     authSecret:

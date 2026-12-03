@@ -3957,6 +3957,8 @@ spec:
                     hostPublicKey:
                       type: string
                       format: byte
+                    insecureSkipHostKeyVerification:
+                      type: boolean
             status:
               type: object
               properties:
@@ -4096,6 +4098,8 @@ spec:
                     hostPublicKey:
                       type: string
                       format: byte
+                    insecureSkipHostKeyVerification:
+                      type: boolean
                 authentication:
                   type: object
                   properties:

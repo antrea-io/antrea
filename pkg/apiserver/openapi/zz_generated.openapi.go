@@ -852,6 +852,12 @@ func schema_pkg_apis_controlplane_v1beta2_BundleFileServer(ref common.ReferenceC
 							Format: "byte",
 						},
 					},
+					"insecureSkipHostKeyVerification": {
+						SchemaProps: spec.SchemaProps{
+							Type:   []string{"boolean"},
+							Format: "",
+						},
+					},
 				},
 				Required: []string{"url"},
 			},

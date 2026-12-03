@@ -60,7 +60,38 @@ func TestParseFTPUploadUrl(t *testing.T) {
 				Path:   "/path",
 			},
 		},
-
+		{
+			url: "sftp://example.com:22/upload",
+			expectedURL: url.URL{
+				Scheme: "sftp",
+				Host:   "example.com:22",
+				Path:   "/upload",
+			},
+		},
+		{
+			url: "example.com:22/upload",
+			expectedURL: url.URL{
+				Scheme: "sftp",
+				Host:   "example.com:22",
+				Path:   "/upload",
+			},
+		},
+		{
+			url: "127.0.0.1:22/upload/part://name",
+			expectedURL: url.URL{
+				Scheme: "sftp",
+				Host:   "127.0.0.1:22",
+				Path:   "/upload/part://name",
+			},
+		},
+		{
+			url:           "sftp:///upload",
+			expectedError: "missing host or port in SFTP URL",
+		},
+		{
+			url:           "sftp://example.com/upload",
+			expectedError: "missing host or port in SFTP URL",
+		},
 		{
 			url:           "https://127.0.0.1:22/root/supportbundle",
 			expectedError: "not sftp protocol",

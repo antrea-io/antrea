@@ -103,6 +103,8 @@ spec:
                     hostPublicKey:
                       type: string
                       format: byte
+                    insecureSkipHostKeyVerification:
+                      type: boolean
                 authentication:
                   type: object
                   properties:

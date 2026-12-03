@@ -36,27 +36,50 @@ func getAlgorithmsForHostKey(key ssh.PublicKey) []string {
 	}
 }
 
-// GetSSHClientConfig returns a standard SSH client configuration which is used by Antrea for SFTP
-// upload. If hostKey is nil (not recommended), the config will accept any host public key.
-func GetSSHClientConfig(user string, password string, hostKey []byte) (*ssh.ClientConfig, error) {
-	// #nosec G106: users should provie hostKey, accepting arbitrary keys is not recommended.
-	hostKeyCallback := ssh.InsecureIgnoreHostKey()
-	var hostKeyAlgorithms []string
-	if hostKey != nil {
-		key, err := ssh.ParsePublicKey(hostKey)
-		if err != nil {
-			return nil, fmt.Errorf("invalid host public key: %w", err)
+// HostKeyVerificationWarning describes the effect of opting out of SFTP host key verification.
+const HostKeyVerificationWarning = "SFTP server identity will not be verified because insecureSkipHostKeyVerification is true"
+
+// ValidateHostKey checks the SFTP host key and verification settings.
+func ValidateHostKey(hostKey []byte, insecureSkipHostKeyVerification bool) error {
+	_, err := parseHostKey(hostKey, insecureSkipHostKeyVerification)
+	return err
+}
+
+// parseHostKey returns a nil key only when verification is explicitly disabled.
+func parseHostKey(hostKey []byte, insecureSkipHostKeyVerification bool) (ssh.PublicKey, error) {
+	if insecureSkipHostKeyVerification {
+		if len(hostKey) != 0 {
+			return nil, fmt.Errorf("hostPublicKey must be omitted when insecureSkipHostKeyVerification is true")
 		}
-		hostKeyCallback = ssh.FixedHostKey(key)
-		// With a single fixed key, it makes sense to set this in case the server supports
-		// multiple keys (e.g., ed25519 and rsa).
-		hostKeyAlgorithms = getAlgorithmsForHostKey(key)
+		return nil, nil
 	}
-	return &ssh.ClientConfig{
-		User:              user,
-		Auth:              []ssh.AuthMethod{ssh.Password(password)},
-		HostKeyCallback:   hostKeyCallback,
-		HostKeyAlgorithms: hostKeyAlgorithms,
-		Timeout:           1 * time.Second,
-	}, nil
+	if len(hostKey) == 0 {
+		return nil, fmt.Errorf("specify hostPublicKey or set insecureSkipHostKeyVerification to true")
+	}
+	key, err := ssh.ParsePublicKey(hostKey)
+	if err != nil {
+		return nil, fmt.Errorf("invalid host public key: %w", err)
+	}
+	return key, nil
+}
+
+// GetSSHClientConfig returns an SSH client configuration for SFTP uploads.
+// hostKey must contain the server's SSH public key in wire format unless verification is explicitly disabled.
+func GetSSHClientConfig(user string, password string, hostKey []byte, insecureSkipHostKeyVerification bool) (*ssh.ClientConfig, error) {
+	key, err := parseHostKey(hostKey, insecureSkipHostKeyVerification)
+	if err != nil {
+		return nil, err
+	}
+	config := &ssh.ClientConfig{
+		User:    user,
+		Auth:    []ssh.AuthMethod{ssh.Password(password)},
+		Timeout: 1 * time.Second,
+	}
+	if key == nil {
+		config.HostKeyCallback = ssh.InsecureIgnoreHostKey() // #nosec G106: verification was explicitly disabled.
+	} else {
+		config.HostKeyCallback = ssh.FixedHostKey(key)
+		config.HostKeyAlgorithms = getAlgorithmsForHostKey(key)
+	}
+	return config, nil
 }

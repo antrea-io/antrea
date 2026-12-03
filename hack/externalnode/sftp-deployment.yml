@@ -19,6 +19,16 @@ spec:
         image: ghcr.io/atmoz/sftp/debian:latest
         imagePullPolicy: IfNotPresent
         args: ["foo:pass:::upload"]
+        volumeMounts:
+        - name: host-key
+          mountPath: /etc/ssh/ssh_host_ed25519_key
+          subPath: ssh_host_ed25519_key
+          readOnly: true
+      volumes:
+      - name: host-key
+        secret:
+          secretName: sftp-host-key
+          defaultMode: 0400
 
 ---
 apiVersion: v1

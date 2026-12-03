@@ -235,6 +235,8 @@ spec:
                     hostPublicKey:
                       type: string
                       format: byte
+                    insecureSkipHostKeyVerification:
+                      type: boolean
             status:
               type: object
               properties:

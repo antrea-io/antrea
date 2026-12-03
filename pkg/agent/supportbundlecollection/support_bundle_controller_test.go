@@ -86,19 +86,19 @@ func TestSupportBundleCollectionAdd(t *testing.T) {
 	}{
 		{
 			name:                    "Add SupportBundleCollection",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle1", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle1", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{},
 			uploader:                &testUploader{},
 		},
 		{
 			name:                    "Add SupportBundleCollection without url prefix",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle2", "10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle2", "10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{},
 			uploader:                &testUploader{},
 		},
 		{
 			name:                    "Add SupportBundleCollection with unsupported url prefix",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle3", "https://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle3", "https://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{},
 			uploader: &testUploader{
 				err: uploadErr,
@@ -107,7 +107,7 @@ func TestSupportBundleCollectionAdd(t *testing.T) {
 		},
 		{
 			name:                    "Add SupportBundleCollection with retry logics",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle4", "10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle4", "10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{},
 			uploader: &testUploader{
 				err: uploadErr,
@@ -116,63 +116,63 @@ func TestSupportBundleCollectionAdd(t *testing.T) {
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump log",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle5", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle5", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpLogErr: fmt.Errorf("failed to dump log")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump log",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump flows",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle6", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle6", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpFlowsErr: fmt.Errorf("failed to dump flows")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump flows",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump host network info",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle7", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle7", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpHostNetworkInfoErr: fmt.Errorf("failed to dump host network info")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump host network info",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump agent info",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle8", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle8", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpAgentInfoErr: fmt.Errorf("failed to dump agent info")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump agent info",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump network policy resources",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle9", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle9", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpNetworkPolicyResourcesErr: fmt.Errorf("failed to dump network policy resources")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump network policy resources",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump heap Pprof",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle10", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle10", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpHeapPprofErr: fmt.Errorf("failed to dump heap Pprof")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump heap Pprof",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump OVS ports",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle11", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle11", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpOVSPortsErr: fmt.Errorf("failed to dump OVS ports")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump OVS ports",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump goroutine Pprof",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle12", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle12", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpGoroutinePprofErr: fmt.Errorf("failed to dump goroutine Pprof")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump goroutine Pprof",
 		},
 		{
 			name:                    "SupportBundleCollection failed to dump groups",
-			supportBundleCollection: generateSupportbundleCollection("supportBundle13", "sftp://10.220.175.92:22/root/supportbundle", nil),
+			supportBundleCollection: generateSupportbundleCollection("supportBundle13", "sftp://10.220.175.92:22/root/supportbundle", hostKey1.Marshal()),
 			agentDumper:             &mockAgentDumper{dumpGroupsErr: fmt.Errorf("failed to dump groups")},
 			uploader:                &testUploader{},
 			expectedSyncErr:         "failed to generate support bundle: failed to dump groups",
@@ -202,6 +202,23 @@ func TestSupportBundleCollectionAdd(t *testing.T) {
 				hostKey: hostKey1,
 			},
 			expectedSyncErr: "failed to generate support bundle: failed to generate SSH client config: invalid host public key",
+		},
+		{
+			name: "Add SupportBundleCollection with explicit opt-out",
+			supportBundleCollection: func() *cpv1b2.SupportBundleCollection {
+				bundle := generateSupportbundleCollection("insecure-host-key", "example.com:22/upload", nil)
+				bundle.FileServer.InsecureSkipHostKeyVerification = true
+				return bundle
+			}(),
+			agentDumper: &mockAgentDumper{},
+			uploader:    &testUploader{hostKey: hostKey2},
+		},
+		{
+			name:                    "Add SupportBundleCollection without host key",
+			supportBundleCollection: generateSupportbundleCollection("missing-host-key", "sftp://example.com:22/upload", nil),
+			agentDumper:             &mockAgentDumper{},
+			uploader:                &testUploader{},
+			expectedSyncErr:         "failed to generate SSH client config: specify hostPublicKey or set insecureSkipHostKeyVerification to true",
 		},
 		{
 			name: "Add SupportBundleCollection with missing basic authentication",

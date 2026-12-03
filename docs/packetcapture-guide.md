@@ -57,6 +57,20 @@ If no `fileServer` field is present in the CR, the captured packets file will be
 antrea-agent Pod (the one on the same Node with the source or destination Pod in the CR). The result
 path information will be available in `.status.FilePath`.
 
+Starting with Antrea v2.8, SFTP uploads verify the server's identity by default. Set
+`spec.fileServer.hostPublicKey` to the base64-encoded SSH wire-format public key. Obtain it
+from a trusted server administrator or a verified `known_hosts` entry. Use the second field
+of an OpenSSH `.pub` file or the third field of a `known_hosts` entry.
+
+If you deliberately want to skip verification, set
+`spec.fileServer.insecureSkipHostKeyVerification: true` and omit `hostPublicKey`. An upload
+in this mode may send captured packets and credentials to an impersonating server. The
+opt-out requires the Antrea v2.8 CRDs.
+
+Before upgrading to Antrea v2.8, update existing PacketCapture resources and manifests that
+use SFTP with a verified key. Uploads without either setting will fail after the upgrade.
+Recreate the capture with the updated configuration if it cannot be updated.
+
 And here is an example of `PacketCapture` CR:
 
 ```yaml
@@ -69,8 +83,8 @@ spec:
     url: sftp://127.0.0.1:22/upload # Define your own sftp url here.
     # Host public key (as a base64-encoded string) that will be accepted when connecting to the file server.
     # Get this key from your SSH server configuration, or from a known_hosts file.
-    # If omitted, any host key will be accepted, which is insecure and not recommended.
-    hostPublicKey: AAAAC3NzaC1lZDI1NTE5AAAAIBCUI6Yi9KbkiPXK2MzqYYtlluw7v_WQz071JZPdZEKr # Replace with your own.
+    # Specify this key unless you explicitly disable host key verification.
+    hostPublicKey: AAAAC3NzaC1lZDI1NTE5AAAAIBCUI6Yi9KbkiPXK2MzqYYtlluw7v/WQz071JZPdZEKr # Replace with your own.
   timeout: 60
   captureConfig:
     firstN:
