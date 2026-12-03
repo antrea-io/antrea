@@ -25,6 +25,12 @@ import (
 	"k8s.io/klog/v2"
 )
 
+// maxRequestBodySize caps the size of admission webhook request bodies. kube-apiserver
+// limits incoming API requests to 3 MiB, and an UPDATE AdmissionReview carries both the
+// object and oldObject, so we use the same 7 MiB limit as controller-runtime
+// (2 x 3 MiB + 1 MiB of overhead).
+const maxRequestBodySize = 7 * 1024 * 1024
+
 type validateFunc func(*admv1.AdmissionReview) *admv1.AdmissionResponse
 
 func HandlerForValidateFunc(fn validateFunc) http.HandlerFunc {
@@ -32,7 +38,14 @@ func HandlerForValidateFunc(fn validateFunc) http.HandlerFunc {
 		klog.V(2).Info("Received request to validate Antrea CRD")
 		var reqBody []byte
 		if r.Body != nil {
-			reqBody, _ = io.ReadAll(r.Body)
+			r.Body = http.MaxBytesReader(w, r.Body, maxRequestBodySize)
+			var err error
+			reqBody, err = io.ReadAll(r.Body)
+			if err != nil {
+				klog.ErrorS(err, "Failed to read validation webhook request body")
+				http.Error(w, "failed to read request body", http.StatusBadRequest)
+				return
+			}
 		}
 		if len(reqBody) == 0 {
 			klog.Errorf("Validation webhook crdvalidator received empty request body")

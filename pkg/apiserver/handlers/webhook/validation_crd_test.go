@@ -23,13 +23,29 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	admissionv1 "k8s.io/api/admission/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 )
 
 func TestHandlerForValidateFunc(t *testing.T) {
+	largeObject := json.RawMessage(`{"apiVersion":"v1","kind":"ConfigMap","metadata":{"name":"large"},"data":{"value":"` +
+		string(bytes.Repeat([]byte{'a'}, 2_350_000)) + `"}}`)
+	largeUpdateReview := &admissionv1.AdmissionReview{
+		Request: &admissionv1.AdmissionRequest{
+			Operation: admissionv1.Update,
+			Object:    runtime.RawExtension{Raw: largeObject},
+			OldObject: runtime.RawExtension{Raw: largeObject},
+		},
+	}
+	largeUpdateBody, err := json.Marshal(largeUpdateReview)
+	assert.NoError(t, err)
+	assert.Greater(t, len(largeUpdateBody), 4*1024*1024)
+	assert.LessOrEqual(t, len(largeUpdateBody), maxRequestBodySize)
+
 	testCases := []struct {
 		name               string
 		contentType        string
 		admissionReview    *admissionv1.AdmissionReview
+		requestBody        []byte
 		expectedStatusCode int
 	}{
 		{
@@ -53,6 +69,18 @@ func TestHandlerForValidateFunc(t *testing.T) {
 			contentType:        contentTypeJson,
 			expectedStatusCode: http.StatusBadRequest,
 		},
+		{
+			name:               "request body too large",
+			contentType:        contentTypeJson,
+			requestBody:        make([]byte, maxRequestBodySize+1),
+			expectedStatusCode: http.StatusBadRequest,
+		},
+		{
+			name:               "large update request body within limit",
+			contentType:        contentTypeJson,
+			requestBody:        largeUpdateBody,
+			expectedStatusCode: http.StatusOK,
+		},
 	}
 
 	var validateFn validateFunc = func(*admissionv1.AdmissionReview) *admissionv1.AdmissionResponse {
@@ -62,7 +90,7 @@ func TestHandlerForValidateFunc(t *testing.T) {
 
 	for _, tt := range testCases {
 		resp := httptest.NewRecorder()
-		var b []byte
+		b := tt.requestBody
 		if tt.admissionReview != nil {
 			b, _ = json.Marshal(tt.admissionReview)
 		}
