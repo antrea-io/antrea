@@ -24,11 +24,13 @@ import (
 	"strings"
 
 	"github.com/spf13/cobra"
+	"golang.org/x/mod/semver"
 	kerrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/runtime/serializer/yaml"
 	yamlutil "k8s.io/apimachinery/pkg/util/yaml"
 	"k8s.io/client-go/dynamic"
@@ -143,6 +145,45 @@ func createResources(cmd *cobra.Command, apiGroupResources []*restmapper.APIGrou
 	return nil
 }
 
+func majorMinorVersion(version string) string {
+	if !strings.HasPrefix(version, "v") {
+		version = "v" + version
+	}
+	if !semver.IsValid(version) {
+		return ""
+	}
+	return semver.MajorMinor(version)
+}
+
+func warnIfVersionMismatch(cmd *cobra.Command, apiGroupResources []*restmapper.APIGroupResources, dynamicClient dynamic.Interface, selectedVersion string) {
+	selectedMajorMinor := majorMinorVersion(selectedVersion)
+	if selectedMajorMinor == "" {
+		return
+	}
+
+	mapper := restmapper.NewDiscoveryRESTMapper(apiGroupResources)
+	mapping, err := mapper.RESTMapping(schema.GroupKind{Group: "crd.antrea.io", Kind: "AntreaControllerInfo"}, "v1beta1")
+	if err != nil {
+		return
+	}
+	controllerInfo, err := dynamicClient.Resource(mapping.Resource).Get(
+		context.TODO(), "antrea-controller", metav1.GetOptions{},
+	)
+	if err != nil {
+		return
+	}
+	runningVersion, found, err := unstructured.NestedString(controllerInfo.Object, "version")
+	if err != nil || !found {
+		return
+	}
+	runningMajorMinor := majorMinorVersion(runningVersion)
+	if runningMajorMinor == "" || runningMajorMinor == selectedMajorMinor {
+		return
+	}
+
+	fmt.Fprintf(cmd.ErrOrStderr(), "Warning: deploying Antrea Multi-cluster %s into a cluster running Antrea %s; major/minor versions differ, which may cause compatibility issues. Please use matching versions.\n", selectedVersion, runningVersion)
+}
+
 func deploy(cmd *cobra.Command, role string, version string, namespace string, filename string) error {
 	kubeconfig, err := raw.ResolveKubeconfig(cmd)
 	if err != nil {
@@ -191,6 +232,9 @@ func deploy(cmd *cobra.Command, role string, version string, namespace string, f
 			}
 
 			content := string(b)
+			if version != "latest" {
+				warnIfVersionMismatch(cmd, apiGroupResources, dynamicClient, version)
+			}
 			if role == leaderRole && strings.Contains(manifest, "namespaced") && namespace != common.DefaultLeaderNamespace {
 				content = strings.ReplaceAll(content, common.DefaultLeaderNamespace, namespace)
 			}
