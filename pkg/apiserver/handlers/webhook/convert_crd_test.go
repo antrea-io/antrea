@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -66,6 +67,7 @@ func TestHandleCRDConversion(t *testing.T) {
 		contentType        string
 		requestBody        interface{}
 		expectedStatusCode int
+		expectedBody       string
 	}{
 		{
 			name:               "invalid content type",
@@ -83,11 +85,28 @@ func TestHandleCRDConversion(t *testing.T) {
 			expectedStatusCode: http.StatusBadRequest,
 			requestBody:        unsupportedGVKTestData,
 		},
+		// The handler reports conversion failures with a 200 status code, so the success
+		// cases also check the conversion result.
 		{
 			name:               "conversion successful",
 			contentType:        contentTypeJson,
 			expectedStatusCode: http.StatusOK,
 			requestBody:        newTestConversionReview(rawData),
+			expectedBody:       `"status":"Success"`,
+		},
+		{
+			name:               "large object within limit",
+			contentType:        contentTypeJson,
+			expectedStatusCode: http.StatusOK,
+			requestBody:        newTestConversionReview(newLargeTestObject(3 * 1024 * 1024)),
+			expectedBody:       `"status":"Success"`,
+		},
+		{
+			name:               "request body too large",
+			contentType:        contentTypeJson,
+			expectedStatusCode: http.StatusBadRequest,
+			requestBody:        newTestConversionReview(newLargeTestObject(maxConversionRequestBodySize)),
+			expectedBody:       "failed to read request body",
 		},
 	}
 
@@ -100,6 +119,9 @@ func TestHandleCRDConversion(t *testing.T) {
 			request.Header.Add("content-Type", tt.contentType)
 			fn(resp, request)
 			assert.Equal(t, tt.expectedStatusCode, resp.Code)
+			if tt.expectedBody != "" {
+				assert.Contains(t, resp.Body.String(), tt.expectedBody)
+			}
 		})
 	}
 }
@@ -221,4 +243,10 @@ func newTestConversionReview(data []byte) *apiextensionsv1.ConversionReview {
 			},
 		},
 	}
+}
+
+// newLargeTestObject returns a valid object for testConvertFunc, padded with a field of
+// size bytes.
+func newLargeTestObject(size int) []byte {
+	return []byte(`{"kind":"kind","apiVersion":"apiVersion","data":"` + strings.Repeat("a", size) + `"}`)
 }
