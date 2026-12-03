@@ -26,7 +26,6 @@ import (
 	netdefclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	"github.com/ovn-kubernetes/libovsdb/client"
 	"k8s.io/apimachinery/pkg/api/meta"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
@@ -290,32 +289,13 @@ func (c *Controller) syncBridge() (syncErr error) {
 		staticConfig := c.secNetConfig != nil && len(c.secNetConfig.OVSBridges) > 0
 		// A transient list error must not tear down a working secondary bridge.
 		// Static configuration takes precedence and does not depend on the lister.
-		if !staticConfig && snap != nil && snap.AntreaNodeConfigListError != "" {
-			klog.ErrorS(errors.New(snap.AntreaNodeConfigListError),
-				"Skipping secondary bridge reconciliation due to AntreaNodeConfig list error")
+		if !staticConfig && snap != nil && !snap.Ready {
+			klog.InfoS("Skipping secondary bridge reconciliation because AntreaNodeConfig snapshot is not ready")
 			return nil
 		}
 		desired, configErr = effectiveSecondaryOVSBridgeFromSnapshot(snap, c.secNetConfig, c.primaryOVSBridgeName)
 		if !staticConfig {
-			c.statusMutex.Lock()
-			previous := c.secondaryNetworkStatus
-			var generation int64
-			var uid types.UID
-			if snap != nil && snap.AntreaNodeConfig != nil {
-				uid = snap.AntreaNodeConfig.UID
-				generation = snap.AntreaNodeConfig.Generation
-			}
-			var ready *metav1.Condition
-			if previous != nil {
-				ready = meta.FindStatusCondition(previous.Conditions, string(crdv1beta1.SecondaryNetworkConditionReady))
-			}
-			c.bridgeReconcileInProgress = previous == nil || previous.ConfigUID != uid ||
-				ready == nil || ready.ObservedGeneration != generation
-			inProgress := c.bridgeReconcileInProgress
-			c.statusMutex.Unlock()
-			if inProgress {
-				c.notifySecondaryNetworkStatusUpdate()
-			}
+			c.clearStaleSecondaryNetworkStatus(snap)
 		}
 	} else {
 		desired = ovsBridgeFromStatic(c.secNetConfig)
@@ -329,6 +309,27 @@ func (c *Controller) syncBridge() (syncErr error) {
 		return configErr
 	}
 	return c.reconcileBridge(desired)
+}
+
+// clearStaleSecondaryNetworkStatus clears the cached status when reconciling a
+// different AntreaNodeConfig UID or generation so an earlier Ready=True result
+// cannot be reused if that configuration is reselected mid-reconciliation.
+func (c *Controller) clearStaleSecondaryNetworkStatus(snap *antreanodeconfig.Snapshot) {
+	var uid types.UID
+	var generation int64
+	if snap != nil && snap.AntreaNodeConfig != nil {
+		uid = snap.AntreaNodeConfig.UID
+		generation = snap.AntreaNodeConfig.Generation
+	}
+	c.statusMutex.Lock()
+	defer c.statusMutex.Unlock()
+	if c.secondaryNetworkStatus == nil {
+		return
+	}
+	ready := meta.FindStatusCondition(c.secondaryNetworkStatus.Conditions, string(crdv1beta1.SecondaryNetworkConditionReady))
+	if c.secondaryNetworkStatus.ConfigUID != uid || ready == nil || ready.ObservedGeneration != generation {
+		c.secondaryNetworkStatus = nil
+	}
 }
 
 // initializeBridgeState initializes the current bridge state once after Agent

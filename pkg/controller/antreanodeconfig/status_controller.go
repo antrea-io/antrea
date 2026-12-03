@@ -17,6 +17,7 @@ package antreanodeconfig
 import (
 	"context"
 	"reflect"
+	"strings"
 	"sync/atomic"
 	"time"
 	"unicode/utf8"
@@ -114,7 +115,7 @@ func NewStatusController(client clientset.Interface, ancInformer crdinformers.An
 			if before.UID != after.UID || !reflect.DeepEqual(before.Labels, after.Labels) {
 				c.selectionVersion.Add(1)
 				c.enqueueAll()
-			} else if nodeReadiness(before) != nodeReadiness(after) {
+			} else if nodeReadiness(before) != nodeReadiness(after) || isUnsupportedNode(before) != isUnsupportedNode(after) {
 				c.enqueueNode(after)
 			}
 		},
@@ -157,6 +158,11 @@ func nodeReadiness(node *corev1.Node) corev1.ConditionStatus {
 		}
 	}
 	return corev1.ConditionUnknown
+}
+
+func isUnsupportedNode(node *corev1.Node) bool {
+	return node.Labels[corev1.LabelOSStable] == "windows" ||
+		strings.EqualFold(node.Status.NodeInfo.OperatingSystem, "windows")
 }
 
 func (c *StatusController) enqueueAll() {
@@ -263,7 +269,7 @@ func (c *StatusController) syncStatus(ctx context.Context, name string) error {
 	agentInfos := make(map[string]*crdv1beta1.AntreaAgentInfo)
 	for _, node := range nodes {
 		selected := c.selected[node.UID]
-		if selected == nil || selected.UID != cfg.UID {
+		if selected == nil || selected.UID != cfg.UID || isUnsupportedNode(node) {
 			continue
 		}
 		info, err := c.infoLister.Get(node.Name)
@@ -337,6 +343,8 @@ func calculateStatus(cfg *crdv1alpha1.AntreaNodeConfig, selectedConfigs map[type
 		aggregate.Message = "Configuration has been realized on all selected Nodes"
 	} else if aggregate.Reason == "FeaturesNotReady" {
 		aggregate.Message = "Some features are not ready; check feature conditions in the selected Nodes' AntreaAgentInfo resources"
+	} else if aggregate.Reason == "UnsupportedNode" {
+		aggregate.Message = "AntreaNodeConfig is not supported on Windows Nodes"
 	}
 	if previous := meta.FindStatusCondition(cfg.Status.Conditions, aggregate.Type); previous != nil {
 		status.Conditions = append(status.Conditions, *previous)
@@ -347,6 +355,9 @@ func calculateStatus(cfg *crdv1alpha1.AntreaNodeConfig, selectedConfigs map[type
 
 func selectedNodeCondition(cfg *crdv1alpha1.AntreaNodeConfig, node *corev1.Node,
 	info *crdv1beta1.AntreaAgentInfo, now time.Time) metav1.Condition {
+	if isUnsupportedNode(node) {
+		return metav1.Condition{Status: metav1.ConditionFalse, Reason: "UnsupportedNode"}
+	}
 	condition := metav1.Condition{Status: metav1.ConditionUnknown,
 		Reason: "AgentUnavailable"}
 	if !freshReport(node, info, now) {

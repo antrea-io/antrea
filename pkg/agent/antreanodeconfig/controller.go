@@ -53,8 +53,8 @@ const (
 )
 
 // Controller watches AntreaNodeConfig and the local Node, builds snapshots of
-// the effective AntreaNodeConfig for this Node (plus list errors), and notifies
-// subscribers when that snapshot changes.
+// the effective AntreaNodeConfig for this Node, and notifies subscribers when
+// that snapshot changes.
 type Controller struct {
 	nodeName   string
 	ancLister  crdv1alpha1listers.AntreaNodeConfigLister
@@ -198,14 +198,19 @@ func (c *Controller) syncSnapshot() error {
 	}
 
 	all, listErr := c.ancLister.List(labels.Everything())
-	effective := antreaNodeConfigForSnapshot(node, all, listErr)
-	next := NewSnapshot(effective, listErr)
+	var effective *crdv1alpha1.AntreaNodeConfig
+	if listErr != nil {
+		klog.ErrorS(listErr, "Failed to list AntreaNodeConfigs")
+	} else if matched := nodeconfigutil.MatchingConfigs(node, all); len(matched) > 0 {
+		effective = matched[0]
+	}
+	next := NewSnapshot(effective, listErr == nil)
 
 	// Deep-copy before notify so subscriber mutations cannot corrupt lastNotified,
 	// which is reused for deduplication on the next reconciliation.
 	payload := next.DeepCopy()
 	if c.lastNotified != nil && reflect.DeepEqual(c.lastNotified, payload) {
-		return nil
+		return listErr
 	}
 
 	previous := c.currentSnapshot.Load()
@@ -220,7 +225,7 @@ func (c *Controller) syncSnapshot() error {
 	case c.snapshotUpdates <- struct{}{}:
 	default:
 	}
-	return nil
+	return listErr
 }
 
 func (c *Controller) onNodeAdd(obj interface{}) {
@@ -251,20 +256,4 @@ func (c *Controller) onNodeUpdate(oldObj, newObj interface{}) {
 	}
 	klog.V(2).InfoS("Local Node labels changed, recomputing AntreaNodeConfig snapshot")
 	c.enqueueSnapshot()
-}
-
-// antreaNodeConfigForSnapshot returns the oldest AntreaNodeConfig whose
-// nodeSelector matches the given Node's labels. It returns nil when the list
-// failed (so subscribers do not act on a partial cluster view), when node is
-// nil, when no config matches, or when every matching config has an invalid
-// nodeSelector.
-func antreaNodeConfigForSnapshot(node *corev1.Node, all []*crdv1alpha1.AntreaNodeConfig, listErr error) *crdv1alpha1.AntreaNodeConfig {
-	if listErr != nil {
-		return nil
-	}
-	matched := nodeconfigutil.MatchingConfigs(node, all)
-	if len(matched) == 0 {
-		return nil
-	}
-	return matched[0]
 }

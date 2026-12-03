@@ -23,74 +23,88 @@ import (
 	"antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 )
 
-func (monitor *agentMonitor) assembleAntreaNodeConfigStatus(snapshot *antreanodeconfig.Snapshot,
-	result *agenttypes.SecondaryNetworkStatus, previousReady *metav1.Condition, previous *v1beta1.AntreaNodeConfigStatus) {
+func (monitor *agentMonitor) assembleAntreaNodeConfigStatus(
+	ancSnapshot *antreanodeconfig.Snapshot,
+	secNetStatus *agenttypes.SecondaryNetworkStatus,
+	prevSecNetReady *metav1.Condition,
+	prevANCReady *metav1.Condition,
+) {
 	monitor.agentCRD.AntreaNodeConfig = nil
-	report := monitor.agentCRD.SecondaryNetwork
-	var ready *metav1.Condition
-	if report != nil {
-		ready = meta.FindStatusCondition(report.Conditions, "Ready")
-	}
-	available := snapshot != nil && snapshot.AntreaNodeConfigListError == ""
-	var target *v1beta1.AntreaNodeConfigStatus
-	var generation int64
-	if available && snapshot.AntreaNodeConfig != nil {
-		cfg := snapshot.AntreaNodeConfig
-		target = &v1beta1.AntreaNodeConfigStatus{Name: cfg.Name, UID: cfg.UID}
-		generation = cfg.Generation
+	updatedSecNetStatus := monitor.agentCRD.SecondaryNetwork
+	readyConditionType := string(v1beta1.SecondaryNetworkConditionReady)
+	var secNetReady *metav1.Condition
+	if updatedSecNetStatus != nil {
+		secNetReady = meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyConditionType)
 	}
 
-	// A public feature result with ANC source belongs to the common target. Its
-	// internal UID must match too: generations restart when an ANC is recreated.
-	// An idle pre-ANC Ready=True result (no configSource) also becomes Unknown
-	// while a newly selected ANC waits for its first reconciliation; non-ANC
-	// failures such as BridgeInUse, FeatureDisabled, or UnsupportedNode remain
-	// visible until replaced.
-	staleANCResult := report != nil && report.ConfigSource == v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig &&
-		(target == nil || result == nil || result.ConfigUID != target.UID || ready == nil ||
-			ready.ObservedGeneration != generation)
-	staleIdleResult := target != nil && report != nil && report.ConfigSource == "" &&
-		ready != nil && ready.Status == metav1.ConditionTrue
-	if staleANCResult || staleIdleResult {
-		condition := metav1.Condition{Type: "Ready", Status: metav1.ConditionUnknown,
-			Reason: "ConfigurationUnavailable", Message: "Waiting for reconciliation of the selected AntreaNodeConfig"}
-		if !available {
-			condition.Message = "AntreaNodeConfig snapshot is unavailable"
-		}
-		report.Conditions = nil
-		if previousReady != nil {
-			report.Conditions = []metav1.Condition{*previousReady}
-		}
-		meta.SetStatusCondition(&report.Conditions, condition)
-		report.CurrentBridge, report.DesiredBridge = "", ""
-		if target == nil {
-			report.ConfigSource = ""
-		}
-		ready = meta.FindStatusCondition(report.Conditions, "Ready")
+	ancSnapshotReady := ancSnapshot != nil && ancSnapshot.Ready
+	var updatedANCStatus *v1beta1.AntreaNodeConfigStatus
+	var ancGeneration int64
+	if ancSnapshotReady && ancSnapshot.AntreaNodeConfig != nil {
+		selectedANC := ancSnapshot.AntreaNodeConfig
+		updatedANCStatus = &v1beta1.AntreaNodeConfigStatus{Name: selectedANC.Name, UID: selectedANC.UID}
+		ancGeneration = selectedANC.Generation
 	}
-	if target == nil {
+
+	// When SecondaryNetwork reports status from an AntreaNodeConfig, verify it
+	// matches the currently selected AntreaNodeConfig UID and generation. Checking
+	// UID is required because generation restarts from 1 when an AntreaNodeConfig
+	// is deleted and recreated with the same name.
+	staleSecNetANCResult := updatedSecNetStatus != nil &&
+		updatedSecNetStatus.ConfigSource == v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig &&
+		(updatedANCStatus == nil || secNetStatus == nil || secNetStatus.ConfigUID != updatedANCStatus.UID ||
+			secNetReady == nil || secNetReady.ObservedGeneration != ancGeneration)
+	// When no static config or AntreaNodeConfig previously applied, ConfigSource is
+	// empty. If SecondaryNetwork still reports Ready=True with an empty ConfigSource
+	// after a new AntreaNodeConfig is selected, mark it Unknown until the new
+	// AntreaNodeConfig is reconciled. Failures from non-ANC states (such as
+	// BridgeInUse or FeatureDisabled) remain visible until replaced.
+	staleSecNetNoConfigResult := updatedANCStatus != nil && updatedSecNetStatus != nil &&
+		updatedSecNetStatus.ConfigSource == "" && secNetReady != nil && secNetReady.Status == metav1.ConditionTrue
+	if staleSecNetANCResult || staleSecNetNoConfigResult {
+		unknownCondition := metav1.Condition{
+			Type:    readyConditionType,
+			Status:  metav1.ConditionUnknown,
+			Reason:  "ConfigurationUnavailable",
+			Message: "Waiting for reconciliation of the selected AntreaNodeConfig",
+		}
+		if !ancSnapshotReady {
+			unknownCondition.Message = "AntreaNodeConfig snapshot is unavailable"
+		} else if updatedANCStatus == nil {
+			unknownCondition.Message = "Waiting for reconciliation after AntreaNodeConfig removal"
+		}
+		updatedSecNetStatus.Conditions = nil
+		if prevSecNetReady != nil {
+			updatedSecNetStatus.Conditions = []metav1.Condition{*prevSecNetReady}
+		}
+		meta.SetStatusCondition(&updatedSecNetStatus.Conditions, unknownCondition)
+		updatedSecNetStatus.CurrentBridge, updatedSecNetStatus.DesiredBridge = "", ""
+		if updatedANCStatus == nil {
+			updatedSecNetStatus.ConfigSource = ""
+		}
+		secNetReady = meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyConditionType)
+	}
+	if updatedANCStatus == nil {
 		return
 	}
 
-	contribution := metav1.Condition{Status: metav1.ConditionUnknown, ObservedGeneration: generation}
+	secNetContribution := metav1.Condition{Status: metav1.ConditionUnknown, ObservedGeneration: ancGeneration}
 	switch {
-	case report != nil && report.ConfigSource == v1beta1.SecondaryNetworkConfigSourceAgentConfig:
-		contribution.Status, contribution.Reason = metav1.ConditionFalse, "OverriddenByStaticConfig"
-	case ready != nil && ready.Status == metav1.ConditionFalse &&
-		(ready.Reason == "FeatureDisabled" || ready.Reason == "UnsupportedNode"):
-		contribution.Status = metav1.ConditionFalse
-	case report != nil && report.ConfigSource == v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig &&
-		result != nil && result.ConfigUID == target.UID && ready != nil && ready.ObservedGeneration == generation:
-		contribution = *ready
+	case updatedSecNetStatus != nil && updatedSecNetStatus.ConfigSource == v1beta1.SecondaryNetworkConfigSourceAgentConfig:
+		secNetContribution.Status, secNetContribution.Reason = metav1.ConditionFalse, "OverriddenByStaticConfig"
+	case secNetReady != nil && secNetReady.Status == metav1.ConditionFalse && secNetReady.Reason == "FeatureDisabled":
+		secNetContribution.Status = metav1.ConditionFalse
+	case updatedSecNetStatus != nil && updatedSecNetStatus.ConfigSource == v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig &&
+		secNetStatus != nil && secNetStatus.ConfigUID == updatedANCStatus.UID &&
+		secNetReady != nil && secNetReady.ObservedGeneration == ancGeneration:
+		secNetContribution = *secNetReady
 	}
-	condition := aggregateFeatureConditions(generation, contribution)
-	if previous != nil {
-		if ready := meta.FindStatusCondition(previous.Conditions, "Ready"); ready != nil {
-			target.Conditions = append(target.Conditions, *ready)
-		}
+	ancReadyCondition := aggregateFeatureConditions(ancGeneration, secNetContribution)
+	if prevANCReady != nil {
+		updatedANCStatus.Conditions = append(updatedANCStatus.Conditions, *prevANCReady)
 	}
-	meta.SetStatusCondition(&target.Conditions, condition)
-	monitor.agentCRD.AntreaNodeConfig = target
+	meta.SetStatusCondition(&updatedANCStatus.Conditions, ancReadyCondition)
+	monitor.agentCRD.AntreaNodeConfig = updatedANCStatus
 }
 
 func aggregateFeatureConditions(generation int64, features ...metav1.Condition) metav1.Condition {
@@ -108,11 +122,10 @@ func aggregateFeatureConditions(generation int64, features ...metav1.Condition) 
 		}
 		if feature.Status == metav1.ConditionFalse {
 			condition.Status = metav1.ConditionFalse
-			if feature.Reason == "OverriddenByStaticConfig" || condition.Reason != "OverriddenByStaticConfig" {
+			if feature.Reason == "OverriddenByStaticConfig" {
+				condition.Reason = feature.Reason
+			} else if condition.Reason != "OverriddenByStaticConfig" {
 				condition.Reason = "FeaturesNotReady"
-				if feature.Reason == "OverriddenByStaticConfig" {
-					condition.Reason = feature.Reason
-				}
 			}
 		}
 	}

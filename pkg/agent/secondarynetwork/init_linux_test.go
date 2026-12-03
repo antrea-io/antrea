@@ -1473,7 +1473,7 @@ func TestSyncBridgeSkipsReconciliationOnANCListErrorWithoutStaticConfig(t *testi
 		podController:          &fakePodController{},
 		queue:                  queue,
 	}
-	c.latestANCSnapshot.Store(antreanodeconfig.NewSnapshot(nil, errors.New("informer list failed")))
+	c.latestANCSnapshot.Store(antreanodeconfig.NewSnapshot(nil, false))
 
 	require.NoError(t, c.syncBridge())
 	assert.Zero(t, findCalls)
@@ -1512,7 +1512,7 @@ func TestSyncBridgeReconcilesStaticBridgeOnANCListError(t *testing.T) {
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Millisecond, time.Millisecond))
 	t.Cleanup(queue.ShutDown)
 	c.queue = queue
-	c.latestANCSnapshot.Store(antreanodeconfig.NewSnapshot(nil, errors.New("informer list failed")))
+	c.latestANCSnapshot.Store(antreanodeconfig.NewSnapshot(nil, false))
 
 	require.NoError(t, c.syncBridge())
 	assert.True(t, c.bridgeStateInitDone)
@@ -1565,7 +1565,7 @@ func snapshotWithBridge(bridgeName string) *antreanodeconfig.Snapshot {
 				OVSBridges: []crdv1alpha1.OVSBridgeConfig{{BridgeName: bridgeName}},
 			},
 		},
-	}, nil)
+	}, true)
 }
 
 func newTestSecondaryNetworkController(prevCfg, desiredCfg *agenttypes.OVSBridgeConfig, podController podControllerInterface) *Controller {

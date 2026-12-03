@@ -42,10 +42,9 @@ type podControllerInterface interface {
 
 // Controller manages secondary network resources for a Node.
 type Controller struct {
-	statusMutex               sync.RWMutex
-	secondaryNetworkStatus    *agenttypes.SecondaryNetworkStatus
-	bridgeReconcileInProgress bool
-	statusUpdates             chan struct{}
+	statusMutex            sync.RWMutex
+	secondaryNetworkStatus *agenttypes.SecondaryNetworkStatus
+	statusUpdates          chan struct{}
 
 	ovsBridgeClient ovsconfig.OVSBridgeClient           //nolint:unused // Used by Linux-only secondary bridge reconciliation.
 	secNetConfig    *agentconfig.SecondaryNetworkConfig //nolint:unused // Used by Linux-only secondary bridge reconciliation.

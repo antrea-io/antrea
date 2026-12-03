@@ -36,11 +36,11 @@ import (
 // When snap is nil, no desired bridge is returned. Invalid ANC configuration
 // returns an error so callers do not confuse it with a request to remove the bridge.
 //
-// Callers must check snap.AntreaNodeConfigListError before calling this function. When the list
-// failed, this function receives a nil AntreaNodeConfig (since the controller clears the ANC on
+// Callers must check snap.Ready before calling this function. When Ready is false,
+// this function receives a nil AntreaNodeConfig (since the controller clears the ANC on
 // errors to avoid acting on a partial view) and returns nil unless the static config provides a
 // bridge — which the caller may interpret as "delete the bridge." To prevent that, callers should
-// skip reconciliation when AntreaNodeConfigListError is non-empty and there is no static bridge.
+// skip reconciliation when !snap.Ready and there is no static bridge.
 func effectiveSecondaryOVSBridgeFromSnapshot(
 	snap *antreanodeconfig.Snapshot,
 	staticCfg *agentconfig.SecondaryNetworkConfig,

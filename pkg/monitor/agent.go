@@ -16,7 +16,6 @@ package monitor
 
 import (
 	"context"
-	"runtime"
 	"time"
 
 	"k8s.io/apimachinery/pkg/api/meta"
@@ -50,7 +49,7 @@ type SecondaryNetworkStatusProvider interface {
 	SecondaryNetworkStatusUpdates() <-chan struct{}
 }
 
-// AntreaNodeConfigSnapshotProvider exposes the current target independently of feature progress.
+// AntreaNodeConfigSnapshotProvider exposes the latest AntreaNodeConfig snapshot for this Node.
 type AntreaNodeConfigSnapshotProvider interface {
 	GetAntreaNodeConfigSnapshot() *antreanodeconfig.Snapshot
 	AntreaNodeConfigSnapshotUpdates() <-chan struct{}
@@ -79,53 +78,36 @@ func (monitor *agentMonitor) Run(stopCh <-chan struct{}) {
 	klog.Info("Starting Antrea Agent Monitor")
 	ctx := wait.ContextForChannel(stopCh)
 
-	var featureUpdates, targetUpdates <-chan struct{}
+	var secNetStatusUpdates, ancSnapshotUpdates <-chan struct{}
 	if monitor.secondaryNetworkStatusProvider != nil {
-		featureUpdates = monitor.secondaryNetworkStatusProvider.SecondaryNetworkStatusUpdates()
+		secNetStatusUpdates = monitor.secondaryNetworkStatusProvider.SecondaryNetworkStatusUpdates()
 	}
 	if monitor.antreaNodeConfigSnapshotProvider != nil {
-		targetUpdates = monitor.antreaNodeConfigSnapshotProvider.AntreaNodeConfigSnapshotUpdates()
+		ancSnapshotUpdates = monitor.antreaNodeConfigSnapshotProvider.AntreaNodeConfigSnapshotUpdates()
 	}
 	ticker := time.NewTicker(time.Minute)
 	defer ticker.Stop()
 	retryDelay := time.Second
 	retryTimer := time.NewTimer(time.Hour)
-	if !retryTimer.Stop() {
-		<-retryTimer.C
-	}
+	retryTimer.Stop()
+	defer retryTimer.Stop()
 	var retry <-chan time.Time
 	syncAndScheduleRetry := func() {
+		retryTimer.Stop()
 		if monitor.syncAgentCRD(ctx) {
 			retryDelay = time.Second
 			retry = nil
-			if !retryTimer.Stop() {
-				select {
-				case <-retryTimer.C:
-				default:
-				}
-			}
 			return
-		}
-		if !retryTimer.Stop() {
-			select {
-			case <-retryTimer.C:
-			default:
-			}
 		}
 		retryTimer.Reset(retryDelay)
 		retry = retryTimer.C
-		if retryDelay < time.Minute/2 {
-			retryDelay *= 2
-		} else {
-			retryDelay = time.Minute
-		}
+		retryDelay = min(retryDelay*2, time.Minute)
 	}
-	defer retryTimer.Stop()
 	syncAndScheduleRetry()
 	for {
 		select {
-		case <-featureUpdates:
-		case <-targetUpdates:
+		case <-secNetStatusUpdates:
+		case <-ancSnapshotUpdates:
 		case <-ticker.C:
 		case <-retry:
 			retry = nil
@@ -176,78 +158,88 @@ func (monitor *agentMonitor) getAgentCRD(ctx context.Context) (*v1beta1.AntreaAg
 // updateAgentCRD updates the monitoring CRD.
 func (monitor *agentMonitor) updateAgentCRD(ctx context.Context, partial bool) (*v1beta1.AntreaAgentInfo, error) {
 	readyCondition := string(v1beta1.SecondaryNetworkConditionReady)
-	var previousReady *metav1.Condition
-	if previous := monitor.agentCRD.SecondaryNetwork; previous != nil {
-		previousReady = meta.FindStatusCondition(previous.Conditions, readyCondition).DeepCopy()
+	var prevSecNetReady *metav1.Condition
+	if prevSecNet := monitor.agentCRD.SecondaryNetwork; prevSecNet != nil {
+		prevSecNetReady = meta.FindStatusCondition(prevSecNet.Conditions, readyCondition)
 	}
-	previousANC := monitor.agentCRD.AntreaNodeConfig.DeepCopy()
-	var snapshot *antreanodeconfig.Snapshot
+	var prevANCReady *metav1.Condition
+	if prevANC := monitor.agentCRD.AntreaNodeConfig; prevANC != nil {
+		prevANCReady = meta.FindStatusCondition(prevANC.Conditions, "Ready")
+	}
+	var ancSnapshot *antreanodeconfig.Snapshot
 	if monitor.antreaNodeConfigSnapshotProvider != nil {
-		snapshot = monitor.antreaNodeConfigSnapshotProvider.GetAntreaNodeConfigSnapshot()
+		ancSnapshot = monitor.antreaNodeConfigSnapshotProvider.GetAntreaNodeConfigSnapshot()
+	}
+	var secNetStatus *agenttypes.SecondaryNetworkStatus
+	if monitor.secondaryNetworkStatusProvider != nil {
+		secNetStatus = monitor.secondaryNetworkStatusProvider.GetSecondaryNetworkStatus().DeepCopy()
 	}
 	monitor.querier.GetAgentInfo(monitor.agentCRD, partial)
-	monitor.agentCRD.SecondaryNetwork = nil
-	var featureResult *agenttypes.SecondaryNetworkStatus
-	if monitor.secondaryNetworkStatusProvider != nil {
-		featureResult = monitor.secondaryNetworkStatusProvider.GetSecondaryNetworkStatus().DeepCopy()
-		if featureResult != nil {
-			monitor.agentCRD.SecondaryNetwork = featureResult.SecondaryNetworkStatus
-		}
+
+	hasSelectedANC := ancSnapshot != nil && ancSnapshot.Ready && ancSnapshot.AntreaNodeConfig != nil
+	var updatedSecNetStatus *v1beta1.SecondaryNetworkStatus
+	if secNetStatus != nil {
+		updatedSecNetStatus = secNetStatus.SecondaryNetworkStatus
 	}
-	report := monitor.agentCRD.SecondaryNetwork
-	var fallback *metav1.Condition
+	var fallbackCondition *metav1.Condition
 	if monitor.querier.GetNodeConfig().Type == config.K8sNode {
-		switch {
-		case runtime.GOOS == "windows":
-			fallback = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionFalse,
-				Reason: "UnsupportedNode", Message: "Secondary network configuration is not supported on Windows Nodes"}
-		case monitor.secondaryNetworkStatusProvider == nil:
-			fallback = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionFalse,
-				Reason: "FeatureDisabled", Message: "SecondaryNetwork is disabled on this Agent"}
-		case report == nil || meta.FindStatusCondition(report.Conditions, readyCondition) == nil:
-			fallback = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionUnknown,
-				Reason: "ConfigurationUnavailable", Message: "Agent configuration reconciliation is not available"}
+		if !hasSelectedANC {
+			// Without a selected AntreaNodeConfig, omit SecondaryNetwork status when
+			// the feature is disabled or when no valid status exists.
+			if monitor.secondaryNetworkStatusProvider == nil ||
+				updatedSecNetStatus == nil || meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyCondition) == nil {
+				updatedSecNetStatus = nil
+			}
+		} else {
+			switch {
+			case monitor.secondaryNetworkStatusProvider == nil:
+				fallbackCondition = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionFalse,
+					Reason: "FeatureDisabled", Message: "SecondaryNetwork is disabled on this Agent"}
+			case updatedSecNetStatus == nil || meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyCondition) == nil:
+				fallbackCondition = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionUnknown,
+					Reason: "ConfigurationUnavailable", Message: "Agent configuration reconciliation is not available"}
+			}
 		}
-		if fallback != nil {
-			// Unavailable feature data must not inherit a previous Ready or revision.
-			// Disabled and unsupported reports also carry no selected configuration.
-			if report == nil || fallback.Reason != "ConfigurationUnavailable" {
-				report = &v1beta1.SecondaryNetworkStatus{}
+		if fallbackCondition != nil {
+			// Unavailable status must not inherit a previous Ready condition or bridge state.
+			// Disabled reports also carry no ConfigSource.
+			if updatedSecNetStatus == nil || fallbackCondition.Reason != "ConfigurationUnavailable" {
+				updatedSecNetStatus = &v1beta1.SecondaryNetworkStatus{}
 			}
-			report.CurrentBridge, report.DesiredBridge = "", ""
-			report.Conditions = nil
-			if previousReady != nil {
-				report.Conditions = append(report.Conditions, *previousReady)
+			updatedSecNetStatus.CurrentBridge, updatedSecNetStatus.DesiredBridge = "", ""
+			updatedSecNetStatus.Conditions = nil
+			if prevSecNetReady != nil {
+				updatedSecNetStatus.Conditions = append(updatedSecNetStatus.Conditions, *prevSecNetReady)
 			}
-			meta.SetStatusCondition(&report.Conditions, *fallback)
+			meta.SetStatusCondition(&updatedSecNetStatus.Conditions, *fallbackCondition)
 		}
 	}
-	if report != nil && fallback == nil {
-		if ready := meta.FindStatusCondition(report.Conditions, readyCondition); ready != nil {
+	if updatedSecNetStatus != nil && fallbackCondition == nil {
+		if ready := meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyCondition); ready != nil {
 			// Align Ready transition time with the previously published AgentInfo so
 			// status transitions (such as Unknown -> True while a new ANC generation
 			// reconciles) advance monotonically and Agent restarts preserve unchanged
 			// transition times.
 			updated := *ready
-			if previousReady != nil && previousReady.Status != updated.Status &&
-				!updated.LastTransitionTime.After(previousReady.LastTransitionTime.Time) {
+			if prevSecNetReady != nil && prevSecNetReady.Status != updated.Status &&
+				!updated.LastTransitionTime.After(prevSecNetReady.LastTransitionTime.Time) {
 				updated.LastTransitionTime = metav1.Time{}
 			}
 			var conditions []metav1.Condition
-			if previousReady != nil {
-				conditions = append(conditions, *previousReady)
+			if prevSecNetReady != nil {
+				conditions = append(conditions, *prevSecNetReady)
 			}
-			for _, cond := range report.Conditions {
+			for _, cond := range updatedSecNetStatus.Conditions {
 				if cond.Type != readyCondition {
 					conditions = append(conditions, cond)
 				}
 			}
 			meta.SetStatusCondition(&conditions, updated)
-			report.Conditions = conditions
+			updatedSecNetStatus.Conditions = conditions
 		}
 	}
-	monitor.agentCRD.SecondaryNetwork = report
-	monitor.assembleAntreaNodeConfigStatus(snapshot, featureResult, previousReady, previousANC)
+	monitor.agentCRD.SecondaryNetwork = updatedSecNetStatus
+	monitor.assembleAntreaNodeConfigStatus(ancSnapshot, secNetStatus, prevSecNetReady, prevANCReady)
 	monitor.agentCRD.APICABundle = monitor.apiCertData
 	klog.V(2).InfoS("Updating agent monitoring CRD", "name", klog.KObj(monitor.agentCRD), "partial", partial)
 	return monitor.client.CrdV1beta1().AntreaAgentInfos().Update(ctx, monitor.agentCRD, metav1.UpdateOptions{})

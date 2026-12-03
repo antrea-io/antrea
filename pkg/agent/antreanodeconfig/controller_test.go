@@ -352,7 +352,7 @@ func TestRecomputeNotifyFailureSkipsLastNotifiedUpdate(t *testing.T) {
 	rec.fail = false
 	require.NoError(t, env.C.syncSnapshot())
 	require.NotNil(t, env.C.lastNotified)
-	assert.Empty(t, env.C.lastNotified.AntreaNodeConfigListError)
+	assert.True(t, env.C.lastNotified.Ready)
 }
 
 func TestControllerRunPublishesInitialSnapshot(t *testing.T) {
@@ -384,8 +384,8 @@ func TestPublishedSnapshotIsIndependentAndNotifiesAfterSelection(t *testing.T) {
 		t.Fatal("Accepted initial snapshot must notify the monitor")
 	}
 	copy := env.C.GetAntreaNodeConfigSnapshot()
-	copy.AntreaNodeConfigListError = "caller mutation"
-	assert.Empty(t, env.C.GetAntreaNodeConfigSnapshot().AntreaNodeConfigListError)
+	copy.Ready = false
+	assert.True(t, env.C.GetAntreaNodeConfigSnapshot().Ready)
 	require.NoError(t, env.C.syncSnapshot())
 	select {
 	case <-env.C.AntreaNodeConfigSnapshotUpdates():

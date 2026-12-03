@@ -18,7 +18,6 @@
 package secondarynetwork
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -82,24 +81,24 @@ func TestEffectiveSecondaryOVSBridge(t *testing.T) {
 	}{
 		{
 			name:      "empty static config and no ANC in snapshot",
-			snapshot:  antreanodeconfig.NewSnapshot(nil, nil),
+			snapshot:  antreanodeconfig.NewSnapshot(nil, true),
 			staticCfg: emptyCfg,
 		},
 		{
 			name:       "no ANC in snapshot falls back to static config",
-			snapshot:   antreanodeconfig.NewSnapshot(nil, nil),
+			snapshot:   antreanodeconfig.NewSnapshot(nil, true),
 			staticCfg:  staticCfg,
 			wantBridge: wantStaticBridge,
 		},
 		{
 			name:       "matching ANC ignored when static config is present",
-			snapshot:   antreanodeconfig.NewSnapshot(ancMatchingWithBridge, nil),
+			snapshot:   antreanodeconfig.NewSnapshot(ancMatchingWithBridge, true),
 			staticCfg:  staticCfg,
 			wantBridge: wantStaticBridge, // Static config now takes precedence
 		},
 		{
 			name:      "matching ANC is used when static config is empty",
-			snapshot:  antreanodeconfig.NewSnapshot(ancMatchingWithBridge, nil),
+			snapshot:  antreanodeconfig.NewSnapshot(ancMatchingWithBridge, true),
 			staticCfg: emptyCfg,
 			wantBridge: &agenttypes.OVSBridgeConfig{
 				BridgeName: "br-anc",
@@ -109,20 +108,20 @@ func TestEffectiveSecondaryOVSBridge(t *testing.T) {
 			},
 		},
 		{
-			name:       "list error falls back to static config",
-			snapshot:   antreanodeconfig.NewSnapshot(nil, errors.New("informer list failed")),
+			name:       "unready snapshot falls back to static config",
+			snapshot:   antreanodeconfig.NewSnapshot(nil, false),
 			staticCfg:  staticCfg,
 			wantBridge: wantStaticBridge,
 		},
 		{
 			name:      "ANC without SecondaryNetwork is ignored",
-			snapshot:  antreanodeconfig.NewSnapshot(ancNoSecondaryNetwork, nil),
+			snapshot:  antreanodeconfig.NewSnapshot(ancNoSecondaryNetwork, true),
 			staticCfg: emptyCfg,
 		},
 		{
 			name:      "ANC bridge conflicting with primary OVS bridge is rejected",
 			wantError: "conflicts with primary OVS bridge",
-			snapshot:  antreanodeconfig.NewSnapshot(ancConflictingBridge, nil),
+			snapshot:  antreanodeconfig.NewSnapshot(ancConflictingBridge, true),
 			staticCfg: emptyCfg,
 		},
 	}

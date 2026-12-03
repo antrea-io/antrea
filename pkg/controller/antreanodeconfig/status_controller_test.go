@@ -122,6 +122,14 @@ func TestCalculateStatus(t *testing.T) {
 			info.AntreaNodeConfig.Conditions[0].Status = metav1.ConditionFalse
 			info.AntreaNodeConfig.Conditions[0].Reason = "OverriddenByStaticConfig"
 		}, wantStatus: metav1.ConditionFalse, wantReason: "OverriddenByStaticConfig"},
+		{name: "windows node by label", change: func(_ *crdv1alpha1.AntreaNodeConfig, n *corev1.Node, info *crdv1beta1.AntreaAgentInfo) {
+			n.Labels[corev1.LabelOSStable] = "windows"
+			info.AntreaNodeConfig = nil
+		}, wantStatus: metav1.ConditionFalse, wantReason: "UnsupportedNode", wantMessage: "AntreaNodeConfig is not supported on Windows Nodes"},
+		{name: "windows node by nodeInfo", change: func(_ *crdv1alpha1.AntreaNodeConfig, n *corev1.Node, info *crdv1beta1.AntreaAgentInfo) {
+			n.Status.NodeInfo.OperatingSystem = "windows"
+			info.AntreaNodeConfig = nil
+		}, wantStatus: metav1.ConditionFalse, wantReason: "UnsupportedNode", wantMessage: "AntreaNodeConfig is not supported on Windows Nodes"},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			cfg, node, report := statusFixture(now)
@@ -556,6 +564,11 @@ func TestNodeEventsInvalidateCurrentMembership(t *testing.T) {
 	require.NoError(t, err)
 	assertQueued(t, c, []string{cfg.Name})
 	assert.Equal(t, version, c.selectionVersion.Load(), "Node readiness must not invalidate selection")
+	node.Status.NodeInfo.OperatingSystem = "windows"
+	_, err = coreClient.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	assertQueued(t, c, []string{cfg.Name})
+	assert.Equal(t, version, c.selectionVersion.Load(), "Node OS update must not invalidate selection")
 	node.Labels["pool"] = "other"
 	_, err = coreClient.CoreV1().Nodes().Update(context.Background(), node, metav1.UpdateOptions{})
 	require.NoError(t, err)
@@ -565,4 +578,43 @@ func TestNodeEventsInvalidateCurrentMembership(t *testing.T) {
 	require.NoError(t, coreClient.CoreV1().Nodes().Delete(context.Background(), node.Name, metav1.DeleteOptions{}))
 	assertQueued(t, c, []string{cfg.Name, other.Name})
 	assert.Greater(t, c.selectionVersion.Load(), version)
+}
+
+func TestCalculateStatusMixedPlatformNodes(t *testing.T) {
+	now := time.Now()
+	cfg, linuxNode, report := statusFixture(now)
+	linuxNode.Name, linuxNode.UID = "linux-node", "linux-uid"
+	linuxNode.Labels[corev1.LabelOSStable] = "linux"
+
+	winNode := linuxNode.DeepCopy()
+	winNode.Name, winNode.UID = "windows-node", "windows-uid"
+	winNode.Labels = map[string]string{"pool": "one", corev1.LabelOSStable: "windows"}
+	winInfo := statusInfo(winNode, report)
+	winInfo.AntreaNodeConfig = nil
+
+	nodes := []*corev1.Node{linuxNode, winNode}
+	selected := nodeconfigutil.SelectConfigs(nodes, []*crdv1alpha1.AntreaNodeConfig{cfg})
+
+	// Healthy Linux Node realized + healthy Windows Node without ANC report.
+	infos := map[string]*crdv1beta1.AntreaAgentInfo{
+		linuxNode.Name: statusInfo(linuxNode, report),
+		winNode.Name:   winInfo,
+	}
+	status := calculateStatus(cfg, selected, nodes, infos, now)
+	assert.Equal(t, int32(2), status.DesiredNodes)
+	assert.Equal(t, int32(1), status.RealizedNodes)
+	ready := meta.FindStatusCondition(status.Conditions, readyConditionType)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, "UnsupportedNode", ready.Reason)
+	assert.Equal(t, "AntreaNodeConfig is not supported on Windows Nodes", ready.Message)
+
+	// Missing Linux report (Unknown) + Windows Node (False) -> False/UnsupportedNode wins.
+	status = calculateStatus(cfg, selected, nodes, map[string]*crdv1beta1.AntreaAgentInfo{winNode.Name: winInfo}, now)
+	assert.Equal(t, int32(2), status.DesiredNodes)
+	assert.Zero(t, status.RealizedNodes)
+	ready = meta.FindStatusCondition(status.Conditions, readyConditionType)
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionFalse, ready.Status)
+	assert.Equal(t, "UnsupportedNode", ready.Reason)
 }

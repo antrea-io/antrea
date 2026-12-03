@@ -70,7 +70,7 @@ func statusSnapshot(uid types.UID) *antreanodeconfig.Snapshot {
 				OVSBridges: []crdv1alpha1.OVSBridgeConfig{{BridgeName: brNew}},
 			},
 		},
-	}, nil)
+	}, true)
 }
 
 func TestReconcileDoesNotWaitForStatusPublication(t *testing.T) {
@@ -154,11 +154,6 @@ func TestReselectedConfigurationWaitsForBridgeReconciliation(t *testing.T) {
 	case <-createBStarted:
 	case <-time.After(time.Second):
 		t.Fatal("bridge B creation did not start after deleting bridge A")
-	}
-	select {
-	case <-c.SecondaryNetworkStatusUpdates():
-	default:
-		t.Error("bridge B reconciliation did not signal the change in status availability")
 	}
 
 	c.latestANCSnapshot.Store(snapA.DeepCopy())

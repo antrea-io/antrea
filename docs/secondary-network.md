@@ -244,7 +244,9 @@ is `Unknown` with reason `WaitingForFeatureResults`, even if an earlier version 
 A current feature failure produces common `Ready=False` with reason `FeaturesNotReady`.
 The Agent updates the target and its feature results together in one AgentInfo report.
 No matching ANC means the common `antreaNodeConfig` field is omitted, while feature
-status can still report static configuration or bridge cleanup.
+status can still report static configuration or bridge cleanup. When no secondary
+network configuration or bridge cleanup applies to a Node, `secondaryNetwork` is omitted
+as well.
 
 The reporting Node incarnation is identified by `nodeRef.uid`. The Controller checks the
 existing `AgentHealthy` Condition's `lastHeartbeatTime` to determine report freshness;
@@ -368,9 +370,10 @@ health checks and do not detect changes made directly to a reconciled bridge.
 After restart, the Agent publishes its new reconciliation result rather than refreshing
 the previous Agent's readiness.
 
-Feature readiness is explicit. Windows Agents report `Ready=False` with reason
-`UnsupportedNode`. AntreaNodeConfig and SecondaryNetwork are unsupported on Windows, and
-enabling either feature causes Agent startup to fail. On Linux, disabled SecondaryNetwork reports
+Feature readiness is explicit. AntreaNodeConfig and SecondaryNetwork are unsupported on Windows:
+enabling either feature causes Agent startup to fail, and Windows Agents omit `antreaNodeConfig`
+and `secondaryNetwork` from `AntreaAgentInfo`. If an ANC selects a Windows Node, the Controller
+reports `Ready=False` with reason `UnsupportedNode`. On Linux, disabled SecondaryNetwork reports
 `Ready=False` with reason `FeatureDisabled`. An initializing feature reports `Ready=Unknown`
 with reason `ConfigurationUnavailable`. A missing `secondaryNetwork` object or missing
 `Ready` Condition is also unavailable, not disabled.

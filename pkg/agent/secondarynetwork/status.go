@@ -25,14 +25,11 @@ import (
 	crdv1beta1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 )
 
-// GetSecondaryNetworkStatus returns an independent copy of the latest reconciliation result.
-// It returns nil while reconciliation for a different AntreaNodeConfig UID or generation is in progress.
+// GetSecondaryNetworkStatus returns an independent copy of the latest reconciliation result,
+// or nil when no applicable secondary network status is available.
 func (c *Controller) GetSecondaryNetworkStatus() *agenttypes.SecondaryNetworkStatus {
 	c.statusMutex.RLock()
 	defer c.statusMutex.RUnlock()
-	if c.bridgeReconcileInProgress {
-		return nil
-	}
 	return c.secondaryNetworkStatus.DeepCopy()
 }
 
@@ -49,12 +46,22 @@ func (c *Controller) notifySecondaryNetworkStatusUpdate() {
 }
 
 func (c *Controller) updateSecondaryNetworkStatus(snap *antreanodeconfig.Snapshot, desired *agenttypes.OVSBridgeConfig, err error) {
+	staticConfig := c.secNetConfig != nil && len(c.secNetConfig.OVSBridges) > 0
+	ancSnapshotReady := !c.dynamicBridgeReconcile || (snap != nil && snap.Ready)
+	hasSelectedANC := snap != nil && snap.Ready && snap.AntreaNodeConfig != nil
+	if !staticConfig && ancSnapshotReady && !hasSelectedANC && desired == nil && c.ovsBridgeClient == nil && err == nil {
+		c.statusMutex.Lock()
+		c.secondaryNetworkStatus = nil
+		c.statusMutex.Unlock()
+		c.notifySecondaryNetworkStatusUpdate()
+		return
+	}
+
 	report := &agenttypes.SecondaryNetworkStatus{SecondaryNetworkStatus: &crdv1beta1.SecondaryNetworkStatus{}}
 	var generation int64
-	staticConfig := c.secNetConfig != nil && len(c.secNetConfig.OVSBridges) > 0
 	if staticConfig {
 		report.ConfigSource = crdv1beta1.SecondaryNetworkConfigSourceAgentConfig
-	} else if snap != nil && snap.AntreaNodeConfig != nil {
+	} else if hasSelectedANC {
 		cfg := snap.AntreaNodeConfig
 		report.ConfigSource = crdv1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig
 		report.ConfigUID = cfg.UID
@@ -70,14 +77,11 @@ func (c *Controller) updateSecondaryNetworkStatus(snap *antreanodeconfig.Snapsho
 	condition := metav1.Condition{Type: readyCondition, Status: metav1.ConditionTrue,
 		ObservedGeneration: generation, Reason: "Reconciled",
 		Message: "Secondary network configuration has been realized"}
-	available := !c.dynamicBridgeReconcile || staticConfig || (snap != nil && snap.AntreaNodeConfigListError == "")
+	available := staticConfig || ancSnapshotReady
 	switch {
 	case !available:
 		condition.Status, condition.Reason = metav1.ConditionUnknown, "ConfigurationUnavailable"
 		condition.Message = "AntreaNodeConfig snapshot is unavailable"
-		if snap != nil {
-			condition.Message = snap.AntreaNodeConfigListError
-		}
 	case err != nil:
 		condition.Status, condition.Reason, condition.Message = metav1.ConditionFalse, "ReconcileFailed", err.Error()
 	}
@@ -93,7 +97,6 @@ func (c *Controller) updateSecondaryNetworkStatus(snap *antreanodeconfig.Snapsho
 	}
 	meta.SetStatusCondition(&report.Conditions, condition)
 	c.secondaryNetworkStatus = report
-	c.bridgeReconcileInProgress = false
 	c.statusMutex.Unlock()
 	c.notifySecondaryNetworkStatusUpdate()
 }
