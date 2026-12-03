@@ -1028,7 +1028,9 @@ func run(o *Options) error {
 	}()
 
 	klog.InfoS("Waiting for flow restoration to complete")
-	flowRestoreCompleteWait.Wait()
+	if err := flowRestoreCompleteWait.WaitUntil(stopCh); err != nil {
+		return err
+	}
 	if err := agentInitializer.FlowRestoreComplete(); err != nil {
 		return err
 	}

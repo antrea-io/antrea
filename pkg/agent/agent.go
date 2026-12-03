@@ -24,6 +24,7 @@ import (
 	"os"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ip"
@@ -153,9 +154,15 @@ type Initializer struct {
 	// Components that must not observe stale flows from a previous agent round
 	// should wait on this group before starting.
 	staleFlowsDeletedWait *utilwait.Group
-	stopCh                <-chan struct{}
-	nodeType              config.NodeType
-	externalNodeNamespace string
+	// flowRestoreCompleteCh is closed by FlowRestoreComplete after startup has installed the
+	// essential flows. The reconnection goroutine owns removing flow-restore-wait and waits for
+	// this signal before doing so.
+	flowRestoreCompleteCh    chan struct{}
+	flowRestoreCompleteOnce  sync.Once
+	flowRestoreWaitRemovedCh chan error
+	stopCh                   <-chan struct{}
+	nodeType                 config.NodeType
+	externalNodeNamespace    string
 }
 
 func NewInitializer(
@@ -203,6 +210,8 @@ func NewInitializer(
 		podNetworkWait:           podNetworkWait,
 		flowRestoreCompleteWait:  flowRestoreCompleteWait,
 		staleFlowsDeletedWait:    staleFlowsDeletedWait,
+		flowRestoreCompleteCh:    make(chan struct{}),
+		flowRestoreWaitRemovedCh: make(chan error, 1),
 		stopCh:                   stopCh,
 		nodeType:                 nodeType,
 		externalNodeNamespace:    externalNodeNamespace,
@@ -643,12 +652,16 @@ func (i *Initializer) initOpenFlowPipeline() error {
 // replay which keeps failing points to an OVS issue that needs fixing. The error logged on every
 // retry surfaces it.
 //
-// FlowRestoreComplete waits for the OVSDB connection, which the OVSDB client restores on its own,
-// so it only fails on other errors, e.g. a failed transaction. These are retried like the other
-// failed steps.
+// removeFlowRestoreWait waits for the OVSDB connection, which the OVSDB client restores on its
+// own, so it only fails on other errors, e.g. a failed transaction. These are retried like the
+// other failed steps.
 func (i *Initializer) restoreOVSOnReconnection(ofConnCh <-chan struct{}) {
+	startupFlowsPending := i.flowRestoreCompleteCh != nil
+	flowRestoreCompleteCh := i.flowRestoreCompleteCh
 	// Whether each step has yet to succeed since the last reconnection.
-	var replayPending, portConfigsPending, flowRestoreWaitPending bool
+	var replayPending, portConfigsPending bool
+	flowRestoreWaitPending := startupFlowsPending
+	flowRestoreWaitNotified := false
 	var retryCh <-chan time.Time
 	retryDelay := ovsRestoreInitialRetryDelay
 	for {
@@ -660,6 +673,11 @@ func (i *Initializer) restoreOVSOnReconnection(ofConnCh <-chan struct{}) {
 			klog.Info("Reconnected to OVS, restoring OVS state")
 			replayPending, portConfigsPending, flowRestoreWaitPending = true, true, true
 			retryDelay = ovsRestoreInitialRetryDelay
+		case _, ok := <-flowRestoreCompleteCh:
+			if !ok {
+				startupFlowsPending = false
+				flowRestoreCompleteCh = nil
+			}
 		case <-retryCh:
 			if !i.ofClient.IsConnected() {
 				// The steps would fail again, e.g. because ovs-vswitchd went away again.
@@ -697,13 +715,19 @@ func (i *Initializer) restoreOVSOnReconnection(ofConnCh <-chan struct{}) {
 		switch {
 		case !flowRestoreWaitPending:
 			// Already removed since the last reconnection.
+		case startupFlowsPending:
+			klog.Info("Keeping flow-restore-wait config, if set, until startup flows are installed")
 		case replayPending:
 			klog.Info("Keeping flow-restore-wait config, if set, until OF flows are replayed")
 		default:
-			if err := i.FlowRestoreComplete(); err != nil {
+			if err := i.removeFlowRestoreWait(); err != nil {
 				klog.ErrorS(err, "Failed to remove flow-restore-wait config, will retry", "retryDelay", retryDelay)
 			} else {
 				flowRestoreWaitPending = false
+				if i.flowRestoreWaitRemovedCh != nil && !flowRestoreWaitNotified {
+					i.flowRestoreWaitRemovedCh <- nil
+					flowRestoreWaitNotified = true
+				}
 			}
 		}
 
@@ -716,7 +740,22 @@ func (i *Initializer) restoreOVSOnReconnection(ofConnCh <-chan struct{}) {
 	}
 }
 
+// FlowRestoreComplete signals that startup has installed the essential flows and waits until
+// flow-restore-wait has been removed by the OVS restoration goroutine.
 func (i *Initializer) FlowRestoreComplete() error {
+	if i.flowRestoreCompleteCh == nil {
+		return nil
+	}
+	i.flowRestoreCompleteOnce.Do(func() { close(i.flowRestoreCompleteCh) })
+	select {
+	case err := <-i.flowRestoreWaitRemovedCh:
+		return err
+	case <-i.stopCh:
+		return nil
+	}
+}
+
+func (i *Initializer) removeFlowRestoreWait() error {
 	// Issue #1600: A rare case has been found that the "flow-restore-wait" config was still true even though the delete
 	// call below was considered success. At the moment we don't know if it's a race condition caused by "ovs-vsctl set
 	// --no-wait" or a problem with OVSDB golang lib or OVSDB itself. To work around it, we check if the config is true
