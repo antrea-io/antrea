@@ -15,10 +15,10 @@ require (
 	github.com/Microsoft/hcsshim v0.15.0
 	github.com/aws/aws-sdk-go-v2 v1.48.2
 	github.com/aws/aws-sdk-go-v2/config v1.33.23
-	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.30
-	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.5.14
-	github.com/aws/aws-sdk-go-v2/service/ec2 v1.350.2
-	github.com/aws/aws-sdk-go-v2/service/s3 v1.116.2
+	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.31
+	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.5.15
+	github.com/aws/aws-sdk-go-v2/service/ec2 v1.351.0
+	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.0
 	github.com/cenkalti/backoff/v4 v4.3.0
 	github.com/cheggaaa/pb/v3 v3.3.0
 	github.com/containernetworking/cni v1.3.0
