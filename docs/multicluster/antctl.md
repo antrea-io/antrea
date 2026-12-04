@@ -74,9 +74,24 @@ To see the usage examples of these commands, you may also run `antctl mc delete 
   all the Antrea Multi-cluster CRDs.
 
 ```bash
-antctl mc deploy leadercluster -n NAMESPACE [--antrea-version ANTREA_VERSION] [-f PATH_TO_MANIFEST]
-antctl mc deploy membercluster -n NAMESPACE [--antrea-version ANTREA_VERSION] [-f PATH_TO_MANIFEST]
+antctl mc deploy leadercluster -n NAMESPACE [--antrea-version ANTREA_VERSION] [--manifest-sha256 SHA256]
+antctl mc deploy membercluster -n NAMESPACE [--antrea-version ANTREA_VERSION] [--manifest-sha256 SHA256]
+antctl mc deploy leadercluster -n NAMESPACE -f PATH_TO_MANIFEST [--manifest-sha256 SHA256]
+antctl mc deploy membercluster -n NAMESPACE -f PATH_TO_MANIFEST [--manifest-sha256 SHA256]
 ```
+
+By default, antctl deploys its own release version using manifests embedded in the binary,
+without downloading them. Only antctl binaries published as release assets include these
+manifests. Binaries built from source and the antctl binaries in Antrea images require a local
+manifest or an explicit release version and checksum. To deploy another release, use that
+release's antctl binary, or specify its full version, such as `v2.8.0` or `2.8.0`, and a trusted
+`--manifest-sha256` as 64 hexadecimal characters, optionally prefixed with `sha256:`. You can
+copy the asset digest from the GitHub release page and reuse it for later deployments.
+The checksum is checked before Namespace changes or resource deployment.
+It also checks embedded manifests when supplied.
+You can instead download and review the manifest and use `--manifest-file` (`-f`), which ignores
+`--antrea-version`. With `-f`, the checksum is optional. Deploy development manifests with `-f`;
+floating versions such as `latest` and `main` are not accepted.
 
 To see the usage examples of these commands, you may also run `antctl mc deploy [subcommand] --help`.
 

@@ -267,7 +267,7 @@ antctl: antctl-release
 
 .PHONY: antctl-release
 antctl-release:
-	$(GO) build -o $(BINDIR)/$(ANTCTL_BINARY_NAME) $(GOFLAGS) -ldflags '$(LDFLAGS)' antrea.io/antrea/v2/cmd/antctl
+	$(GO) build -o $(BINDIR)/$(ANTCTL_BINARY_NAME) $(GOFLAGS) -tags '$(ANTCTL_BUILD_TAGS)' -ldflags '$(LDFLAGS)' antrea.io/antrea/v2/cmd/antctl
 
 .PHONY: check-copyright
 check-copyright: 

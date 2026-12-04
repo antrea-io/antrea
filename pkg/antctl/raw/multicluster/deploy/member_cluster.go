@@ -16,43 +16,41 @@ package deploy
 
 import (
 	"fmt"
-	"os"
 	"strings"
 
 	"github.com/spf13/cobra"
 )
 
 type memberClusterOptions struct {
-	namespace     string
-	antreaVersion string
-	filename      string
+	namespace      string
+	antreaVersion  string
+	manifestSHA256 string
+	filename       string
 }
 
 var memberClusterOpts *memberClusterOptions
 
 var memberClusterExamples = strings.Trim(`
-# Deploy Antrea Multi-cluster of the specified version into a Namespace
-  $ antctl mc deploy membercluster --antrea-version <ANTREA_VERSION> -n <NAMESPACE>
+# Deploy the Antrea Multi-cluster version embedded in antctl
+  $ antctl mc deploy membercluster -n <NAMESPACE>
+# Deploy another release using a trusted manifest checksum
+  $ antctl mc deploy membercluster --antrea-version <ANTREA_VERSION> --manifest-sha256 <SHA256> -n <NAMESPACE>
 # Deploy Antrea Multi-cluster using a pre-downloaded manifest
-  $ antctl mc deploy membercluster -f <PATH_TO_MANIFEST>
+  $ antctl mc deploy membercluster -n <NAMESPACE> -f <PATH_TO_MANIFEST>
 
 The following CRDs will be defined:
 - CRDs: ClusterSet, MemberClusterAnnounce, ResourceExport, ResourceImport, ServiceExport, ServiceImport
 `, "\n")
 
 func (o *memberClusterOptions) validateAndComplete() error {
-	if o.filename != "" {
-		if _, err := os.Stat(o.filename); err != nil {
-			return err
-		}
-	}
 	if o.namespace == "" {
-		return fmt.Errorf("Namespace must be specified")
+		return fmt.Errorf("namespace must be specified")
 	}
-	if o.antreaVersion == "" {
-		o.antreaVersion = "latest"
+	version, err := validateManifestOptions(o.antreaVersion, o.filename, o.manifestSHA256)
+	if err != nil {
+		return err
 	}
-
+	o.antreaVersion = version
 	return nil
 }
 
@@ -68,11 +66,15 @@ func NewMemberClusterCmd() *cobra.Command {
 	o := &memberClusterOptions{}
 	memberClusterOpts = o
 	command.Flags().StringVarP(&o.namespace, "namespace", "n", "", "Namespace to deploy Antrea Multi-cluster")
-	command.Flags().StringVarP(&o.antreaVersion, "antrea-version", "", "",
-		"version of Antrea Multi-cluster to deploy. If not specified, the latest version from Antrea main branch will be used. "+
-			"When manifest-file is not provided, the Antrea Multi-cluster deployment manifest of the specified version will be downloaded and applied; "+
-			"when manifest-file is provided, this option will be ignored")
+	command.Flags().StringVarP(&o.antreaVersion, "antrea-version", "", defaultManifestVersion(),
+		"Antrea Multi-cluster release version to deploy; defaults to antctl's own version when manifests are embedded, "+
+			"ignored when manifest-file is provided")
 	command.Flags().StringVarP(&o.filename, "manifest-file", "f", "", "path to the Antrea Multi-cluster deployment manifest file for member cluster")
+
+	command.Flags().StringVar(&o.manifestSHA256, "manifest-sha256", "",
+		"expected manifest SHA-256 as 64 hexadecimal characters with an optional sha256: prefix; "+
+			"required for downloaded manifests, "+
+			"also verifies embedded manifests and local files when provided")
 
 	return command
 }
@@ -82,5 +84,5 @@ func memberClusterRunE(cmd *cobra.Command, _ []string) error {
 		return err
 	}
 
-	return deploy(cmd, memberRole, memberClusterOpts.antreaVersion, memberClusterOpts.namespace, memberClusterOpts.filename)
+	return deploy(cmd, memberRole, memberClusterOpts.antreaVersion, memberClusterOpts.namespace, memberClusterOpts.filename, memberClusterOpts.manifestSHA256)
 }

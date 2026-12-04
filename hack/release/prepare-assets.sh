@@ -49,6 +49,19 @@ pushd $THIS_DIR/../.. > /dev/null
 mkdir -p "$1"
 OUTPUT_DIR=$(cd "$1" && pwd)
 
+MANIFEST_DIR="$PWD/pkg/antctl/raw/multicluster/deploy/manifests"
+rm -rf "$MANIFEST_DIR"
+export IMG_TAG=$VERSION
+export IMG_NAME=antrea/antrea-mc-controller
+cd multicluster
+./hack/generate-manifest.sh -g > "$OUTPUT_DIR"/antrea-multicluster-leader-global.yml
+./hack/generate-manifest.sh -r -n antrea-multicluster > "$OUTPUT_DIR"/antrea-multicluster-leader-namespaced.yml
+./hack/generate-manifest.sh -r -l antrea-multicluster > "$OUTPUT_DIR"/antrea-multicluster-leader.yml
+./hack/generate-manifest.sh -r -m > "$OUTPUT_DIR"/antrea-multicluster-member.yml
+cd -
+mkdir -p "$MANIFEST_DIR"
+cp "$OUTPUT_DIR"/antrea-multicluster-leader.yml "$OUTPUT_DIR"/antrea-multicluster-member.yml "$MANIFEST_DIR/"
+
 # Cgo should always be disabled for release assets.
 export CGO_ENABLED=0
 
@@ -66,7 +79,8 @@ for build in "${ANTREA_BUILDS[@]}"; do
     arch="${args[1]}"
     suffix="${args[2]}"
 
-    GOOS=$os GOARCH=$arch ANTCTL_BINARY_NAME="antctl-$suffix" BINDIR="$OUTPUT_DIR" make antctl-release
+    GOOS=$os GOARCH=$arch ANTCTL_BINARY_NAME="antctl-$suffix" BINDIR="$OUTPUT_DIR" \
+        make antctl-release ANTCTL_BUILD_TAGS=antctl_release
 done
 
 ANTREA_AGENT_BUILDS=(
@@ -87,8 +101,6 @@ done
 cp ./hack/externalnode/install-vm.sh "$OUTPUT_DIR/"
 cp ./hack/externalnode/install-vm.ps1 "$OUTPUT_DIR/"
 
-export IMG_TAG=$VERSION
-
 export AGENT_IMG_NAME=antrea/antrea-agent-ubuntu
 export CONTROLLER_IMG_NAME=antrea/antrea-controller-ubuntu
 ./hack/generate-standard-manifests.sh --mode release --out "$OUTPUT_DIR"
@@ -99,15 +111,6 @@ export IMG_NAME=antrea/antrea-windows
 
 export IMG_NAME=antrea/flow-aggregator
 ./hack/generate-manifest-flow-aggregator.sh --mode release > "$OUTPUT_DIR"/flow-aggregator.yml
-
-# Generate multicluster manifests
-export IMG_NAME=antrea/antrea-mc-controller
-cd multicluster
-./hack/generate-manifest.sh -g > "$OUTPUT_DIR"/antrea-multicluster-leader-global.yml
-./hack/generate-manifest.sh -r -n antrea-multicluster > "$OUTPUT_DIR"/antrea-multicluster-leader-namespaced.yml
-./hack/generate-manifest.sh -r -l antrea-multicluster > "$OUTPUT_DIR"/antrea-multicluster-leader.yml
-./hack/generate-manifest.sh -r -m > "$OUTPUT_DIR"/antrea-multicluster-member.yml
-cd -
 
 # Package the Antrea chart
 # We need to strip the leading "v" from the version string to ensure that we use
