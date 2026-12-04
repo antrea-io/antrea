@@ -38,9 +38,7 @@ import (
 var (
 	prepareHostInterfaceConnectionFn = util.PrepareHostInterfaceConnection
 	clearHostInterfaceRenameAliasFn  = util.ClearHostInterfaceRenameAlias
-)
 
-var (
 	// getInterfaceByName is meant to be overridden for testing.
 	getInterfaceByName = net.InterfaceByName
 

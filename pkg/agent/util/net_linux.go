@@ -539,6 +539,9 @@ func removeInterfaceAltName(name string, altName string) error {
 	if err != nil {
 		return err
 	}
+	if link.Attrs().Name != name {
+		return fmt.Errorf("interface lookup for %s resolved to alternate name of %s", name, link.Attrs().Name)
+	}
 	for _, existAltName := range link.Attrs().AltNames {
 		if existAltName == altName {
 			return netlinkUtil.LinkDelAltName(link, altName)

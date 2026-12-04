@@ -342,47 +342,44 @@ func prepareBridgePhysicalInterfaces(
 	if len(desired.PhysicalInterfaces) == 1 {
 		iface := desired.PhysicalInterfaces[0]
 		bridgedName := util.GenerateUplinkInterfaceName(iface.Name)
-		// Recover from a partially completed host-interface setup where the
-		// kernel interface was renamed but the OVS ports were never created.
-		if _, interfacePortExists := existingPorts[iface.Name]; !interfacePortExists {
-			if _, uplinkPortExists := existingPorts[bridgedName]; !uplinkPortExists {
-				originalExists, err := hostInterfaceExists(iface.Name)
-				if err != nil {
-					// An unexpected lookup error does not prove that the original
-					// interface is missing, so leave recovery to a later reconcile.
-				} else if !originalExists {
-					candidateExists, err := hostInterfaceExists(bridgedName)
-					if err != nil {
-						return nil, fmt.Errorf("failed to check candidate interface %s: %w", bridgedName, err)
-					}
-					if candidateExists {
-						marked, err := interfaceRenameMarkerFn(bridgedName)
-						if err != nil {
-							return nil, fmt.Errorf("failed to get alias of candidate interface %s: %w", bridgedName, err)
-						}
-						if marked {
-							klog.InfoS("Recovering stale renamed host interface",
-								"bridge", desired.BridgeName,
-								"interface", iface.Name,
-								"uplink", bridgedName,
-							)
-							if err := removeInterfaceAltNameFn(bridgedName, iface.Name); err != nil {
-								return nil, fmt.Errorf("failed to remove conflicting alternate name %s from %s: %w",
-									iface.Name, bridgedName, err)
-							}
-							if err := renameInterfaceFn(bridgedName, iface.Name); err != nil {
-								return nil, fmt.Errorf("failed to restore host interface %s from %s: %w",
-									iface.Name, bridgedName, err)
-							}
-						}
-					}
-				}
-			}
-		}
 		if _, exists := existingPorts[bridgedName]; exists {
 			return []agenttypes.PhysicalInterfaceConfig{
 				{Name: bridgedName, AllowedVLANs: iface.AllowedVLANs},
 			}, nil
+		}
+		// Recover from a partially completed host-interface setup where the
+		// kernel interface was renamed but the OVS ports were never created.
+		if _, interfacePortExists := existingPorts[iface.Name]; !interfacePortExists {
+			originalExists, err := hostInterfaceExists(iface.Name)
+			if err != nil {
+				klog.ErrorS(err, "Failed to check original interface before stale rename recovery", "interface", iface.Name)
+			} else if !originalExists {
+				candidateExists, err := hostInterfaceExists(bridgedName)
+				if err != nil {
+					return nil, fmt.Errorf("failed to check candidate interface %s: %w", bridgedName, err)
+				}
+				if candidateExists {
+					marked, err := interfaceRenameMarkerFn(bridgedName)
+					if err != nil {
+						return nil, fmt.Errorf("failed to get alias of candidate interface %s: %w", bridgedName, err)
+					}
+					if marked {
+						klog.InfoS("Recovering stale renamed host interface",
+							"bridge", desired.BridgeName,
+							"interface", iface.Name,
+							"uplink", bridgedName,
+						)
+						if err := removeInterfaceAltNameFn(bridgedName, iface.Name); err != nil {
+							return nil, fmt.Errorf("failed to remove conflicting alternate name %s from %s: %w",
+								iface.Name, bridgedName, err)
+						}
+						if err := renameInterfaceFn(bridgedName, iface.Name); err != nil {
+							return nil, fmt.Errorf("failed to restore host interface %s from %s: %w",
+								iface.Name, bridgedName, err)
+						}
+					}
+				}
+			}
 		}
 		// PrepareHostInterfaceConnection creates the internal host port before the
 		// physical uplink port is added to OVS. A failure between these operations

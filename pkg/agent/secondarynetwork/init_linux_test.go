@@ -183,7 +183,7 @@ func TestConnectPhyInterfacesToOVSBridge(t *testing.T) {
 			ctrl := mock.NewController(t)
 			mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 
-			mockInterfaceByName(t, nil, []string{nonExistingInterface})
+			mockInterfaceByName(t, []string{nonExistingInterface})
 			if tc.expectedCalls != nil {
 				tc.expectedCalls(mockOVSBridgeClient)
 			}
@@ -204,7 +204,7 @@ func TestConnectPhyInterfacesToOVSBridge(t *testing.T) {
 func TestUpdatePhysicalInterfacesRetriesRenameMarkerCleanup(t *testing.T) {
 	ctrl := mock.NewController(t)
 	bridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
-	mockInterfaceByName(t, nil, []string{nonExistingInterface})
+	mockInterfaceByName(t, []string{nonExistingInterface})
 	managedUplink := ovsconfig.OVSPortData{
 		UUID: "uplink-uuid", IFName: eth1, ExternalIDs: map[string]string{
 			interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink,
@@ -281,7 +281,7 @@ func TestUpdatePhysicalInterfacesContinuesWhenExistingUplinkIsMissing(t *testing
 	bridge.EXPECT().CreateUplinkPort(eth2, int32(0), map[string]string{
 		interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink,
 	}).Return("new-uplink-uuid", nil)
-	mockInterfaceByName(t, nil, []string{nonExistingInterface})
+	mockInterfaceByName(t, []string{nonExistingInterface})
 
 	linkNotFoundErr := netlink.LinkNotFoundError{}
 	var typedLinkNotFoundErr netlink.LinkNotFoundError
@@ -1219,16 +1219,13 @@ func TestReconcileBridge(t *testing.T) {
 			origClearAlias := clearHostInterfaceRenameAliasFn
 			clearHostInterfaceRenameAliasFn = func(string) error { return nil }
 			t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClearAlias })
-			origMarkerFn := interfaceRenameMarkerFn
-			interfaceRenameMarkerFn = func(string) (bool, error) { return false, nil }
-			t.Cleanup(func() { interfaceRenameMarkerFn = origMarkerFn })
 			ctrl := mock.NewController(t)
 			oldMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 			newMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 
 			var gotRenameFrom, gotRenameTo string
 			var gotRecoverySteps []string
-			mockInterfaceByName(t, nil, []string{nonExistingInterface})
+			mockInterfaceByName(t, []string{nonExistingInterface})
 			candidateLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: eth1 + "~"}}
 			candidateLinkWithOriginalAltName := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
 				Name: eth1 + "~", AltNames: []string{eth1},
@@ -1429,7 +1426,7 @@ func TestReconcileBridgeClearsStateBeforeCreatingReplacement(t *testing.T) {
 	ctrl := mock.NewController(t)
 	oldMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 	newMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
-	mockInterfaceByName(t, nil, []string{nonExistingInterface})
+	mockInterfaceByName(t, []string{nonExistingInterface})
 
 	createErr := errors.New("create failed")
 
@@ -1543,7 +1540,7 @@ func TestSyncBridgeRetriesDesiredBridgeCreation(t *testing.T) {
 func TestSyncBridgeDeletesDiscoveredBridgeWhenUndesired(t *testing.T) {
 	ctrl := mock.NewController(t)
 	bridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
-	mockInterfaceByName(t, nil, []string{nonExistingInterface})
+	mockInterfaceByName(t, []string{nonExistingInterface})
 	mockNewOVSBridgeByName(t, map[string]ovsconfig.OVSBridgeClient{brOld: bridgeClient})
 	mockStartupSecondaryBridge(t, brOld)
 
@@ -1645,7 +1642,7 @@ func TestSyncBridgeReconcilesDiscoveredManagedBridge(t *testing.T) {
 	ctrl := mock.NewController(t)
 	oldMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 
-	mockInterfaceByName(t, nil, []string{nonExistingInterface})
+	mockInterfaceByName(t, []string{nonExistingInterface})
 	mockNewOVSBridgeByName(t, map[string]ovsconfig.OVSBridgeClient{
 		brOld: oldMock,
 	})
@@ -1735,16 +1732,11 @@ func TestSyncBridgeReconcilesStaticBridgeOnANCListError(t *testing.T) {
 	assert.Equal(t, 1, findCalls)
 }
 
-func mockInterfaceByName(t *testing.T, existing []string, missing []string) {
+func mockInterfaceByName(t *testing.T, missing []string) {
 	t.Helper()
 
 	prevFunc := interfaceByNameFn
 	interfaceByNameFn = func(name string) (*net.Interface, error) {
-		for _, n := range existing {
-			if name == n {
-				return &net.Interface{Name: name}, nil
-			}
-		}
 		for _, n := range missing {
 			if name == n {
 				return nil, &net.OpError{

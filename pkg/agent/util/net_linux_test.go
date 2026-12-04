@@ -85,6 +85,18 @@ func TestClearHostInterfaceRenameAliasPreservesUnrelatedAlias(t *testing.T) {
 	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
 }
 
+func TestRemoveInterfaceAltNameDoesNotModifyLinkFoundByAlternateName(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	link := mockLink{name: "eth1~", altNames: []string{"eth1"}}
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(link, nil)
+	})
+	t.Cleanup(cleanup)
+
+	err := RemoveInterfaceAltName("eth1", "eth1")
+	require.ErrorContains(t, err, "resolved to alternate name of eth1~")
+}
+
 func TestHostInterfaceRenameAliasPreservesOriginalAlias(t *testing.T) {
 	originalAlias := "configured-by-admin"
 	markedAlias := hostInterfaceRenameAliasPrefix + strconv.Itoa(len(originalAlias)) + ":" + originalAlias
