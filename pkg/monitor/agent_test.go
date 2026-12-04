@@ -485,6 +485,10 @@ func TestSecondaryNetworkReportWithoutNodeIdentity(t *testing.T) {
 			desired := readySecondaryNetworkReport()
 			desired.ConfigSource = v1beta1.SecondaryNetworkConfigSourceAgentConfig
 			desired.Conditions[0].ObservedGeneration = 0
+			if current.SecondaryNetwork != nil {
+				previousTransition := current.SecondaryNetwork.Conditions[0].LastTransitionTime
+				desired.Conditions[0].LastTransitionTime = metav1.NewTime(previousTransition.Add(time.Second))
+			}
 			monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: desired}
 			monitor.syncAgentCRD(context.Background())
 			current, err = client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), info.Name, metav1.GetOptions{})
