@@ -44,6 +44,118 @@ import (
 	mcscheme "antrea.io/antrea/v2/pkg/antctl/raw/multicluster/scheme"
 )
 
+func TestMajorMinorVersion(t *testing.T) {
+	tests := []struct {
+		name     string
+		version  string
+		expected string
+	}{
+		{name: "version with v prefix", version: "v2.8.1", expected: "v2.8"},
+		{name: "version without v prefix", version: "2.8.1", expected: "v2.8"},
+		{name: "version with build metadata", version: "v2.8.1+abc", expected: "v2.8"},
+		{name: "invalid version", version: "not-a-version", expected: ""},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			assert.Equal(t, tt.expected, majorMinorVersion(tt.version))
+		})
+	}
+}
+
+func TestWarnIfVersionMismatch(t *testing.T) {
+	apiGroupResources := []*restmapper.APIGroupResources{{
+		Group: metav1.APIGroup{
+			Name:             "crd.antrea.io",
+			Versions:         []metav1.GroupVersionForDiscovery{{GroupVersion: "crd.antrea.io/v1beta1", Version: "v1beta1"}},
+			PreferredVersion: metav1.GroupVersionForDiscovery{GroupVersion: "crd.antrea.io/v1beta1", Version: "v1beta1"},
+		},
+		VersionedResources: map[string][]metav1.APIResource{
+			"v1beta1": {{Name: "antreacontrollerinfos", Kind: "AntreaControllerInfo"}},
+		},
+	}}
+	controllerInfo := &unstructured.Unstructured{Object: map[string]interface{}{
+		"apiVersion": "crd.antrea.io/v1beta1",
+		"kind":       "AntreaControllerInfo",
+		"metadata": map[string]interface{}{
+			"name": "antrea-controller",
+		},
+		"version": "v2.8.1",
+	}}
+
+	tests := []struct {
+		name            string
+		selectedVersion string
+		object          *unstructured.Unstructured
+		readError       bool
+		expectedWarning string
+	}{
+		{
+			name:            "matching major and minor",
+			selectedVersion: "v2.8.0",
+			object:          controllerInfo,
+		},
+		{
+			name:            "mismatch major and minor",
+			selectedVersion: "v2.9.0",
+			object:          controllerInfo,
+			expectedWarning: "Please use matching versions",
+		},
+		{
+			name:            "missing controller info",
+			selectedVersion: "v2.9.0",
+		},
+		{
+			name:            "invalid selected version",
+			selectedVersion: "invalid",
+			object:          controllerInfo,
+		},
+		{
+			name:            "invalid running version",
+			selectedVersion: "v2.9.0",
+			object: &unstructured.Unstructured{Object: map[string]interface{}{
+				"apiVersion": "crd.antrea.io/v1beta1",
+				"kind":       "AntreaControllerInfo",
+				"metadata": map[string]interface{}{
+					"name": "antrea-controller",
+				},
+				"version": "invalid",
+			}},
+		},
+		{
+			name:            "read error",
+			selectedVersion: "v2.9.0",
+			object:          controllerInfo,
+			readError:       true,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			var objects []runtime.Object
+			if tt.object != nil {
+				objects = append(objects, tt.object)
+			}
+			dynamicClient := dynamicfake.NewSimpleDynamicClient(mcscheme.Scheme, objects...)
+			if tt.readError {
+				dynamicClient.PrependReactor("get", "antreacontrollerinfos", func(_ coretesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("forbidden")
+				})
+			}
+			cmd := &cobra.Command{}
+			errOut := new(bytes.Buffer)
+			cmd.SetErr(errOut)
+
+			warnIfVersionMismatch(cmd, apiGroupResources, dynamicClient, tt.selectedVersion)
+
+			if tt.expectedWarning == "" {
+				assert.Empty(t, errOut.String())
+			} else {
+				assert.Contains(t, errOut.String(), tt.expectedWarning)
+			}
+		})
+	}
+}
+
 func TestGenerateManifests(t *testing.T) {
 	tests := []struct {
 		name              string
