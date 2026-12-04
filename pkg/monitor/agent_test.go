@@ -210,20 +210,22 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 	}{
 		{name: "feature disabled without ANC"},
 		{name: "enabled nil report without ANC", enabled: true},
-		{name: "nil conditions without ANC", enabled: true, report: &v1beta1.SecondaryNetworkStatus{}},
+		{name: "active cleanup without ANC", enabled: true, report: &v1beta1.SecondaryNetworkStatus{
+			CurrentBridge: "br-stale",
+			Conditions: []metav1.Condition{{
+				Type:               string(v1beta1.SecondaryNetworkConditionReady),
+				Status:             metav1.ConditionFalse,
+				Reason:             "BridgeInUse",
+				Message:            "Waiting for Pod secondary interfaces to be removed before deleting the bridge",
+				LastTransitionTime: metav1.Now(),
+			}},
+		}},
 		{name: "feature disabled with ANC", selectedANC: true},
 		{name: "enabled nil report with ANC", enabled: true, selectedANC: true},
-		{name: "missing feature with ANC", enabled: true, selectedANC: true, report: &v1beta1.SecondaryNetworkStatus{ConfigSource: v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig}},
-		{name: "nil conditions with ANC", enabled: true, selectedANC: true, report: &v1beta1.SecondaryNetworkStatus{}},
-		{name: "empty conditions with ANC", enabled: true, selectedANC: true, report: &v1beta1.SecondaryNetworkStatus{Conditions: []metav1.Condition{}}},
-		{name: "other condition without Ready with ANC", enabled: true, selectedANC: true, report: &v1beta1.SecondaryNetworkStatus{
-			ConfigSource:  v1beta1.SecondaryNetworkConfigSourceAntreaNodeConfig,
-			CurrentBridge: "br-unconfirmed",
-			Conditions:    []metav1.Condition{{Type: "Other", Status: metav1.ConditionTrue, ObservedGeneration: 9}},
-		}},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			previous := readySecondaryNetworkReport()
+			previous.Conditions[0].LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Hour))
 			old := &v1beta1.AntreaAgentInfo{ObjectMeta: metav1.ObjectMeta{Name: "testAgentCRD"}, SecondaryNetwork: previous}
 			client := fakeclientset.NewSimpleClientset(old)
 			monitor := newAgentMonitor(client, t)
@@ -248,7 +250,7 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 			require.NoError(t, json.Unmarshal(encoded, &object))
 			assert.Empty(t, validation.ValidateCustomResource(field.NewPath(""), object, validator))
 			if !tt.selectedANC {
-				assert.Nil(t, report)
+				assert.Equal(t, original, report)
 				return
 			}
 			require.NotNil(t, report)
@@ -257,6 +259,7 @@ func TestSyncAgentSecondaryNetworkStatusSchema(t *testing.T) {
 			wantStatus, wantReason := metav1.ConditionUnknown, "ConfigurationUnavailable"
 			if !tt.enabled {
 				wantStatus, wantReason = metav1.ConditionFalse, "FeatureDisabled"
+				assert.Equal(t, "SecondaryNetwork is not supported on this Node", ready.Message)
 			}
 			assert.Equal(t, string(v1beta1.SecondaryNetworkConditionReady), ready.Type)
 			assert.Equal(t, wantStatus, ready.Status)
@@ -353,22 +356,19 @@ func TestPublishCurrentSecondaryNetworkReport(t *testing.T) {
 	assert.False(t, current.AgentConditions[0].LastHeartbeatTime.IsZero())
 	report.Conditions[0].Message = "modified published report"
 	assert.Equal(t, original, desired, "Published conditions must not alias the provider")
-	for _, unavailable := range []*v1beta1.SecondaryNetworkStatus{
-		{},
-		nil,
-	} {
-		provider.report = unavailable
-		monitor.syncAgentCRD(context.Background())
-		current, err = client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), info.Name, metav1.GetOptions{})
-		require.NoError(t, err)
+	provider.report = nil
+	monitor.syncAgentCRD(context.Background())
+	current, err = client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), info.Name, metav1.GetOptions{})
+	require.NoError(t, err)
 
-		assert.Empty(t, current.SecondaryNetwork.CurrentBridge)
-		ready := meta.FindStatusCondition(current.SecondaryNetwork.Conditions, string(v1beta1.SecondaryNetworkConditionReady))
-		require.NotNil(t, ready)
-		assert.Equal(t, metav1.ConditionUnknown, ready.Status)
-		assert.Equal(t, "ConfigurationUnavailable", ready.Reason)
-		assert.Zero(t, ready.ObservedGeneration)
-	}
+	require.NotNil(t, current.SecondaryNetwork)
+	assert.Empty(t, current.SecondaryNetwork.CurrentBridge)
+	ready := meta.FindStatusCondition(current.SecondaryNetwork.Conditions, string(v1beta1.SecondaryNetworkConditionReady))
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionUnknown, ready.Status)
+	assert.Equal(t, "ConfigurationUnavailable", ready.Reason)
+	assert.Zero(t, ready.ObservedGeneration)
+
 	static := &v1beta1.SecondaryNetworkStatus{
 		ConfigSource:  v1beta1.SecondaryNetworkConfigSourceAgentConfig,
 		CurrentBridge: "br-static", DesiredBridge: "br-static",

@@ -182,39 +182,23 @@ func (monitor *agentMonitor) updateAgentCRD(ctx context.Context, partial bool) (
 		updatedSecNetStatus = secNetStatus.SecondaryNetworkStatus
 	}
 	var fallbackCondition *metav1.Condition
-	if monitor.querier.GetNodeConfig().Type == config.K8sNode {
-		if !hasSelectedANC {
-			// Without a selected AntreaNodeConfig, omit SecondaryNetwork status when
-			// the feature is disabled or when no valid status exists.
-			if monitor.secondaryNetworkStatusProvider == nil ||
-				updatedSecNetStatus == nil || meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyCondition) == nil {
-				updatedSecNetStatus = nil
-			}
-		} else {
-			switch {
-			case monitor.secondaryNetworkStatusProvider == nil:
-				fallbackCondition = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionFalse,
-					Reason: "FeatureDisabled", Message: "SecondaryNetwork is disabled on this Agent"}
-			case updatedSecNetStatus == nil || meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyCondition) == nil:
-				fallbackCondition = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionUnknown,
-					Reason: "ConfigurationUnavailable", Message: "Agent configuration reconciliation is not available"}
-			}
-		}
-		if fallbackCondition != nil {
-			// Unavailable status must not inherit a previous Ready condition or bridge state.
-			// Disabled reports also carry no ConfigSource.
-			if updatedSecNetStatus == nil || fallbackCondition.Reason != "ConfigurationUnavailable" {
-				updatedSecNetStatus = &v1beta1.SecondaryNetworkStatus{}
-			}
-			updatedSecNetStatus.CurrentBridge, updatedSecNetStatus.DesiredBridge = "", ""
-			updatedSecNetStatus.Conditions = nil
-			if prevSecNetReady != nil {
-				updatedSecNetStatus.Conditions = append(updatedSecNetStatus.Conditions, *prevSecNetReady)
-			}
-			meta.SetStatusCondition(&updatedSecNetStatus.Conditions, *fallbackCondition)
+	if monitor.querier.GetNodeConfig().Type == config.K8sNode && hasSelectedANC {
+		switch {
+		case monitor.secondaryNetworkStatusProvider == nil:
+			fallbackCondition = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionFalse,
+				Reason: "FeatureDisabled", Message: "SecondaryNetwork is not supported on this Node"}
+		case updatedSecNetStatus == nil:
+			fallbackCondition = &metav1.Condition{Type: readyCondition, Status: metav1.ConditionUnknown,
+				Reason: "ConfigurationUnavailable", Message: "Agent configuration reconciliation is not available"}
 		}
 	}
-	if updatedSecNetStatus != nil && fallbackCondition == nil {
+	if fallbackCondition != nil {
+		updatedSecNetStatus = &v1beta1.SecondaryNetworkStatus{}
+		if prevSecNetReady != nil {
+			updatedSecNetStatus.Conditions = append(updatedSecNetStatus.Conditions, *prevSecNetReady)
+		}
+		meta.SetStatusCondition(&updatedSecNetStatus.Conditions, *fallbackCondition)
+	} else if updatedSecNetStatus != nil {
 		if ready := meta.FindStatusCondition(updatedSecNetStatus.Conditions, readyCondition); ready != nil {
 			// Align Ready transition time with the previously published AgentInfo so
 			// status transitions (such as Unknown -> True while a new ANC generation
