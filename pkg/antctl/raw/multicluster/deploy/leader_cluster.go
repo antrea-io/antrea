@@ -73,7 +73,8 @@ func NewLeaderClusterCmd() *cobra.Command {
 	command.Flags().StringVarP(&o.filename, "manifest-file", "f", "", "path to the Antrea Multi-cluster deployment manifest file for leader cluster")
 
 	command.Flags().StringVar(&o.manifestSHA256, "manifest-sha256", "",
-		"expected manifest SHA-256 as 64 hexadecimal characters; required for downloaded manifests, "+
+		"expected manifest SHA-256 as 64 hexadecimal characters with an optional sha256: prefix; "+
+			"required for downloaded manifests, "+
 			"also verifies embedded manifests and local files when provided")
 
 	return command

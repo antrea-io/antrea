@@ -74,6 +74,11 @@ func TestValidateManifestOptions(t *testing.T) {
 		{name: "version prefix", version: "v2.4.0", wantVersion: "v2.4.0"},
 		{name: "prerelease", version: "2.4.0-rc.1", wantVersion: "v2.4.0-rc.1"},
 		{name: "checksum uppercase", version: "2.4.0", checksum: strings.Repeat("AB", 32), wantVersion: "v2.4.0"},
+		{name: "checksum prefix", version: "2.4.0", checksum: "sha256:" + strings.Repeat("ab", 32), wantVersion: "v2.4.0"},
+		{name: "prefixed checksum too short", version: "2.4.0", checksum: "sha256:ab", wantErr: true},
+		{name: "prefixed checksum nonhex", version: "2.4.0", checksum: "sha256:" + strings.Repeat("z", 64), wantErr: true},
+		{name: "checksum wrong algorithm", version: "2.4.0", checksum: "sha512:" + strings.Repeat("ab", 32), wantErr: true},
+		{name: "checksum repeated prefix", version: "2.4.0", checksum: "sha256:sha256:" + strings.Repeat("ab", 32), wantErr: true},
 		{name: "checksum too short", version: "2.4.0", checksum: "ab", wantErr: true},
 		{name: "checksum nonhex", version: "2.4.0", checksum: strings.Repeat("z", 64), wantErr: true},
 		{name: "local", filename: file},
@@ -109,6 +114,8 @@ func TestLoadManifestEmbedded(t *testing.T) {
 		{name: "leader", role: leaderRole, want: leader},
 		{name: "member", role: memberRole, want: member},
 		{name: "matching checksum", role: memberRole, checksum: fmt.Sprintf("%x", sha256.Sum256(member)), want: member},
+		{name: "matching prefixed checksum", role: memberRole, checksum: fmt.Sprintf("sha256:%x", sha256.Sum256(member)), want: member},
+		{name: "wrong prefixed checksum", role: memberRole, checksum: "sha256:" + strings.Repeat("0", 64), wantErr: "SHA-256 mismatch"},
 		{name: "wrong checksum", role: memberRole, checksum: strings.Repeat("0", 64), wantErr: "SHA-256 mismatch"},
 		{name: "invalid role", role: "wrong", wantErr: "invalid role"},
 	} {
@@ -164,7 +171,11 @@ func TestLoadManifestLocal(t *testing.T) {
 		t.Errorf("unexpected network request %s", req.URL)
 		return nil, errors.New("unexpected request")
 	})
-	for _, checksum := range []string{"", fmt.Sprintf("%x", sha256.Sum256([]byte(content)))} {
+	for _, checksum := range []string{
+		"",
+		fmt.Sprintf("%x", sha256.Sum256([]byte(content))),
+		fmt.Sprintf("sha256:%x", sha256.Sum256([]byte(content))),
+	} {
 		actual, err := loadManifest(context.Background(), leaderRole, "", file, checksum)
 		require.NoError(t, err)
 		assert.Equal(t, content, string(actual))

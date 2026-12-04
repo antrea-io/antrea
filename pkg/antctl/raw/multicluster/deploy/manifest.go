@@ -74,9 +74,10 @@ func validateManifestOptions(version, filename, checksum string) (string, error)
 }
 
 func parseSHA256(checksum string) ([]byte, error) {
+	checksum = strings.TrimPrefix(checksum, "sha256:")
 	b, err := hex.DecodeString(checksum)
 	if err != nil || len(b) != sha256.Size {
-		return nil, fmt.Errorf("expected a SHA-256 checksum of 64 hexadecimal characters")
+		return nil, fmt.Errorf("expected a SHA-256 checksum of 64 hexadecimal characters with an optional sha256: prefix")
 	}
 	return b, nil
 }

@@ -85,9 +85,10 @@ without downloading them. Only antctl binaries published as release assets inclu
 manifests. Binaries built from source and the antctl binaries in Antrea images require a local
 manifest or an explicit release version and checksum. To deploy another release, use that
 release's antctl binary, or specify its full version, such as `v2.8.0` or `2.8.0`, and a trusted
-`--manifest-sha256` as 64 hexadecimal characters. You can record the asset digest shown on the
-GitHub release page once and reuse it for later deployments. The checksum is checked before
-Namespace changes or resource deployment, and also checks embedded manifests when supplied.
+`--manifest-sha256` as 64 hexadecimal characters, optionally prefixed with `sha256:`. You can
+copy the asset digest from the GitHub release page and reuse it for later deployments.
+The checksum is checked before Namespace changes or resource deployment.
+It also checks embedded manifests when supplied.
 You can instead download and review the manifest and use `--manifest-file` (`-f`), which ignores
 `--antrea-version`. With `-f`, the checksum is optional. Deploy development manifests with `-f`;
 floating versions such as `latest` and `main` are not accepted.
