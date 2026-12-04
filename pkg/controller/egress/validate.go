@@ -15,7 +15,6 @@
 package egress
 
 import (
-	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -35,14 +34,12 @@ import (
 	crdv1beta1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 	crdv1beta2 "antrea.io/antrea/v2/pkg/apis/crd/v1beta2"
 	"antrea.io/antrea/v2/pkg/controller/crdconversion"
-	"antrea.io/antrea/v2/pkg/ipam/ipallocator"
 	utilip "antrea.io/antrea/v2/pkg/util/ip"
 )
 
 const dualStackRuntimeUnsupportedMessage = "dual-stack Egress runtime is not supported yet"
 
 type specifiedEgressIP struct {
-	value  string
 	ip     net.IP
 	family corev1.IPFamily
 }
@@ -68,7 +65,7 @@ func parseSpecifiedEgressIPs(spec *crdv1beta2.EgressSpec) ([]specifiedEgressIP, 
 			return nil, fmt.Errorf("spec.egressIPs contains multiple addresses for IP family %s", family)
 		}
 		families.Insert(family)
-		parsed = append(parsed, specifiedEgressIP{value: value, ip: net.IP(address.AsSlice()), family: family})
+		parsed = append(parsed, specifiedEgressIP{ip: net.IP(address.AsSlice()), family: family})
 	}
 	return parsed, nil
 }
@@ -165,50 +162,11 @@ func (c *EgressController) validateEgressConfiguration(oldEgress, newEgress *crd
 		}
 	}
 	for _, specifiedIP := range specifiedIPs {
-		hasIP, err := c.externalIPPoolHasIP(poolName, specifiedIP.ip)
-		if err != nil {
-			return fmt.Errorf("failed to check IP %s in ExternalIPPool %s: %w", specifiedIP.value, poolName, err)
-		}
-		if !hasIP {
-			return fmt.Errorf("IP %s is not within the IP range", specifiedIP.value)
+		if err := c.externalIPAllocator.ValidateIP(poolName, specifiedIP.ip); err != nil {
+			return err
 		}
 	}
 	return nil
-}
-
-func (c *EgressController) externalIPPoolHasIP(poolName string, ip net.IP) (bool, error) {
-	if c.externalIPAllocator.IPPoolHasIP(poolName, ip) {
-		return true, nil
-	}
-	// The informer handler may not have initialized or updated the allocator yet.
-	// Check a fresh Pool snapshot without modifying allocator state.
-	pool, err := c.crdClient.CrdV1beta2().ExternalIPPools().Get(context.TODO(), poolName, metav1.GetOptions{})
-	if err != nil {
-		return false, err
-	}
-	for _, ipRange := range pool.Spec.IPRanges {
-		allocator, err := func() (*ipallocator.SingleIPAllocator, error) {
-			if ipRange.CIDR != "" {
-				_, cidr, err := net.ParseCIDR(ipRange.CIDR)
-				if err != nil {
-					return nil, err
-				}
-				return ipallocator.NewCIDRAllocator(cidr, nil)
-			}
-			start, end := net.ParseIP(ipRange.Start), net.ParseIP(ipRange.End)
-			if start == nil || end == nil {
-				return nil, fmt.Errorf("invalid IP range %s-%s", ipRange.Start, ipRange.End)
-			}
-			return ipallocator.NewIPRangeAllocator(start, end)
-		}()
-		if err != nil {
-			return false, err
-		}
-		if allocator.Has(ip) {
-			return true, nil
-		}
-	}
-	return false, nil
 }
 
 func (c *EgressController) ValidateEgress(review *admv1.AdmissionReview) *admv1.AdmissionResponse {
@@ -347,11 +305,8 @@ func (c *EgressController) validateV1beta1EgressRequest(operation admv1.Operatio
 	if ip == nil {
 		return false, fmt.Sprintf("IP %s is not valid", newEgress.Spec.EgressIP)
 	}
-	if !c.externalIPAllocator.IPPoolExists(newEgress.Spec.ExternalIPPool) {
-		return false, fmt.Sprintf("ExternalIPPool %s does not exist", newEgress.Spec.ExternalIPPool)
-	}
-	if !c.externalIPAllocator.IPPoolHasIP(newEgress.Spec.ExternalIPPool, ip) {
-		return false, fmt.Sprintf("IP %s is not within the IP range", newEgress.Spec.EgressIP)
+	if err := c.externalIPAllocator.ValidateIP(newEgress.Spec.ExternalIPPool, ip); err != nil {
+		return false, err.Error()
 	}
 	return true, ""
 }

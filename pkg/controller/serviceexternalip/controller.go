@@ -365,6 +365,19 @@ func (c *ServiceExternalIPController) releaseExternalIP(service apimachinerytype
 }
 
 func (c *ServiceExternalIPController) allocateExternalIP(service apimachinerytypes.NamespacedName, pool string, requestedIP string, allowSharedIP bool) (net.IP, error) {
+	var ip net.IP
+	if requestedIP != "" {
+		ip = net.ParseIP(requestedIP)
+		// Validation may fetch the pool from the API server.
+		if err := c.externalIPAllocator.ValidateIP(pool, ip); err != nil {
+			if !apimachineryerrors.IsBadRequest(err) {
+				return nil, err
+			}
+			klog.ErrorS(err, "Invalid requested external IP for Service", "service", service, "externalIPPool", pool, "ip", requestedIP)
+			return nil, nil
+		}
+	}
+
 	c.ipAllocationMutex.Lock()
 	defer c.ipAllocationMutex.Unlock()
 
@@ -377,13 +390,6 @@ func (c *ServiceExternalIPController) allocateExternalIP(service apimachinerytyp
 		klog.InfoS("Allocated external IP for Service", "service", service, "externalIPPool", pool, "ip", ip)
 		c.addIPAllocationLocked(service, pool, ip, allowSharedIP)
 		return ip, nil
-	}
-
-	// Check whether the requested IP is in the IP pool or not.
-	ip := net.ParseIP(requestedIP)
-	if !c.externalIPAllocator.IPPoolHasIP(pool, ip) {
-		klog.ErrorS(nil, "ExternalIPPool did not contain the requested IP", "externalIPPool", pool, "ip", requestedIP)
-		return nil, nil
 	}
 
 	// Check whether the requested IP is already used.
