@@ -346,12 +346,12 @@ func prepareBridgePhysicalInterfaces(
 		// kernel interface was renamed but the OVS ports were never created.
 		if _, interfacePortExists := existingPorts[iface.Name]; !interfacePortExists {
 			if _, uplinkPortExists := existingPorts[bridgedName]; !uplinkPortExists {
-				originalExists, err := interfaceExistsFn(iface.Name)
+				originalExists, err := hostInterfaceExists(iface.Name)
 				if err != nil {
 					// An unexpected lookup error does not prove that the original
 					// interface is missing, so leave recovery to a later reconcile.
 				} else if !originalExists {
-					candidateExists, err := interfaceExistsFn(bridgedName)
+					candidateExists, err := hostInterfaceExists(bridgedName)
 					if err != nil {
 						return nil, fmt.Errorf("failed to check candidate interface %s: %w", bridgedName, err)
 					}

@@ -60,7 +60,7 @@ var (
 
 	// Funcs which will be overridden with mock funcs in tests.
 	interfaceByNameFn               = net.InterfaceByName
-	interfaceExistsFn               = hostInterfaceExists
+	netlinkLinkByNameFn             = netlink.LinkByName
 	interfaceRenameMarkerFn         = util.HasHostInterfaceRenameMarker
 	renameInterfaceFn               = util.RenameInterface
 	removeInterfaceAltNameFn        = util.RemoveInterfaceAltName
@@ -75,14 +75,14 @@ var (
 )
 
 func hostInterfaceExists(name string) (bool, error) {
-	_, err := netlink.LinkByName(name)
+	link, err := netlinkLinkByNameFn(name)
 	if err != nil {
 		if isNetlinkLinkNotFoundError(err) {
 			return false, nil
 		}
 		return false, err
 	}
-	return true, nil
+	return link.Attrs().Name == name, nil
 }
 
 func isNetlinkLinkNotFoundError(err error) bool {

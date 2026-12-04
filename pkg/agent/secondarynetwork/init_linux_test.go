@@ -841,6 +841,7 @@ func TestReconcileBridge(t *testing.T) {
 		desiredCfg         *agenttypes.OVSBridgeConfig
 		originalMissing    bool
 		originalLookupErr  error
+		originalIsAltName  bool
 		candidateExists    bool
 		candidateLookupErr error
 		candidateMarked    bool
@@ -899,6 +900,23 @@ func TestReconcileBridge(t *testing.T) {
 			candidateExists: true,
 			candidateMarked: true,
 			wantRename:      true,
+			expectedCalls: func(old, new *ovsconfigtest.MockOVSBridgeClient) {
+				old.EXPECT().GetPortList().Return([]ovsconfig.OVSPortData{}, nil)
+				old.EXPECT().GetOFPort(eth1+"~").Return(int32(0), client.ErrNotFound)
+				old.EXPECT().CreateUplinkPort(eth1+"~", int32(0), map[string]string{
+					interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink,
+				}).Return("", nil)
+			},
+			wantPrepareCalls: []string{eth1},
+		},
+		{
+			name:              "recovers when original name resolves as candidate altname",
+			prevCfg:           bridgeConfig(brOld, eth1),
+			desiredCfg:        bridgeConfig(brOld, eth1),
+			originalIsAltName: true,
+			candidateExists:   true,
+			candidateMarked:   true,
+			wantRename:        true,
 			expectedCalls: func(old, new *ovsconfigtest.MockOVSBridgeClient) {
 				old.EXPECT().GetPortList().Return([]ovsconfig.OVSPortData{}, nil)
 				old.EXPECT().GetOFPort(eth1+"~").Return(int32(0), client.ErrNotFound)
@@ -1211,21 +1229,40 @@ func TestReconcileBridge(t *testing.T) {
 			var gotRenameFrom, gotRenameTo string
 			var gotRecoverySteps []string
 			mockInterfaceByName(t, nil, []string{nonExistingInterface})
-			origInterfaceExists := interfaceExistsFn
-			interfaceExistsFn = func(name string) (bool, error) {
+			candidateLink := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: eth1 + "~"}}
+			candidateLinkWithOriginalAltName := &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{
+				Name: eth1 + "~", AltNames: []string{eth1},
+			}}
+			origLinkByName := netlinkLinkByNameFn
+			netlinkLinkByNameFn = func(name string) (netlink.Link, error) {
 				switch name {
 				case eth1:
 					if tc.originalLookupErr != nil {
-						return false, tc.originalLookupErr
+						return nil, tc.originalLookupErr
 					}
-					return !tc.originalMissing, nil
+					if tc.originalIsAltName {
+						return candidateLinkWithOriginalAltName, nil
+					}
+					if tc.originalMissing {
+						return nil, netlink.LinkNotFoundError{}
+					}
+					return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: eth1}}, nil
 				case eth1 + "~":
-					return tc.candidateExists, tc.candidateLookupErr
+					if tc.candidateLookupErr != nil {
+						return nil, tc.candidateLookupErr
+					}
+					if tc.candidateExists {
+						if tc.originalIsAltName {
+							return candidateLinkWithOriginalAltName, nil
+						}
+						return candidateLink, nil
+					}
+					return nil, netlink.LinkNotFoundError{}
 				default:
-					return true, nil
+					return &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: name}}, nil
 				}
 			}
-			t.Cleanup(func() { interfaceExistsFn = origInterfaceExists })
+			t.Cleanup(func() { netlinkLinkByNameFn = origLinkByName })
 			origCandidateMarkerFn := interfaceRenameMarkerFn
 			interfaceRenameMarkerFn = func(string) (bool, error) { return tc.candidateMarked, tc.markerErr }
 			t.Cleanup(func() { interfaceRenameMarkerFn = origCandidateMarkerFn })
