@@ -102,8 +102,10 @@ exported endpoints of both `cluster-a-ns-foo-endpoints` and
 `cluster-b-ns-foo-endpoints`.
 * Multi-cluster Controller in each member cluster watches the ResourceImports
 from the Common Area, decapsulates them and gets Service `ns/antrea-mc-foo` and
-Endpoints `ns/antrea-mc-foo`, and creates the Service and Endpoints, as well as
-a ServiceImport `foo` in the local Namespace `ns`.
+EndpointSlices grouped by port definitions, and creates the Service and EndpointSlices,
+as well as a ServiceImport `foo` in the local Namespace `ns`. Each port group is split
+into EndpointSlices with at most 1000 endpoints each. The first EndpointSlice is named
+`antrea-mc-foo`; additional Slices use names with a suffix.
 
 ### Service Access Across Clusters
 
