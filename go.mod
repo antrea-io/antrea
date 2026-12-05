@@ -14,9 +14,9 @@ require (
 	github.com/Microsoft/go-winio v0.6.4
 	github.com/Microsoft/hcsshim v0.15.0
 	github.com/aws/aws-sdk-go-v2 v1.49.0
-	github.com/aws/aws-sdk-go-v2/config v1.33.25
-	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.33
-	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.1
+	github.com/aws/aws-sdk-go-v2/config v1.33.26
+	github.com/aws/aws-sdk-go-v2/feature/s3/manager v1.23.34
+	github.com/aws/aws-sdk-go-v2/feature/s3/transfermanager v0.6.2
 	github.com/aws/aws-sdk-go-v2/service/ec2 v1.352.0
 	github.com/aws/aws-sdk-go-v2/service/s3 v1.117.1
 	github.com/cenkalti/backoff/v4 v4.3.0
