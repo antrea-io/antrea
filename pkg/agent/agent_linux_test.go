@@ -15,6 +15,7 @@
 package agent
 
 import (
+	"errors"
 	"fmt"
 	"net"
 	"strings"
@@ -26,6 +27,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/agent/config"
 	"antrea.io/antrea/v2/pkg/agent/interfacestore"
+	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 	ovsconfigtest "antrea.io/antrea/v2/pkg/ovs/ovsconfig/testing"
 )
 
@@ -119,4 +121,41 @@ func TestPrepareOVSBridgeForK8sNode(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestConnectUplinkToOVSBridgeRetriesRenameMarkerCleanup(t *testing.T) {
+	ctrl := mock.NewController(t)
+	bridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	bridge.EXPECT().CreateUplinkPort("eth0~", int32(0), map[string]string{
+		"antrea-type": interfacestore.AntreaUplink,
+	}).Return("uplink-uuid", nil)
+
+	origPrepare := prepareHostInterfaceConnectionFn
+	prepareCalls := 0
+	prepareHostInterfaceConnectionFn = func(ovsconfig.OVSBridgeClient, string, int32, map[string]string, int) (string, bool, error) {
+		prepareCalls++
+		return "eth0~", prepareCalls == 2, nil
+	}
+	t.Cleanup(func() { prepareHostInterfaceConnectionFn = origPrepare })
+
+	origClear := clearHostInterfaceRenameAliasFn
+	clearCalls := 0
+	clearHostInterfaceRenameAliasFn = func(name string) error {
+		require.Equal(t, "eth0~", name)
+		clearCalls++
+		if clearCalls == 1 {
+			return errors.New("temporary marker cleanup failure")
+		}
+		return nil
+	}
+	t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClear })
+
+	initializer := newAgentInitializer(bridge, interfacestore.NewInterfaceStore())
+	initializer.connectUplinkToBridge = true
+	initializer.nodeConfig = &config.NodeConfig{UplinkNetConfig: &config.AdapterNetConfig{Name: "eth0"}}
+
+	require.ErrorContains(t, initializer.ConnectUplinkToOVSBridge(), "temporary marker cleanup failure")
+	require.NoError(t, initializer.ConnectUplinkToOVSBridge())
+	assert.Equal(t, 2, prepareCalls)
+	assert.Equal(t, 2, clearCalls)
 }

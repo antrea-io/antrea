@@ -36,6 +36,9 @@ import (
 )
 
 var (
+	prepareHostInterfaceConnectionFn = util.PrepareHostInterfaceConnection
+	clearHostInterfaceRenameAliasFn  = util.ClearHostInterfaceRenameAlias
+
 	// getInterfaceByName is meant to be overridden for testing.
 	getInterfaceByName = net.InterfaceByName
 
@@ -134,7 +137,7 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 	// OVS will default to the lowest MTU among all existing bridge ports, including container
 	// ports. There may be some existing workloads with a lower MTU, and using that lower value
 	// may impact host connectivity.
-	bridgedUplinkName, exists, err := util.PrepareHostInterfaceConnection(
+	bridgedUplinkName, exists, err := prepareHostInterfaceConnectionFn(
 		i.ovsBridgeClient,
 		uplinkNetConfig.Name,
 		int32(i.nodeConfig.HostInterfaceOFPort),
@@ -145,6 +148,9 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 		return err
 	}
 	if exists {
+		if err := clearHostInterfaceRenameAliasFn(bridgedUplinkName); err != nil {
+			return fmt.Errorf("failed to clear rename marker on existing uplink %s: %w", bridgedUplinkName, err)
+		}
 		return nil
 	}
 
@@ -152,6 +158,9 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 	uplinkPortUUID, err := i.ovsBridgeClient.CreateUplinkPort(bridgedUplinkName, int32(uplinkNetConfig.OFPort), map[string]string{interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink})
 	if err != nil {
 		return fmt.Errorf("failed to add uplink port %s: err=%w", bridgedUplinkName, err)
+	}
+	if err := clearHostInterfaceRenameAliasFn(bridgedUplinkName); err != nil {
+		return fmt.Errorf("failed to clear rename marker on uplink %s: %w", bridgedUplinkName, err)
 	}
 	// Add newly created uplinkInterface to interface cache.
 	uplinkInterface := interfacestore.NewUplinkInterface(bridgedUplinkName)

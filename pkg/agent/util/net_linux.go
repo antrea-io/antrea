@@ -24,6 +24,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -50,6 +51,127 @@ var (
 	netlinkAttrs       = netlink.Link.Attrs
 	execCommand        = exec.Command
 )
+
+// HostInterfaceRenameAlias marks a physical interface while Antrea is renaming it
+// for a host connection.
+const HostInterfaceRenameAlias = "antrea-host-interface-rename"
+
+const (
+	hostInterfaceRenameAliasPrefix = HostInterfaceRenameAlias + ":v1:"
+	maxLinuxInterfaceAliasLength   = 255
+)
+
+func hostInterfaceRenameAltName(ifindex int) string {
+	return fmt.Sprintf("antrea-rename-%x", ifindex)
+}
+
+// IsHostInterfaceRenameAlias reports whether alias contains Antrea's interface
+// rename marker.
+func IsHostInterfaceRenameAlias(alias string) bool {
+	_, marked := hostInterfaceRenameOriginalAlias(alias)
+	return marked
+}
+
+// HasHostInterfaceRenameMarker reports whether the named primary interface has
+// Antrea's rename marker in its alias or alternate names.
+func HasHostInterfaceRenameMarker(name string) (bool, error) {
+	link, err := netlinkUtil.LinkByName(name)
+	if err != nil {
+		return false, err
+	}
+	if link.Attrs().Name != name {
+		return false, nil
+	}
+	if IsHostInterfaceRenameAlias(link.Attrs().Alias) {
+		return true, nil
+	}
+	markerAltName := hostInterfaceRenameAltName(link.Attrs().Index)
+	for _, altName := range link.Attrs().AltNames {
+		if altName == markerAltName {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func hostInterfaceRenameOriginalAlias(alias string) (string, bool) {
+	if alias == HostInterfaceRenameAlias {
+		return "", true
+	}
+	if !strings.HasPrefix(alias, hostInterfaceRenameAliasPrefix) {
+		return "", false
+	}
+	encoded := strings.TrimPrefix(alias, hostInterfaceRenameAliasPrefix)
+	lengthStr, originalAlias, found := strings.Cut(encoded, ":")
+	if !found {
+		return "", false
+	}
+	length, err := strconv.Atoi(lengthStr)
+	if err != nil || length < 0 || length != len(originalAlias) {
+		return "", false
+	}
+	return originalAlias, true
+}
+
+func setHostInterfaceRenameMarker(name string) error {
+	link, err := netlinkUtil.LinkByName(name)
+	if err != nil {
+		return err
+	}
+	if link.Attrs().Name != name {
+		return fmt.Errorf("interface lookup for %s resolved to alternate name of %s", name, link.Attrs().Name)
+	}
+	if IsHostInterfaceRenameAlias(link.Attrs().Alias) {
+		return nil
+	}
+	markerAltName := hostInterfaceRenameAltName(link.Attrs().Index)
+	for _, altName := range link.Attrs().AltNames {
+		if altName == markerAltName {
+			return nil
+		}
+	}
+	originalAlias := link.Attrs().Alias
+	markedAlias := HostInterfaceRenameAlias
+	if originalAlias != "" {
+		markedAlias = hostInterfaceRenameAliasPrefix + strconv.Itoa(len(originalAlias)) + ":" + originalAlias
+	}
+	if len(markedAlias) <= maxLinuxInterfaceAliasLength {
+		return netlinkUtil.LinkSetAlias(link, markedAlias)
+	}
+	if err := netlinkUtil.LinkAddAltName(link, markerAltName); err != nil {
+		// A long administrator alias cannot be encoded into the rename marker. Do
+		// not make otherwise valid interface setup depend on kernel altname support
+		// or on the derived marker name being available; recovery will simply skip
+		// this interface if setup is interrupted before the OVS uplink is created.
+		klog.InfoS("Unable to set rename marker for interface with long alias; continuing without recovery marker",
+			"interface", name, "err", err)
+	}
+	return nil
+}
+
+// ClearHostInterfaceRenameAlias clears the rename marker if Antrea still owns it.
+func ClearHostInterfaceRenameAlias(name string) error {
+	link, err := netlinkUtil.LinkByName(name)
+	if err != nil {
+		return err
+	}
+	// LinkByName may resolve an alternate name. Do not change the alias unless
+	// the requested name is still the link's primary name.
+	if link.Attrs().Name != name {
+		return nil
+	}
+	originalAlias, marked := hostInterfaceRenameOriginalAlias(link.Attrs().Alias)
+	if marked {
+		return netlinkUtil.LinkSetAlias(link, originalAlias)
+	}
+	markerAltName := hostInterfaceRenameAltName(link.Attrs().Index)
+	for _, altName := range link.Attrs().AltNames {
+		if altName == markerAltName {
+			return netlinkUtil.LinkDelAltName(link, altName)
+		}
+	}
+	return nil
+}
 
 // GetNSPeerDevBridge returns peer device and its attached bridge (if applicable)
 // for device dev in network space indicated by nsPath
@@ -310,6 +432,12 @@ func RenameInterface(from, to string) error {
 	return nil
 }
 
+// RemoveInterfaceAltName removes altName from the interface with the provided
+// primary name. A missing altName is treated as success.
+func RemoveInterfaceAltName(name, altName string) error {
+	return removeInterfaceAltName(name, altName)
+}
+
 func RemoveLinkIPs(link netlink.Link) error {
 	addrs, err := netlinkUtil.AddrList(link, netlink.FAMILY_ALL)
 	if err != nil {
@@ -433,6 +561,9 @@ func removeInterfaceAltName(name string, altName string) error {
 	if err != nil {
 		return err
 	}
+	if link.Attrs().Name != name {
+		return fmt.Errorf("interface lookup for %s resolved to alternate name of %s", name, link.Attrs().Name)
+	}
 	for _, existAltName := range link.Attrs().AltNames {
 		if existAltName == altName {
 			return netlinkUtil.LinkDelAltName(link, altName)
@@ -466,8 +597,18 @@ func PrepareHostInterfaceConnection(
 	if err != nil {
 		return "", false, err
 	}
+	if err = setHostInterfaceRenameMarker(ifaceName); err != nil {
+		return "", false, fmt.Errorf("failed to mark interface %s for rename: %w", ifaceName, err)
+	}
 
 	if err = RenameInterface(ifaceName, bridgedName); err != nil {
+		// RenameInterface can fail after the kernel rename if its follow-up
+		// AltName cleanup fails. Clear the marker only if the original interface
+		// still exists and still carries our marker; otherwise preserve it for
+		// recovery because ownership or rename state is uncertain.
+		if cleanupErr := ClearHostInterfaceRenameAlias(ifaceName); cleanupErr != nil {
+			klog.ErrorS(cleanupErr, "Failed to clear rename marker after interface rename failure", "interface", ifaceName)
+		}
 		return "", false, err
 	}
 	if _, err = bridge.CreateInternalPort(ifaceName, ifaceOFPort, iface.HardwareAddr.String(), externalIDs); err != nil {
@@ -572,6 +713,9 @@ func RestoreHostInterfaceConfiguration(brName string, interfaceName string) erro
 		klog.ErrorS(err, "Failed to restore physical interface name",
 			"bridge", brName, "oldName", bridgedName, "newName", interfaceName)
 		return nil
+	}
+	if err = ClearHostInterfaceRenameAlias(interfaceName); err != nil {
+		klog.ErrorS(err, "Failed to clear host interface rename marker", "interface", interfaceName)
 	}
 	klog.InfoS("Restored physical interface name",
 		"bridge", brName, "oldName", bridgedName, "newName", interfaceName)
