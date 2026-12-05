@@ -204,6 +204,7 @@ func Test_getControllerGatesResponse(t *testing.T) {
 			want: []apis.FeatureGateResponse{
 				{Component: "controller", Name: "AdminNetworkPolicy", Status: "Disabled", Version: "DEPRECATED"},
 				{Component: "controller", Name: "AntreaIPAM", Status: "Disabled", Version: "ALPHA"},
+				{Component: "controller", Name: "AntreaNodeConfig", Status: antreaNodeConfigStatus, Version: "BETA"},
 				{Component: "controller", Name: "AntreaPolicy", Status: "Enabled", Version: "BETA"},
 				{Component: "controller", Name: "ClusterNetworkPolicy", Status: "Disabled", Version: "ALPHA"},
 				{Component: "controller", Name: "Egress", Status: egressStatus, Version: "BETA"},
@@ -223,6 +224,27 @@ func Test_getControllerGatesResponse(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			got := getFeatureGatesResponse(&Config{}, ControllerMode)
 			assert.Equal(t, tt.want, got, "The feature gates for Antrea Controller are not correct")
+		})
+	}
+}
+
+func TestControllerAntreaNodeConfigOverride(t *testing.T) {
+	tests := []struct {
+		status  string
+		enabled bool
+	}{
+		{status: "Enabled", enabled: true},
+		{status: "Disabled", enabled: false},
+	}
+	for _, tt := range tests {
+		t.Run(tt.status, func(t *testing.T) {
+			cfg := &Config{FeatureGates: map[string]bool{"AntreaNodeConfig": tt.enabled}}
+			assert.Contains(t, getFeatureGatesResponse(cfg, ControllerMode), apis.FeatureGateResponse{
+				Component: "controller",
+				Name:      "AntreaNodeConfig",
+				Status:    tt.status,
+				Version:   "BETA",
+			})
 		})
 	}
 }

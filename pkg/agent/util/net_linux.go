@@ -528,13 +528,10 @@ func PrepareHostInterfaceConnection(
 }
 
 // RestoreHostInterfaceConfiguration restores the configuration from the bridge back to the host
-// interface, reverting the actions taken in PrepareHostInterfaceConnection. It returns an error
-// when the interface config cannot be read before the destructive steps, or when the host and
-// uplink OVS ports cannot be deleted atomically; the caller can then retry while the OVS ports
-// and the kernel interface are still intact. Failures of the subsequent sub-steps (rename and
-// IP/route restore) are logged but do not cause a return error: they represent best-effort
-// cleanup after the point of no return, where a retry could not restore the host connection
-// because the OVS ports are already gone.
+// interface, reverting the actions taken in PrepareHostInterfaceConnection. It returns errors
+// from reading the interface configuration, deleting the OVS ports, or renaming the physical
+// interface so callers can retry. IP address and route restoration after the rename is
+// best-effort, with failures logged.
 func RestoreHostInterfaceConfiguration(brName string, interfaceName string) error {
 	bridgedName := GenerateUplinkInterfaceName(interfaceName)
 	klog.InfoS("Restoring host interface from secondary OVS bridge",
@@ -569,9 +566,7 @@ func RestoreHostInterfaceConfiguration(brName string, interfaceName string) erro
 		"bridge", brName, "interface", interfaceName, "uplink", bridgedName)
 	// rename host interface(eth0~ -> eth0)
 	if err = RenameInterface(bridgedName, interfaceName); err != nil {
-		klog.ErrorS(err, "Failed to restore physical interface name",
-			"bridge", brName, "oldName", bridgedName, "newName", interfaceName)
-		return nil
+		return fmt.Errorf("failed to restore physical interface name for bridge %s: %w", brName, err)
 	}
 	klog.InfoS("Restored physical interface name",
 		"bridge", brName, "oldName", bridgedName, "newName", interfaceName)
