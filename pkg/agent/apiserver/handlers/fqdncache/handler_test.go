@@ -20,7 +20,6 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"net/url"
-	"regexp"
 	"testing"
 	"time"
 
@@ -30,7 +29,6 @@ import (
 
 	"antrea.io/antrea/v2/pkg/agent/apis"
 	"antrea.io/antrea/v2/pkg/agent/types"
-	"antrea.io/antrea/v2/pkg/querier"
 	queriertest "antrea.io/antrea/v2/pkg/querier/testing"
 )
 
@@ -103,49 +101,62 @@ func TestFqdnCacheQuery(t *testing.T) {
 }
 
 func TestNewFilterFromURLQuery(t *testing.T) {
-	tests := []struct {
-		name           string
-		queryParams    url.Values
-		expectedFilter *querier.FQDNCacheFilter
-		expectedError  string
+	assert.Nil(t, newFilterFromURLQuery(url.Values{}), "an empty query has no filter")
+
+	for _, tc := range []struct {
+		name       string
+		domain     string
+		matches    []string
+		notMatches []string
 	}{
 		{
-			name:           "Empty query",
-			queryParams:    url.Values{},
-			expectedFilter: nil,
+			name:       "exact name",
+			domain:     "example.com",
+			matches:    []string{"example.com"},
+			notMatches: []string{"sub.example.com", "example.com.evil", "exampleXcom"},
 		},
 		{
-			name: "Valid regex domain",
-			queryParams: url.Values{
-				"domain": {"example.com"},
-			},
-			expectedFilter: &querier.FQDNCacheFilter{DomainRegex: regexp.MustCompile("^example[.]com$")},
+			name:       "wildcard",
+			domain:     "*.example.com",
+			matches:    []string{"a.example.com", "a.b.example.com"},
+			notMatches: []string{"example.com", "a.example.org", "aXexample.com"},
 		},
 		{
-			name: "Valid regex domain",
-			queryParams: url.Values{
-				"domain": {"*.example.com"},
-			},
-			expectedFilter: &querier.FQDNCacheFilter{DomainRegex: regexp.MustCompile("^.*[.]example[.]com$")},
+			// The cache stores lowercase names, so a name copied from a
+			// policy finds the entries that the policy matches.
+			name:       "mixed case",
+			domain:     "*.Example.COM",
+			matches:    []string{"a.example.com"},
+			notMatches: []string{"example.com"},
 		},
 		{
-			name: "Invalid regex domain",
-			queryParams: url.Values{
-				"domain": {"^example(abc$"},
-			},
-			expectedFilter: nil,
-			expectedError:  "missing closing )",
+			name:       "surrounding spaces",
+			domain:     "  example.com ",
+			matches:    []string{"example.com"},
+			notMatches: []string{" example.com"},
 		},
-	}
-
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			result, err := newFilterFromURLQuery(tt.queryParams)
-			if tt.expectedError != "" {
-				assert.ErrorContains(t, err, tt.expectedError)
-			} else {
-				require.NoError(t, err)
-				assert.Equal(t, tt.expectedFilter, result)
+		{
+			// Only "*" is a wildcard; regexp metacharacters are literal.
+			name:       "regexp metacharacters are literal",
+			domain:     "^example(abc$",
+			matches:    []string{"^example(abc$"},
+			notMatches: []string{"exampleabc", "example(abc"},
+		},
+		{
+			name:       "regexp character class is literal",
+			domain:     "[a-z].example.com",
+			matches:    []string{"[a-z].example.com"},
+			notMatches: []string{"a.example.com"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			result := newFilterFromURLQuery(url.Values{"domain": {tc.domain}})
+			require.NotNil(t, result)
+			for _, name := range tc.matches {
+				assert.True(t, result.DomainRegex.MatchString(name), "%q should match %q", tc.domain, name)
+			}
+			for _, name := range tc.notMatches {
+				assert.False(t, result.DomainRegex.MatchString(name), "%q should not match %q", tc.domain, name)
 			}
 		})
 	}
