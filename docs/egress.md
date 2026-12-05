@@ -228,9 +228,10 @@ allocated from a subnet different from the Node IPs.
 The optional `subnetInfo` field contains the subnet attributes of the IPs in
 this pool. When using a different subnet:
 
-* `gateway` and `prefixLength` must be set. Antrea will route Egress traffic to
-the specified gateway when the destination is not in the same subnet of the
-Egress IP, otherwise route it to the destination directly.
+* `gateway` and `prefixLength` are required and, starting with Antrea v2.8,
+cannot be changed after creation. Antrea routes Egress traffic through the
+gateway for destinations outside the Egress IP's subnet and directly for
+destinations within it.
 
 * Optionally, you can specify `vlan` if the underlying network is expecting it.
 Once set, Antrea will tag Egress traffic leaving the Egress Node with the
@@ -270,13 +271,48 @@ supported in a cluster is 20, which should be sufficient for most cases. If you
 need to have more subnets, please raise an issue with your use case, and we will
 consider revising the limit based on that.
 
-**Note**: When using a CIDR in `ipRanges` that includes the `gateway` IP, Antrea
-will **not** automatically exclude the gateway from the allocatable IP range. If
-the gateway IP is allocated (e.g., as an Egress IP), it will cause networking
-issues. To avoid this, ensure that the gateway IP is not part of any CIDR
-specified in `ipRanges`, or use explicit `start` / `end` ranges that do not
-include the gateway IP. See [#7868](https://github.com/antrea-io/antrea/issues/7868)
-for more information.
+**Note**: Antrea reserves the `gateway` IP when it falls in the allocatable
+portion of a CIDR or an explicit `start` / `end` range, so it cannot be
+allocated to an Egress or Service. Starting with Antrea v2.8, `v1beta1` rejects
+adding or removing `subnetInfo` after creation and changing its `gateway` or
+`prefixLength`. Earlier releases allowed these updates. VLAN IDs can still
+be updated.
+
+The same restrictions apply to the entries in `v1beta2` `spec.subnets`, which
+can also be reordered.
+
+To change immutable subnet settings, delete and recreate the ExternalIPPool,
+or create a replacement with non-overlapping IP ranges and switch resources
+to it. When Antrea observes that the pool is gone, it releases allocations,
+clears the Egress IP from the spec even if manually specified, and clears the
+Service external IP from its status. Recreating the pool with the same name lets
+Antrea allocate IPs again, subject to availability and any explicit requests.
+
+When switching pools, update `spec.externalIPPool` on the Egress and, in the
+same update, clear `spec.egressIP` (`spec.egressIPs` in `v1beta2`) or set it
+to an allocatable IP from the replacement pool. Antrea writes automatically
+allocated IPs to the spec, so changing only the pool can fail validation. For
+a Service, change the `service.antrea.io/external-ip-pool` annotation and, if
+set, clear `spec.loadBalancerIP` or select an allocatable IP from the new pool.
+
+When upgrading from a version that does not reserve the gateway IP, check for
+Egresses whose `spec.egressIP` equals their pool's `spec.subnetInfo.gateway`, and
+Services whose `status.loadBalancer.ingress[].ip` equals that gateway. For
+v1beta2 objects, compare `spec.egressIPs` and Service external IPs against the
+pool's `spec.subnets[].gateway`. Before upgrading, change affected Egresses to use an explicit, available IP other than
+the gateway. Clearing `spec.egressIP` on the old version may allocate the gateway
+again, since it is often the lowest free IP.
+
+After upgrading, the Antrea Controller cannot restore an allocation of the
+gateway IP. An affected Egress gets an `IPAllocated=False` condition and stops
+applying to its Pods, while the gateway IP remains assigned to a Node until the
+Egress is updated. To recover, clear `spec.egressIP` to request automatic
+allocation, or set it to an available IP other than the gateway. Automatic
+allocation after the upgrade excludes the gateway. With v1beta2, update or
+clear `spec.egressIPs` instead.
+
+For affected Services, see the [Service LoadBalancer upgrade
+note](service-loadbalancer.md#gateway-ip-reservation).
 
 ### NodeSelector
 

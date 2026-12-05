@@ -19,6 +19,7 @@ import (
 	"errors"
 	"fmt"
 	"net"
+	"slices"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -88,8 +89,11 @@ type ExternalIPAllocator interface {
 	IPPoolExists(externalIPPool string) bool
 	// IPPoolIPFamilies returns the IP families represented by the IP pool.
 	IPPoolIPFamilies(externalIPPool string) (sets.Set[corev1.IPFamily], error)
-	// IPPoolHasIP checks whether the IP pool contains the given IP.
+	// IPPoolHasIP checks whether the IP pool contains the given IP and it is not reserved.
 	IPPoolHasIP(externalIPPool string, ip net.IP) bool
+	// ValidateIP checks that the IP belongs to the pool and is not reserved, without checking whether it is allocated.
+	// It returns a BadRequest error for an invalid IP request.
+	ValidateIP(externalIPPool string, ip net.IP) error
 	// UpdateIPAllocation marks the IP in the specified ExternalIPPool as occupied.
 	UpdateIPAllocation(externalIPPool string, ip net.IP) error
 	// ReleaseIP releases the IP to the IP pool.
@@ -218,34 +222,10 @@ func (c *ExternalIPPoolController) createOrUpdateIPAllocator(ipPool *antreacrds.
 		existingIPRanges.Insert(multiIPAllocator.Names()...)
 	}
 
-	for idx := range ipPool.Spec.IPRanges {
-		ipRange := &ipPool.Spec.IPRanges[idx]
-		ipAllocator, err := func() (*ipallocator.SingleIPAllocator, error) {
-			if ipRange.CIDR != "" {
-				_, ipNet, err := net.ParseCIDR(ipRange.CIDR)
-				if err != nil {
-					return nil, err
-				}
-				// Must use normalized IPNet string to check if the IP range exists. Otherwise non-strict CIDR like
-				// 192.168.0.1/24 will be considered new even if it doesn't change.
-				// Validating or normalizing the input CIDR should be a better solution but the externalIPPools that
-				// have been created will still have this issue, so we just normalize the CIDR when using it.
-				if existingIPRanges.Has(ipNet.String()) {
-					return nil, nil
-				}
-				// Don't use the IPv4 network's broadcast address.
-				var reservedIPs []net.IP
-				if utilnet.IsIPv4CIDR(ipNet) {
-					reservedIPs = append(reservedIPs, iputil.GetLocalBroadcastIP(ipNet))
-				}
-				return ipallocator.NewCIDRAllocator(ipNet, reservedIPs)
-			} else {
-				if existingIPRanges.Has(fmt.Sprintf("%s-%s", ipRange.Start, ipRange.End)) {
-					return nil, nil
-				}
-				return ipallocator.NewIPRangeAllocator(net.ParseIP(ipRange.Start), net.ParseIP(ipRange.End))
-			}
-		}()
+	gatewayIPs := poolGatewayIPs(ipPool)
+
+	for _, ipRange := range ipPool.Spec.IPRanges {
+		ipAllocator, err := newRangeAllocator(ipRange, gatewayIPs, existingIPRanges)
 		if err != nil {
 			klog.ErrorS(err, "Failed to create IPAllocator", "ipRange", ipRange)
 			continue
@@ -260,6 +240,41 @@ func (c *ExternalIPPoolController) createOrUpdateIPAllocator(ipPool *antreacrds.
 	c.ipAllocatorMap[ipPool.Name] = multiIPAllocator
 	c.queue.Add(ipPool.Name)
 	return changed
+}
+
+func poolGatewayIPs(pool *antreacrds.ExternalIPPool) []net.IP {
+	var ips []net.IP
+	for _, subnet := range pool.Spec.Subnets {
+		ips = append(ips, net.ParseIP(subnet.Gateway))
+	}
+	return ips
+}
+
+// newRangeAllocator skips ranges already tracked by the controller.
+func newRangeAllocator(ipRange antreacrds.IPRange, gatewayIPs []net.IP, existingRanges sets.Set[string]) (*ipallocator.SingleIPAllocator, error) {
+	if ipRange.CIDR != "" {
+		_, ipNet, err := net.ParseCIDR(ipRange.CIDR)
+		if err != nil {
+			return nil, err
+		}
+		// Existing pools may specify non-canonical CIDRs. Compare their normalized names.
+		if existingRanges.Has(ipNet.String()) {
+			return nil, nil
+		}
+		reservedIPs := gatewayIPs
+		if utilnet.IsIPv4CIDR(ipNet) {
+			reservedIPs = append(slices.Clone(gatewayIPs), iputil.GetLocalBroadcastIP(ipNet))
+		}
+		return ipallocator.NewCIDRAllocator(ipNet, reservedIPs)
+	}
+	start, end := net.ParseIP(ipRange.Start), net.ParseIP(ipRange.End)
+	if start == nil || end == nil {
+		return nil, fmt.Errorf("invalid IP range %s-%s", ipRange.Start, ipRange.End)
+	}
+	if existingRanges.Has(fmt.Sprintf("%s-%s", start, end)) {
+		return nil, nil
+	}
+	return ipallocator.NewIPRangeAllocator(start, end, gatewayIPs...)
 }
 
 // deleteIPAllocator deletes the IP allocator of the given IP pool.
@@ -321,6 +336,9 @@ func (c *ExternalIPPoolController) UpdateIPAllocation(poolName string, ip net.IP
 	ipAllocator, exists := c.getIPAllocator(poolName)
 	if !exists {
 		return ErrExternalIPPoolNotFound
+	}
+	if ipAllocator.IsReserved(ip) {
+		return c.reservedIPError(poolName, ip)
 	}
 	err := ipAllocator.AllocateIP(ip)
 	if err != nil {
@@ -387,7 +405,66 @@ func (c *ExternalIPPoolController) IPPoolHasIP(poolName string, ip net.IP) bool 
 	if !exists {
 		return false
 	}
-	return allocator.Has(ip)
+	return allocator.Has(ip) && !allocator.IsReserved(ip)
+}
+
+// ValidateIP checks pool membership and reservations. An IP which is already allocated is still valid.
+func (c *ExternalIPPoolController) ValidateIP(poolName string, ip net.IP) error {
+	allocator, exists := c.getIPAllocator(poolName)
+	if exists {
+		if allocator.IsReserved(ip) {
+			return apierrors.NewBadRequest(c.reservedIPError(poolName, ip).Error())
+		}
+		if allocator.Has(ip) {
+			return nil
+		}
+	}
+	// The informer handler may not have installed all ranges yet. Check a fresh Pool without
+	// modifying the allocator used for reconciliation.
+	if c.crdClient != nil {
+		pool, err := c.crdClient.CrdV1beta2().ExternalIPPools().Get(context.TODO(), poolName, metav1.GetOptions{})
+		switch {
+		case apierrors.IsNotFound(err):
+			return apierrors.NewBadRequest(fmt.Sprintf("ExternalIPPool %s does not exist", poolName))
+		case err != nil:
+			return fmt.Errorf("failed to get ExternalIPPool %s: %w", poolName, err)
+		default:
+			gatewayIPs := poolGatewayIPs(pool)
+			for _, ipRange := range pool.Spec.IPRanges {
+				rangeAllocator, err := newRangeAllocator(ipRange, gatewayIPs, nil)
+				if err != nil {
+					return fmt.Errorf("failed to check IP %s in ExternalIPPool %s: %w", ip, poolName, err)
+				}
+				if rangeAllocator.IsReserved(ip) {
+					return apierrors.NewBadRequest(reservedIPError(poolName, ip, pool.Spec.Subnets).Error())
+				}
+				if rangeAllocator.Has(ip) {
+					return nil
+				}
+			}
+		}
+	} else if !exists {
+		return apierrors.NewBadRequest(fmt.Sprintf("ExternalIPPool %s does not exist", poolName))
+	}
+	return apierrors.NewBadRequest(fmt.Sprintf("IP %s is not within the IP range", ip))
+}
+
+func (c *ExternalIPPoolController) reservedIPError(poolName string, ip net.IP) error {
+	var subnets []antreacrds.SubnetInfo
+	pool, err := c.externalIPPoolLister.Get(poolName)
+	if err == nil {
+		subnets = pool.Spec.Subnets
+	}
+	return reservedIPError(poolName, ip, subnets)
+}
+
+func reservedIPError(poolName string, ip net.IP, subnets []antreacrds.SubnetInfo) error {
+	for _, subnet := range subnets {
+		if ip.Equal(net.ParseIP(subnet.Gateway)) {
+			return fmt.Errorf("IP %s is reserved as the subnet gateway in ExternalIPPool %s", ip, poolName)
+		}
+	}
+	return fmt.Errorf("IP %s is reserved in ExternalIPPool %s", ip, poolName)
 }
 
 func (c *ExternalIPPoolController) IPPoolExists(pool string) bool {
