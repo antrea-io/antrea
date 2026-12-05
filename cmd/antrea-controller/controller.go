@@ -42,6 +42,7 @@ import (
 
 	mcinformers "antrea.io/antrea/v2/multicluster/pkg/client/informers/externalversions"
 	"antrea.io/antrea/v2/pkg/apis"
+	crdv1beta1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 	"antrea.io/antrea/v2/pkg/apiserver"
 	"antrea.io/antrea/v2/pkg/apiserver/certificate"
 	"antrea.io/antrea/v2/pkg/apiserver/openapi"
@@ -49,6 +50,7 @@ import (
 	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions"
 	crdv1a2informers "antrea.io/antrea/v2/pkg/client/informers/externalversions/crd/v1alpha2"
 	"antrea.io/antrea/v2/pkg/clusteridentity"
+	"antrea.io/antrea/v2/pkg/controller/antreanodeconfig"
 	"antrea.io/antrea/v2/pkg/controller/certificatesigningrequest"
 	"antrea.io/antrea/v2/pkg/controller/egress"
 	egressstore "antrea.io/antrea/v2/pkg/controller/egress/store"
@@ -215,7 +217,17 @@ func run(o *Options) error {
 	controllerQuerier := querier.NewControllerQuerier(networkPolicyController, o.config.APIPort)
 
 	externalNodeEnabled := features.DefaultFeatureGate.Enabled(features.ExternalNode)
-	controllerMonitor := monitor.NewControllerMonitor(crdClient, nodeInformer, externalNodeInformer, controllerQuerier, externalNodeEnabled)
+	controllerMonitor := monitor.NewControllerMonitor(crdClient, client.CoreV1().Nodes(), nodeInformer, externalNodeInformer, controllerQuerier, externalNodeEnabled)
+	var nodeConfigStatusController *antreanodeconfig.StatusController
+	if features.DefaultFeatureGate.Enabled(features.AntreaNodeConfig) {
+		antreaNodeConfigInformer := crdInformerFactory.Crd().V1alpha1().AntreaNodeConfigs()
+		antreaAgentInfoInformer := crdInformerFactory.Crd().V1beta1().AntreaAgentInfos()
+		if err := antreaAgentInfoInformer.Informer().SetTransform(trimAgentInfo); err != nil {
+			return fmt.Errorf("failed to set AntreaAgentInfo transform: %w", err)
+		}
+		nodeConfigStatusController = antreanodeconfig.NewStatusController(crdClient,
+			antreaNodeConfigInformer, antreaAgentInfoInformer, nodeInformer)
+	}
 
 	var egressController *egress.EgressController
 	var externalIPPoolController *externalippool.ExternalIPPoolController
@@ -349,6 +361,9 @@ func run(o *Options) error {
 	go clusterIdentityAllocator.Run(stopCh)
 
 	go controllerMonitor.Run(stopCh)
+	if nodeConfigStatusController != nil {
+		go nodeConfigStatusController.Run(stopCh)
+	}
 
 	// It starts dispatching group updates to consumers, should start individually.
 	// If it's not running, adding Pods/Entities to groupEntityIndex may be blocked because of full channel.
@@ -579,4 +594,22 @@ func createAPIServerConfig(kubeconfig string,
 		antreaIPAMController,
 		bundleCollectionStore,
 		traceflowController), nil
+}
+
+// trimAgentInfo retains only fields read by the AntreaNodeConfig StatusController.
+// This informer is not used to update AntreaAgentInfos.
+func trimAgentInfo(obj interface{}) (interface{}, error) {
+	info, ok := obj.(*crdv1beta1.AntreaAgentInfo)
+	if !ok {
+		return obj, nil
+	}
+	trimmed := &crdv1beta1.AntreaAgentInfo{
+		TypeMeta:         info.TypeMeta,
+		ObjectMeta:       info.ObjectMeta,
+		NodeRef:          info.NodeRef,
+		AgentConditions:  info.AgentConditions,
+		AntreaNodeConfig: info.AntreaNodeConfig,
+	}
+	trimmed.ManagedFields = nil
+	return trimmed, nil
 }

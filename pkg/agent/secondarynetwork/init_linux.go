@@ -25,6 +25,8 @@ import (
 
 	netdefclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	"github.com/ovn-kubernetes/libovsdb/client"
+	"k8s.io/apimachinery/pkg/api/meta"
+	"k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -37,6 +39,7 @@ import (
 	"antrea.io/antrea/v2/pkg/agent/secondarynetwork/podwatch"
 	agenttypes "antrea.io/antrea/v2/pkg/agent/types"
 	"antrea.io/antrea/v2/pkg/agent/util"
+	crdv1beta1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 	crdlisters "antrea.io/antrea/v2/pkg/client/listers/crd/v1beta1"
 	agentconfig "antrea.io/antrea/v2/pkg/config/agent"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
@@ -55,8 +58,6 @@ const (
 )
 
 var (
-	errStaleBridgeInUse = errors.New("secondary OVS bridge is in use")
-
 	// Funcs which will be overridden with mock funcs in tests.
 	interfaceByNameFn = net.InterfaceByName
 	// func(bridge, ifName, ifOFPort, externalIDs, mtu) (bridgedName, alreadyExists, error)
@@ -67,16 +68,6 @@ var (
 	// legacy desired secondary bridge. Overridden in tests.
 	findStartupSecondaryBridgeFn = findStartupSecondaryBridge
 )
-
-// effectiveOVSBridge returns the desired OVS bridge for this node. When AntreaNodeConfig
-// drives the bridge, only snapshots delivered on the notify channel are used.
-// When ANC is disabled, only static agent config is consulted.
-func (c *Controller) effectiveOVSBridge() *agenttypes.OVSBridgeConfig {
-	if c.dynamicBridgeReconcile {
-		return effectiveSecondaryOVSBridgeFromSnapshot(c.latestANCSnapshot.Load(), c.secNetConfig, c.primaryOVSBridgeName)
-	}
-	return ovsBridgeFromStatic(c.secNetConfig)
-}
 
 // enqueue adds the single reconciliation key to the work queue.
 func (c *Controller) enqueue() {
@@ -97,6 +88,7 @@ func NewController(
 	ancUpdateSubscriber channel.Subscriber,
 ) (*Controller, error) {
 	c := &Controller{
+		statusUpdates:        make(chan struct{}, 1),
 		secNetConfig:         secNetConfig,
 		nodeName:             nodeConfig.Name,
 		primaryOVSBridgeName: nodeConfig.OVSBridge,
@@ -276,7 +268,7 @@ func (c *Controller) processNextItem() bool {
 // current bridge state once after Agent startup, then reconciles that state
 // against the same snapshot. Startup initialization is retried as a unit after
 // transient failures and committed only after PodController restoration succeeds.
-func (c *Controller) syncBridge() error {
+func (c *Controller) syncBridge() (syncErr error) {
 	c.bridgeSyncMutex.Lock()
 	defer c.bridgeSyncMutex.Unlock()
 
@@ -286,26 +278,58 @@ func (c *Controller) syncBridge() error {
 	if c.dynamicBridgeReconcile && c.queue.ShuttingDown() {
 		return nil
 	}
+	// Associate the result with exactly the snapshot used for this reconciliation.
+	// A newer snapshot may arrive while OVS or netlink operations are running.
+	snap := c.latestANCSnapshot.Load()
+	var desired *agenttypes.OVSBridgeConfig
+	defer func() { c.updateSecondaryNetworkStatus(snap, desired, syncErr) }()
 
-	// When the AntreaNodeConfig lister returns an error, skip reconciliation
-	// instead of deleting the current bridge. A transient error should not tear
-	// down a working secondary network. The static config does not depend on the
-	// AntreaNodeConfig lister and takes precedence over it, so a static bridge
-	// must still be reconciled when the lister is unavailable.
+	var configErr error
 	if c.dynamicBridgeReconcile {
-		if snap := c.latestANCSnapshot.Load(); snap != nil && snap.AntreaNodeConfigListError != "" {
-			if c.secNetConfig == nil || len(c.secNetConfig.OVSBridges) == 0 {
-				klog.ErrorS(errors.New(snap.AntreaNodeConfigListError), "Skipping secondary bridge reconciliation due to AntreaNodeConfig list error")
-				return nil
-			}
+		staticConfig := c.secNetConfig != nil && len(c.secNetConfig.OVSBridges) > 0
+		// A transient list error must not tear down a working secondary bridge.
+		// Static configuration takes precedence and does not depend on the lister.
+		if !staticConfig && snap != nil && !snap.Ready {
+			klog.InfoS("Skipping secondary bridge reconciliation because AntreaNodeConfig snapshot is not ready")
+			return nil
 		}
+		desired, configErr = effectiveSecondaryOVSBridgeFromSnapshot(snap, c.secNetConfig, c.primaryOVSBridgeName)
+		if !staticConfig {
+			c.clearStaleSecondaryNetworkStatus(snap)
+		}
+	} else {
+		desired = ovsBridgeFromStatic(c.secNetConfig)
 	}
-
-	desired := c.effectiveOVSBridge()
 	if err := c.initializeBridgeState(desired); err != nil {
 		return err
 	}
+	if configErr != nil {
+		// Restore existing Pod interfaces even when the target is invalid, but
+		// do not interpret an invalid bridge as a request to delete that bridge.
+		return configErr
+	}
 	return c.reconcileBridge(desired)
+}
+
+// clearStaleSecondaryNetworkStatus clears the cached status when reconciling a
+// different AntreaNodeConfig UID or generation so an earlier Ready=True result
+// cannot be reused if that configuration is reselected mid-reconciliation.
+func (c *Controller) clearStaleSecondaryNetworkStatus(snap *antreanodeconfig.Snapshot) {
+	var uid types.UID
+	var generation int64
+	if snap != nil && snap.AntreaNodeConfig != nil {
+		uid = snap.AntreaNodeConfig.UID
+		generation = snap.AntreaNodeConfig.Generation
+	}
+	c.statusMutex.Lock()
+	defer c.statusMutex.Unlock()
+	if c.secondaryNetworkStatus == nil {
+		return
+	}
+	ready := meta.FindStatusCondition(c.secondaryNetworkStatus.Conditions, string(crdv1beta1.SecondaryNetworkConditionReady))
+	if c.secondaryNetworkStatus.ConfigUID != uid || ready == nil || ready.ObservedGeneration != generation {
+		c.secondaryNetworkStatus = nil
+	}
 }
 
 // initializeBridgeState initializes the current bridge state once after Agent
@@ -345,8 +369,8 @@ func (c *Controller) initializeBridgeState(desired *agenttypes.OVSBridgeConfig) 
 // reconcileBridge uses the cached current bridge client to reconcile the
 // desired configuration:
 //
-//   - same bridge name as current → keep the bridge, update physical interfaces,
-//     and cancel an in-progress drain.
+//   - same bridge name as current → recreate the bridge if missing, update physical
+//     interfaces, and cancel an in-progress drain.
 //   - different bridge name → drain Pod-owned resources from the old bridge,
 //     delete it, then create the new bridge.
 //   - interfaces with allowedVLANs are configured as OVS trunk ports.
@@ -362,6 +386,35 @@ func (c *Controller) reconcileBridge(desired *agenttypes.OVSBridgeConfig) error 
 	}
 
 	if desired != nil && currentBrName == desired.BridgeName {
+		// GetPortList treats a missing bridge as empty, so verify the bridge exists
+		// before reconciling a configuration without physical interfaces.
+		if _, err := currentClient.GetExternalIDs(); err != nil {
+			if !errors.Is(err, client.ErrNotFound) {
+				return fmt.Errorf("failed to query OVS bridge %s: %w", desired.BridgeName, err)
+			}
+			// Pause new VLAN interfaces while preserving Pod cleanup. Rebuilding a
+			// lost bridge can proceed even when Pod interfaces remain in the store.
+			c.podController.DrainOVSBridge()
+			// A startup-discovered bridge may have no successfully reconciled
+			// configuration, so its previous host uplink cannot be inferred here.
+			if previous := c.effectiveBridgeCfg; previous != nil && len(previous.PhysicalInterfaces) == 1 {
+				// The old host port may be gone while its renamed kernel uplink remains.
+				ifaceName := previous.PhysicalInterfaces[0].Name
+				if err := restoreHostInterfaceConfigFn(currentBrName, ifaceName); err != nil {
+					return fmt.Errorf("failed to restore host interface %s on missing OVS bridge %s: %w",
+						ifaceName, currentBrName, err)
+				}
+			}
+			// The cached client still references the old UUID. Resolve by name
+			// with a fresh client in case a replacement bridge already exists.
+			newClient, err := createOVSBridge(desired.BridgeName, c.ovsdbClient)
+			if err != nil {
+				return err
+			}
+			c.ovsBridgeClient = newClient
+			currentClient = newClient
+			c.effectiveBridgeCfg = nil
+		}
 		// Case: same bridge name - update physical interfaces in-place.
 		// effectiveBridgeCfg is updated only after all same-bridge mutations succeed,
 		// so a retry does not skip partially-applied host-connection changes.
@@ -410,11 +463,11 @@ func (c *Controller) reconcileBridge(desired *agenttypes.OVSBridgeConfig) error 
 	}
 	if desired != nil {
 		newClient, err := c.createAndConfigureBridge(desired)
+		c.ovsBridgeClient = newClient
 		if err != nil {
 			return err
 		}
 		c.podController.SetOVSBridgeClient(newClient)
-		c.ovsBridgeClient = newClient
 		c.effectiveBridgeCfg = desired
 		klog.InfoS("Secondary OVS bridge transition completed",
 			"previousBridge", currentBrName, "currentBridge", desired.BridgeName)
@@ -437,10 +490,10 @@ func (c *Controller) createAndConfigureBridge(desired *agenttypes.OVSBridgeConfi
 		return nil, err
 	}
 	if err := newClient.SetMcastSnooping(desired.EnableMulticastSnooping); err != nil {
-		return nil, fmt.Errorf("failed to set multicast snooping on OVS bridge %s: %w", desired.BridgeName, err)
+		return newClient, fmt.Errorf("failed to set multicast snooping on OVS bridge %s: %w", desired.BridgeName, err)
 	}
 	if err := updatePhysicalInterfaces(newClient, desired); err != nil {
-		return nil, err
+		return newClient, err
 	}
 	return newClient, nil
 }

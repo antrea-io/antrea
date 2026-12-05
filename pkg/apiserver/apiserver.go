@@ -375,9 +375,8 @@ func installHandlers(c *ExtraConfig, s *genericapiserver.GenericAPIServer) {
 	pcValidator := controllerpacketcapture.NewValidator(c.k8sClient, env.GetAntreaNamespace())
 	s.Handler.NonGoRestfulMux.HandleFunc("/validate/packetcapture", webhook.HandlerForValidateFunc(pcValidator.Validate))
 
-	if features.DefaultFeatureGate.Enabled(features.AntreaNodeConfig) {
-		s.Handler.NonGoRestfulMux.HandleFunc("/validate/antreanodeconfig", webhook.HandlerForValidateFunc(antreanodeconfig.Validate))
-	}
+	// The chart installs the AntreaNodeConfig validating webhook regardless of the feature gate.
+	s.Handler.NonGoRestfulMux.HandleFunc("/validate/antreanodeconfig", webhook.HandlerForValidateFunc(antreanodeconfig.Validate))
 }
 
 func DefaultCAConfig() *certificate.CAConfig {
