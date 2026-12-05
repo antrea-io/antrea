@@ -391,10 +391,25 @@ To allocate an IPv6 address from an IPv6 IPPool:
 }
 ```
 
-Multiple IPPools can be specified to allocate multiple IPs from each IPPool for
-the secondary network. For example, you can specify one IPPool to allocate an
-IPv4 address and another IPPool to allocate an IPv6 address in the dual-stack
-case.
+Multiple IPPools may be listed in the `ippools` field. Antrea allocates **at most
+one IPv4 and one IPv6 address** per secondary network attachment, matching
+primary Pod IPAM behavior. Pools are tried **in list order**:
+
+- For dual-stack, specify one IPv4 IPPool and one IPv6 IPPool to obtain one
+  address per family.
+- Multiple pools of the **same** IP family act as **ordered fallbacks**: Antrea
+  allocates from the first pool that has free addresses, then stops for that
+  family. Additional pools of the same family are consulted only when earlier
+  pools are exhausted.
+
+**Note:** Before Antrea v2.8, secondary network IPAM could assign one address
+from **every** listed pool of the same family. If a
+`NetworkAttachmentDefinition` lists two IPv4 pools hoping to place two IPv4
+addresses from different subnets on one interface, only **one** IPv4 is
+allocated after upgrade when the attachment is created or recreated. To use
+multiple subnets on secondary interfaces, use separate secondary network
+attachments (typically one IPPool per attachment) instead of multiple
+same-family pools in a single attachment.
 
 ```json
 {
