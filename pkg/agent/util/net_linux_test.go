@@ -21,6 +21,8 @@ import (
 	"fmt"
 	"net"
 	"os/exec"
+	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/containernetworking/plugins/pkg/ns"
@@ -59,6 +61,7 @@ type mockLink struct {
 	masterIndex  int
 	hardwareAddr net.HardwareAddr
 	altNames     []string
+	alias        string
 }
 
 func (l mockLink) Attrs() *netlink.LinkAttrs {
@@ -68,7 +71,171 @@ func (l mockLink) Attrs() *netlink.LinkAttrs {
 		MasterIndex:  l.masterIndex,
 		HardwareAddr: l.hardwareAddr,
 		AltNames:     l.altNames,
+		Alias:        l.alias,
 	}
+}
+
+func TestClearHostInterfaceRenameAliasPreservesUnrelatedAlias(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	link := mockLink{name: "eth1", alias: "managed-by-another-process"}
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(link, nil)
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
+}
+
+func TestRemoveInterfaceAltNameDoesNotModifyLinkFoundByAlternateName(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	link := mockLink{name: "eth1~", altNames: []string{"eth1"}}
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(link, nil)
+	})
+	t.Cleanup(cleanup)
+
+	err := RemoveInterfaceAltName("eth1", "eth1")
+	require.ErrorContains(t, err, "resolved to alternate name of eth1~")
+}
+
+func TestHostInterfaceRenameAliasPreservesOriginalAlias(t *testing.T) {
+	originalAlias := "configured-by-admin"
+	markedAlias := hostInterfaceRenameAliasPrefix + strconv.Itoa(len(originalAlias)) + ":" + originalAlias
+	link := mockLink{name: "eth1", alias: originalAlias}
+	markedLink := mockLink{name: "eth1", alias: markedAlias}
+	ctrl := gomock.NewController(t)
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		gomock.InOrder(
+			mockNetlink.LinkByName("eth1").Return(link, nil),
+			mockNetlink.LinkSetAlias(link, markedAlias).Return(nil),
+		)
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, setHostInterfaceRenameMarker("eth1"))
+
+	ctrl = gomock.NewController(t)
+	cleanup = mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(markedLink, nil)
+	})
+	t.Cleanup(cleanup)
+	// An Antrea marker already present after an interrupted attempt is idempotent.
+	require.NoError(t, setHostInterfaceRenameMarker("eth1"))
+
+	ctrl = gomock.NewController(t)
+	cleanup = mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(markedLink, nil)
+	})
+	t.Cleanup(cleanup)
+	marked, err := HasHostInterfaceRenameMarker("eth1")
+	require.NoError(t, err)
+	assert.True(t, marked)
+
+	ctrl = gomock.NewController(t)
+	cleanup = mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(markedLink, nil)
+		mockNetlink.LinkSetAlias(markedLink, originalAlias).Return(nil)
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
+}
+
+func TestHostInterfaceRenameMarkerUsesAltNameForLongAlias(t *testing.T) {
+	originalAlias := strings.Repeat("a", maxLinuxInterfaceAliasLength)
+	link := mockLink{name: "eth1", index: 17, alias: originalAlias}
+	markerAltName := hostInterfaceRenameAltName(link.index)
+	markedLink := mockLink{
+		name:     "eth1",
+		index:    link.index,
+		alias:    originalAlias,
+		altNames: []string{markerAltName},
+	}
+	ctrl := gomock.NewController(t)
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(link, nil)
+		mockNetlink.LinkAddAltName(link, markerAltName).Return(nil)
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, setHostInterfaceRenameMarker("eth1"))
+
+	ctrl = gomock.NewController(t)
+	cleanup = mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(markedLink, nil)
+		mockNetlink.LinkDelAltName(markedLink, markerAltName).Return(nil)
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
+}
+
+func TestHostInterfaceRenameMarkerAltNameIsPerInterface(t *testing.T) {
+	assert.NotEqual(t, hostInterfaceRenameAltName(1), hostInterfaceRenameAltName(2))
+}
+
+func TestHostInterfaceRenameMarkerContinuesIfLongAliasMarkerCannotBeSet(t *testing.T) {
+	originalAlias := strings.Repeat("a", maxLinuxInterfaceAliasLength)
+	link := mockLink{name: "eth1", index: 17, alias: originalAlias}
+	ctrl := gomock.NewController(t)
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(link, nil)
+		mockNetlink.LinkAddAltName(link, hostInterfaceRenameAltName(link.index)).Return(fmt.Errorf("operation not supported"))
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, setHostInterfaceRenameMarker("eth1"))
+}
+
+func TestClearHostInterfaceRenameAliasPreservesMarkerWhenNameIsAlternate(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	link := mockLink{
+		name:     "eth1~",
+		altNames: []string{"eth1"},
+		alias:    hostInterfaceRenameAliasPrefix + "8:admin-al",
+	}
+	cleanup := mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1").Return(link, nil)
+	})
+	t.Cleanup(cleanup)
+	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
+}
+
+func TestRenameMarkerSurvivesAltNameFailureAndRecovers(t *testing.T) {
+	marker := HostInterfaceRenameAlias
+	physical := mockLink{name: "eth1", alias: marker}
+	renamed := mockLink{name: "eth1~", altNames: []string{"eth1"}, alias: marker}
+	renamedWithoutConflict := mockLink{name: "eth1~", alias: marker}
+	restored := mockLink{name: "eth1", alias: marker}
+	ctrl := gomock.NewController(t)
+	cleanup := mockUtilNetlink(ctrl, func(m *netlinktest.MockInterfaceMockRecorder) {
+		gomock.InOrder(
+			// The kernel rename succeeds, but deleting the generated old-name
+			// altname fails, causing RenameInterface to report an error.
+			m.LinkByName("eth1").Return(physical, nil),
+			m.LinkSetDown(physical).Return(nil),
+			m.LinkSetName(physical, "eth1~").Return(nil),
+			m.LinkSetUp(physical).Return(nil),
+			m.LinkByName("eth1~").Return(renamed, nil),
+			m.LinkDelAltName(renamed, "eth1").Return(errTestInvalid),
+			// Cleanup via the old name resolves the renamed link, so the primary
+			// name check must preserve the marker.
+			m.LinkByName("eth1").Return(renamed, nil),
+			// Recovery removes the conflicting altname before renaming back.
+			m.LinkByName("eth1~").Return(renamed, nil),
+			m.LinkDelAltName(renamed, "eth1").Return(nil),
+			m.LinkByName("eth1~").Return(renamedWithoutConflict, nil),
+			m.LinkSetDown(renamedWithoutConflict).Return(nil),
+			m.LinkSetName(renamedWithoutConflict, "eth1").Return(nil),
+			m.LinkSetUp(renamedWithoutConflict).Return(nil),
+			m.LinkByName("eth1").Return(restored, nil),
+			// Once restored as the primary name, marker cleanup succeeds.
+			m.LinkByName("eth1").Return(restored, nil),
+			m.LinkSetAlias(restored, "").Return(nil),
+		)
+	})
+	t.Cleanup(cleanup)
+
+	require.ErrorContains(t, RenameInterface("eth1", "eth1~"), "failed to remove AltName")
+	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
+	assert.True(t, IsHostInterfaceRenameAlias(renamed.Attrs().Alias))
+	require.NoError(t, RemoveInterfaceAltName("eth1~", "eth1"))
+	require.NoError(t, RenameInterface("eth1~", "eth1"))
+	require.NoError(t, ClearHostInterfaceRenameAlias("eth1"))
 }
 
 func (l mockLink) Type() string {
