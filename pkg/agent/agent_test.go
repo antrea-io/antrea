@@ -1153,10 +1153,11 @@ func TestDeleteStaleFlowsWithRetry(t *testing.T) {
 // reconnectionTest runs restoreOVSOnReconnection with mocks which fake OVS, and records the times
 // at which the steps run, relative to the start of the test. It must run in a synctest bubble.
 type reconnectionTest struct {
-	ofConnCh chan struct{}
-	stopCh   chan struct{}
-	done     chan struct{}
-	start    time.Time
+	ofConnCh              chan struct{}
+	stopCh                chan struct{}
+	done                  chan struct{}
+	flowRestoreCompleteCh chan struct{}
+	start                 time.Time
 
 	mutex sync.Mutex
 	// connected is whether the fake OpenFlow connection is up.
@@ -1175,6 +1176,7 @@ type reconnectionTestConfig struct {
 	// replayErr and portConfigErr return the error of the n-th call, starting from 1, to
 	// ReplayFlows and SetPortNoFlood. If they are nil, every call succeeds.
 	replayErr, portConfigErr func(n int) error
+	startupFlowsPending      bool
 	// ovsdbErrUntil is the time, relative to the start of the test, until which OVSDB calls
 	// fail. The OVSDB client waits for the connection when it is down, so this is another error,
 	// e.g. a failed transaction.
@@ -1195,6 +1197,13 @@ func startReconnectionTest(t *testing.T, cfg reconnectionTestConfig) *reconnecti
 		stopCh:   make(chan struct{}),
 		done:     make(chan struct{}),
 		start:    time.Now(),
+	}
+	if cfg.startupFlowsPending {
+		rt.flowRestoreCompleteCh = make(chan struct{})
+	}
+	var flowRestoreWaitRemovedCh chan error
+	if cfg.startupFlowsPending {
+		flowRestoreWaitRemovedCh = make(chan error, 1)
 	}
 	callErr := func(errFn func(int) error, n int) error {
 		if errFn == nil {
@@ -1244,17 +1253,23 @@ func startReconnectionTest(t *testing.T, cfg reconnectionTestConfig) *reconnecti
 	}).AnyTimes()
 
 	initializer := &Initializer{
-		ofClient:        mockOFClient,
-		ovsBridgeClient: mockOVSBridgeClient,
-		ovsCtlClient:    mockOVSCtlClient,
-		ifaceStore:      ifaceStore,
-		stopCh:          rt.stopCh,
+		ofClient:                 mockOFClient,
+		ovsBridgeClient:          mockOVSBridgeClient,
+		ovsCtlClient:             mockOVSCtlClient,
+		ifaceStore:               ifaceStore,
+		stopCh:                   rt.stopCh,
+		flowRestoreCompleteCh:    rt.flowRestoreCompleteCh,
+		flowRestoreWaitRemovedCh: flowRestoreWaitRemovedCh,
 	}
 	go func() {
 		defer close(rt.done)
 		initializer.restoreOVSOnReconnection(rt.ofConnCh)
 	}()
 	return rt
+}
+
+func (rt *reconnectionTest) completeStartup() {
+	close(rt.flowRestoreCompleteCh)
 }
 
 // reconnect notifies a reconnection to OVS, after an ovs-vswitchd restart which set
@@ -1313,6 +1328,24 @@ func TestRestoreOVSOnReconnection(t *testing.T) {
 			assert.Equal(t, []time.Duration{0}, rt.portConfigTimes)
 			// flow-restore-wait is only removed once the replay succeeds.
 			assert.Equal(t, []time.Duration{3 * time.Second}, rt.flagRemovalTimes)
+		})
+	})
+
+	t.Run("waits for startup flows before removing flow-restore-wait", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			rt := startReconnectionTest(t, reconnectionTestConfig{startupFlowsPending: true})
+			rt.reconnect()
+			rt.advance(time.Second)
+			assert.Empty(t, rt.flagRemovalTimes)
+			assert.True(t, rt.flowRestoreWait)
+
+			rt.completeStartup()
+			rt.advance(time.Second)
+			rt.stop()
+
+			assert.Equal(t, []time.Duration{0}, rt.replayTimes)
+			assert.Len(t, rt.flagRemovalTimes, 1)
+			assert.False(t, rt.flowRestoreWait)
 		})
 	})
 
