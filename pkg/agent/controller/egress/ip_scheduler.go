@@ -15,6 +15,7 @@
 package egress
 
 import (
+	"net"
 	"slices"
 	"sort"
 	"strconv"
@@ -44,9 +45,9 @@ const (
 // scheduleEventHandler is a callback when an Egress is rescheduled.
 type scheduleEventHandler func(egress string)
 
-// scheduleResult is the schedule result of an Egress, including the effective Egress IP and Node.
+// scheduleResult is the schedule result of an Egress, including the effective Egress IPs and Node.
 type scheduleResult struct {
-	ip   string
+	ips  []string
 	node string
 	err  error
 }
@@ -252,18 +253,18 @@ func (s *egressIPScheduler) AddEventHandler(handler scheduleEventHandler) {
 	s.eventHandlers = append(s.eventHandlers, handler)
 }
 
-func (s *egressIPScheduler) GetEgressIPAndNode(egress string) (string, string, error, bool) {
+func (s *egressIPScheduler) GetEgressIPsAndNode(egress string) ([]string, string, error, bool) {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
 
 	result, exists := s.scheduleResults[egress]
 	if !exists {
-		return "", "", nil, false
+		return nil, "", nil, false
 	}
 	if result.err != nil {
-		return "", "", result.err, false
+		return nil, "", result.err, false
 	}
-	return result.ip, result.node, nil, true
+	return slices.Clone(result.ips), result.node, nil, true
 }
 
 // EgressesByCreationTimestamp sorts a list of Egresses by creation timestamp.
@@ -323,11 +324,9 @@ func (s *egressIPScheduler) getMaxEgressIPsByNode(nodeName string) int {
 	return s.maxEgressIPsPerNode
 }
 
-// schedule takes the spec of Egress and ExternalIPPool and the state of memberlist cluster as inputs, generates
-// scheduling results deterministically. When every Node's capacity is sufficient, each Egress's schedule is independent
-// and is only determined by the consistent hash map. When any Node's capacity is insufficient, one Egress's schedule
-// may be affected by Egresses created before it. It will be triggerred when any schedulable Egress changes or the state
-// of memberlist cluster changes, and will notify Egress schedule event subscribers of Egresses that are rescheduled.
+// schedule uses consistent hashing to select an eligible Node for each Egress IP group.
+// It considers older Egresses first when accounting for Node capacity and choosing the hash key
+// for equivalent single-IP spellings in the same pool. It notifies subscribers of changed results.
 //
 // Note that it's possible that different agents decide different IP - Node assignment because their caches of Egress or
 // the states of memberlist cluster are inconsistent at a moment. But all agents should get the same schedule results
@@ -336,6 +335,7 @@ func (s *egressIPScheduler) schedule() {
 	var egressesToUpdate []string
 	newResults := map[string]*scheduleResult{}
 	nodeToIPs := map[string]sets.Set[string]{}
+	singleIPHashKeys := map[[2]string]string{}
 	egresses, _ := s.egressLister.List(labels.Everything())
 	// Sort Egresses by creation timestamp to make the result deterministic and prioritize objected created earlier
 	// when the total capacity is insufficient.
@@ -346,18 +346,38 @@ func (s *egressIPScheduler) schedule() {
 			continue
 		}
 
-		egressIP := singleEgressIPFromSpec(&egress.Spec)
+		egressIPs := egress.Spec.EgressIPs
+		// Equivalent IPv6 spellings must count as the same address for capacity.
+		canonicalIPs := make([]string, len(egressIPs))
+		for i, ip := range egressIPs {
+			canonicalIPs[i] = net.ParseIP(ip).String()
+		}
 		maxEgressIPsFilter := func(node string) bool {
 			// Count the Egress IPs that are already assigned to this Node.
 			ipsOnNode := nodeToIPs[node]
 			numIPs := ipsOnNode.Len()
-			// Check if this Node can accommodate the new Egress IP.
-			if !ipsOnNode.Has(egressIP) {
-				numIPs += 1
+			// Egresses sharing IPs only consume capacity once.
+			for _, ip := range canonicalIPs {
+				if !ipsOnNode.Has(ip) {
+					numIPs++
+				}
 			}
 			return numIPs <= s.getMaxEgressIPsByNode(node)
 		}
-		node, err := s.cluster.SelectNodeForIP(egressIP, egress.Spec.ExternalIPPool, maxEgressIPsFilter)
+		// A dual-stack pair must have the same key regardless of IP order.
+		hashKey := slices.Min(canonicalIPs)
+		if len(egressIPs) == 1 {
+			// Keep the first Egress's spec spelling for rolling upgrades and reuse
+			// that key for equivalent spellings in the same pool.
+			group := [2]string{egress.Spec.ExternalIPPool, canonicalIPs[0]}
+			if key, exists := singleIPHashKeys[group]; exists {
+				hashKey = key
+			} else {
+				hashKey = egressIPs[0]
+				singleIPHashKeys[group] = hashKey
+			}
+		}
+		node, err := s.cluster.SelectNodeForIP(hashKey, egress.Spec.ExternalIPPool, maxEgressIPsFilter)
 		if err != nil {
 			if err == memberlist.ErrNoNodeAvailable {
 				klog.InfoS("No Node is eligible for Egress", "egress", klog.KObj(egress))
@@ -369,7 +389,7 @@ func (s *egressIPScheduler) schedule() {
 			continue
 		}
 		result := &scheduleResult{
-			ip:   egressIP,
+			ips:  egressIPs,
 			node: node,
 		}
 		newResults[egress.Name] = result
@@ -379,7 +399,7 @@ func (s *egressIPScheduler) schedule() {
 			ips = sets.New[string]()
 			nodeToIPs[node] = ips
 		}
-		ips.Insert(egressIP)
+		ips.Insert(canonicalIPs...)
 	}
 
 	func() {
@@ -390,7 +410,7 @@ func (s *egressIPScheduler) schedule() {
 		prevResults := s.scheduleResults
 		for egress, result := range newResults {
 			prevResult, exists := prevResults[egress]
-			if !exists || prevResult.ip != result.ip || prevResult.node != result.node || prevResult.err != result.err {
+			if !exists || !slices.Equal(prevResult.ips, result.ips) || prevResult.node != result.node || prevResult.err != result.err {
 				egressesToUpdate = append(egressesToUpdate, egress)
 			}
 			delete(prevResults, egress)
