@@ -84,7 +84,10 @@ const (
 type packetCapturePhase string
 
 const (
-	packetCapturePhasePending  packetCapturePhase = "Pending"
+	packetCapturePhasePending packetCapturePhase = "Pending"
+	// packetCapturePhaseStarting means the capture goroutine has been started, but the
+	// capture socket and its BPF filter are not ready yet. It is reported as Pending.
+	packetCapturePhaseStarting packetCapturePhase = "Starting"
 	packetCapturePhaseStarted  packetCapturePhase = "Started"
 	packetCapturePhaseComplete packetCapturePhase = "Complete"
 )
@@ -300,7 +303,10 @@ func (c *Controller) syncPacketCapture(pcName string) error {
 		timeout := time.Duration(*pc.Spec.Timeout) * time.Second
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		state.cancel = cancel
-		state.phase = packetCapturePhaseStarted
+		// The phase will be set to Started by the capture goroutine once packets can be
+		// captured, so that the Started condition is not reported too early.
+		state.phase = packetCapturePhaseStarting
+		state.captureErr = nil
 		// Start the capture goroutine in a separate goroutine. The goroutine will decrease numRunningCaptures on exit.
 		c.numRunningCaptures += 1
 		go c.startCapture(ctx, pc, state, device)
@@ -507,6 +513,14 @@ func (c *Controller) performCapture(
 	if err != nil {
 		return false, err
 	}
+	// The BPF filter is now installed: report the Started condition, as any matching
+	// packet sent from now on will be captured.
+	func() {
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+		captureState.phase = packetCapturePhaseStarted
+	}()
+	c.enqueuePacketCapture(pc)
 	// Track whether any packet is captured.
 	capturedAny := false
 	for {
@@ -662,7 +676,7 @@ func (c *Controller) updateStatus(ctx context.Context, pc *crdv1alpha1.PacketCap
 
 	var conditionStarted, conditionComplete, conditionUploaded crdv1alpha1.PacketCaptureCondition
 	switch state.phase {
-	case packetCapturePhasePending:
+	case packetCapturePhasePending, packetCapturePhaseStarting:
 		if state.captureErr != nil {
 			conditionStarted = crdv1alpha1.PacketCaptureCondition{
 				Type:               crdv1alpha1.PacketCaptureStarted,
