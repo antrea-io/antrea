@@ -811,6 +811,25 @@ func TestUpdateStatus(t *testing.T) {
 			},
 		},
 		{
+			name: "Starting",
+			initialPC: &crdv1alpha1.PacketCapture{
+				ObjectMeta: metav1.ObjectMeta{Name: "pc-starting"},
+				Spec: crdv1alpha1.PacketCaptureSpec{
+					Source:      crdv1alpha1.Source{Pod: pod1Ref},
+					Destination: crdv1alpha1.Destination{Pod: pod2Ref},
+					FileServer:  &crdv1alpha1.PacketCaptureFileServer{URL: testFTPUrl},
+				},
+			},
+			state: packetCaptureState{
+				phase: packetCapturePhaseStarting,
+			},
+			expectedStatus: crdv1alpha1.PacketCaptureStatus{
+				Conditions: []crdv1alpha1.PacketCaptureCondition{
+					{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionFalse, Reason: "Pending"},
+				},
+			},
+		},
+		{
 			name: "Started and progressing",
 			initialPC: &crdv1alpha1.PacketCapture{
 				ObjectMeta: metav1.ObjectMeta{Name: "pc-started"},
