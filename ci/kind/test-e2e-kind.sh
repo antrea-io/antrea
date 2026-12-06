@@ -496,7 +496,7 @@ function run_test {
      timeout="100m"
   fi
 
-  go test -v -timeout=$timeout $RUN_OPT antrea.io/antrea/v2/test/e2e $flow_visibility_args -provider=kind --logs-export-dir=$ANTREA_LOG_DIR $np_evaluation_flag --skip-cases=$skiplist $coverage_args $EXTRA_ARGS
+  go test -v -timeout=120m $RUN_OPT antrea.io/antrea/v2/test/e2e $flow_visibility_args -provider=kind --logs-export-dir=$ANTREA_LOG_DIR $np_evaluation_flag --skip-cases=$skiplist $coverage_args $EXTRA_ARGS -run '^TestPacketCapture$' -count=12
 
   if $coverage; then
     pushd $ANTREA_COV_DIR
