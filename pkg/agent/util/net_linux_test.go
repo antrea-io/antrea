@@ -921,6 +921,24 @@ func TestRenameInterface(t *testing.T) {
 	}
 }
 
+func TestRestoreHostInterfaceConfigurationReturnsRenameError(t *testing.T) {
+	originalExecCommand := execCommand
+	t.Cleanup(func() { execCommand = originalExecCommand })
+	execCommand = func(string, ...string) *exec.Cmd { return exec.Command("true") }
+
+	ctrl := gomock.NewController(t)
+	uplink := mockLink{name: "eth1~"}
+	defer mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName(uplink.name).Return(uplink, nil).AnyTimes()
+		mockNetlink.LinkByName("eth1").Return(nil, netlink.LinkNotFoundError{})
+		mockNetlink.LinkSetDown(uplink).Return(nil).AnyTimes()
+		mockNetlink.LinkSetName(uplink, "eth1").Return(errTestInvalid).AnyTimes()
+	})()
+
+	err := RestoreHostInterfaceConfiguration("br-secondary", "eth1")
+	require.ErrorIs(t, err, errTestInvalid)
+}
+
 func TestRemoveLinkIPs(t *testing.T) {
 	testLink := mockLink{name: "test"}
 	testAddrList := []netlink.Addr{{IPNet: &ipv4PublicIPNet}}
