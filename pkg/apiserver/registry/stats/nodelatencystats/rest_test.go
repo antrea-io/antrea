@@ -267,7 +267,7 @@ func TestRESTCreateFiltersInvalidPeerNodeLatencyStats(t *testing.T) {
 	summary := &statsv1alpha1.NodeLatencyStats{
 		ObjectMeta: metav1.ObjectMeta{Name: "node1"},
 		PeerNodeLatencyStats: []statsv1alpha1.PeerNodeLatencyStats{
-			{NodeName: "node2"},
+			{NodeName: "node2", TargetIPLatencyStats: []statsv1alpha1.TargetIPLatencyStats{{TargetIP: "192.168.0.2"}, {TargetIP: "192.168.0.2"}, {TargetIP: "bad"}, {TargetIP: "2001:db8::2"}, {TargetIP: "192.168.0.4"}}},
 			{NodeName: "unknown"},
 			{NodeName: "node2"},
 			{NodeName: "node1"},
@@ -278,7 +278,10 @@ func TestRESTCreateFiltersInvalidPeerNodeLatencyStats(t *testing.T) {
 	obj, err := r.Create(context.Background(), summary, nil, nil)
 	require.NoError(t, err)
 	assert.Equal(t,
-		[]statsv1alpha1.PeerNodeLatencyStats{{NodeName: "node2"}, {NodeName: "node3"}},
+		[]statsv1alpha1.PeerNodeLatencyStats{
+			{NodeName: "node2", TargetIPLatencyStats: []statsv1alpha1.TargetIPLatencyStats{{TargetIP: "192.168.0.2"}, {TargetIP: "2001:db8::2"}}},
+			{NodeName: "node3"},
+		},
 		obj.(*statsv1alpha1.NodeLatencyStats).PeerNodeLatencyStats,
 	)
 }

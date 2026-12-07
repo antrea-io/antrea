@@ -16,6 +16,8 @@ package nodelatencystats
 
 import (
 	"context"
+	"net"
+	"sync"
 	"time"
 
 	"k8s.io/utils/clock"
@@ -37,6 +39,7 @@ import (
 )
 
 type REST struct {
+	mutex      sync.Mutex
 	indexer    cache.Indexer
 	clock      clock.Clock
 	nodeLister corelisters.NodeLister
@@ -66,6 +69,8 @@ func (r *REST) deleteNodeLatencyStats(obj interface{}) {
 		klog.ErrorS(err, "Failed to get deleted Node name")
 		return
 	}
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
 	summary, exists, err := r.indexer.GetByKey(name)
 	if err != nil {
 		klog.ErrorS(err, "Failed to get Node latency stats", "node", name)
@@ -97,32 +102,69 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 	// Update will add the object if the key does not exist.
 	summary := obj.(*statsv1alpha1.NodeLatencyStats)
 	if _, err := r.nodeLister.Get(summary.Name); err != nil {
-		return nil, err
-	}
-	nodes, err := r.nodeLister.List(labels.Everything())
-	if err != nil {
+		if errors.IsNotFound(err) {
+			return nil, err
+		}
 		return nil, errors.NewInternalError(err)
 	}
-	validPeerNames := make(map[string]struct{}, len(nodes))
-	for _, node := range nodes {
-		if node.Name != summary.Name {
-			validPeerNames[node.Name] = struct{}{}
-		}
-	}
 	if len(summary.PeerNodeLatencyStats) > 0 {
+		nodes, err := r.nodeLister.List(labels.Everything())
+		if err != nil {
+			return nil, errors.NewInternalError(err)
+		}
+		validPeerNames := make(map[string]struct{}, len(nodes))
+		for _, node := range nodes {
+			if node.Name != summary.Name {
+				validPeerNames[node.Name] = struct{}{}
+			}
+		}
 		// Keep at most one entry for every current peer Node so reports cannot retain arbitrary data.
-		filteredPeerNodeLatencyStats := make([]statsv1alpha1.PeerNodeLatencyStats, 0, len(validPeerNames))
+		capacity := min(len(summary.PeerNodeLatencyStats), len(validPeerNames))
+		filteredPeerNodeLatencyStats := make([]statsv1alpha1.PeerNodeLatencyStats, 0, capacity)
 		for _, peerNodeLatencyStats := range summary.PeerNodeLatencyStats {
+			if len(validPeerNames) == 0 {
+				break
+			}
 			if _, exists := validPeerNames[peerNodeLatencyStats.NodeName]; !exists {
 				continue
 			}
 			delete(validPeerNames, peerNodeLatencyStats.NodeName)
+			validTargetIPs := make(map[string]struct{}, 2)
+			var filteredTargetIPs []statsv1alpha1.TargetIPLatencyStats
+			if len(peerNodeLatencyStats.TargetIPLatencyStats) > 0 {
+				filteredTargetIPs = make([]statsv1alpha1.TargetIPLatencyStats, 0, min(len(peerNodeLatencyStats.TargetIPLatencyStats), 2))
+			}
+			for _, targetIPStats := range peerNodeLatencyStats.TargetIPLatencyStats {
+				if len(filteredTargetIPs) == 2 {
+					break
+				}
+				parsedIP := net.ParseIP(targetIPStats.TargetIP)
+				if parsedIP == nil {
+					continue
+				}
+				ip := parsedIP.String()
+				if _, exists := validTargetIPs[ip]; exists {
+					continue
+				}
+				validTargetIPs[ip] = struct{}{}
+				targetIPStats.TargetIP = ip
+				filteredTargetIPs = append(filteredTargetIPs, targetIPStats)
+			}
+			peerNodeLatencyStats.TargetIPLatencyStats = filteredTargetIPs
 			filteredPeerNodeLatencyStats = append(filteredPeerNodeLatencyStats, peerNodeLatencyStats)
 		}
 		summary.PeerNodeLatencyStats = filteredPeerNodeLatencyStats
 	}
 	if summary.ObjectMeta.CreationTimestamp.IsZero() {
 		summary.ObjectMeta.CreationTimestamp = metav1.Time{Time: r.clock.Now()}
+	}
+	r.mutex.Lock()
+	defer r.mutex.Unlock()
+	if _, err := r.nodeLister.Get(summary.Name); err != nil {
+		if errors.IsNotFound(err) {
+			return nil, err
+		}
+		return nil, errors.NewInternalError(err)
 	}
 	if err := r.indexer.Update(summary); err != nil {
 		return nil, errors.NewInternalError(err)
