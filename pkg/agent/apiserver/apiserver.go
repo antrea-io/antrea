@@ -57,6 +57,7 @@ import (
 	"antrea.io/antrea/v2/pkg/apiserver/registry/system/supportbundle"
 	"antrea.io/antrea/v2/pkg/ovs/ovsctl"
 	"antrea.io/antrea/v2/pkg/querier"
+	"antrea.io/antrea/v2/pkg/util/pki"
 	"antrea.io/antrea/v2/pkg/version"
 )
 
@@ -167,7 +168,8 @@ func newConfig(aq agentquerier.AgentQuerier,
 	secureServing.ServerCert.CertDirectory = ""
 	secureServing.ServerCert.PairName = CertPairName
 
-	if err := secureServing.MaybeDefaultWithSelfSignedCerts("localhost", nil, []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback}); err != nil {
+	loopbackIPs := []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback}
+	if err := pki.MaybeDefaultWithSelfSignedCerts(secureServing.SecureServingOptions, "localhost", nil, loopbackIPs); err != nil {
 		return nil, fmt.Errorf("error creating self-signed certificates: %v", err)
 	}
 	serverConfig := genericapiserver.NewConfig(codecs)
