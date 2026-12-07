@@ -111,5 +111,7 @@ func (pc *podConfigurator) initPortStatusMonitor(_ cache.SharedIndexInformer) {
 }
 
 func (pc *podConfigurator) Run(stopCh <-chan struct{}) {
+	stopPolicyEventRecording := pc.startPolicyEventRecording()
+	defer stopPolicyEventRecording()
 	<-stopCh
 }

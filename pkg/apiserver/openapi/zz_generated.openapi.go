@@ -76,7 +76,9 @@ func GetOpenAPIDefinitions(ref common.ReferenceCallback) map[string]common.OpenA
 		v1beta2.NodeReference{}.OpenAPIModelName():                        schema_pkg_apis_controlplane_v1beta2_NodeReference(ref),
 		v1beta2.NodeStatsSummary{}.OpenAPIModelName():                     schema_pkg_apis_controlplane_v1beta2_NodeStatsSummary(ref),
 		v1beta2.PaginationGetOptions{}.OpenAPIModelName():                 schema_pkg_apis_controlplane_v1beta2_PaginationGetOptions(ref),
+		v1beta2.PodPolicyRealization{}.OpenAPIModelName():                 schema_pkg_apis_controlplane_v1beta2_PodPolicyRealization(ref),
 		v1beta2.PodReference{}.OpenAPIModelName():                         schema_pkg_apis_controlplane_v1beta2_PodReference(ref),
+		v1beta2.PolicyRealizationRef{}.OpenAPIModelName():                 schema_pkg_apis_controlplane_v1beta2_PolicyRealizationRef(ref),
 		v1beta2.RuleRef{}.OpenAPIModelName():                              schema_pkg_apis_controlplane_v1beta2_RuleRef(ref),
 		v1beta2.Service{}.OpenAPIModelName():                              schema_pkg_apis_controlplane_v1beta2_Service(ref),
 		v1beta2.ServiceReference{}.OpenAPIModelName():                     schema_pkg_apis_controlplane_v1beta2_ServiceReference(ref),
@@ -2422,6 +2424,70 @@ func schema_pkg_apis_controlplane_v1beta2_PaginationGetOptions(ref common.Refere
 	}
 }
 
+func schema_pkg_apis_controlplane_v1beta2_PodPolicyRealization(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "PodPolicyRealization tells an antrea-agent which NetworkPolicies must be realized for a Pod before the Pod's network is set up, so that the Pod cannot bypass them while it starts. It only covers policies that select the Pod through their appliedTo. Policies that reference the Pod as a rule peer are not included, as their members are computed from the Pod IPs, which are not known until the Pod's network has been set up. The UID in its metadata is the UID of the Pod, which lets the agent tell the Pod apart from a previous Pod with the same name.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"kind": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Kind is a string value representing the REST resource this object represents. Servers may infer this from the endpoint the client submits requests to. Cannot be updated. In CamelCase. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#types-kinds",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"apiVersion": {
+						SchemaProps: spec.SchemaProps{
+							Description: "APIVersion defines the versioned schema of this representation of an object. Servers should convert recognized schemas to the latest internal value, and may reject unrecognized values. More info: https://git.k8s.io/community/contributors/devel/sig-architecture/api-conventions.md#resources",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"metadata": {
+						SchemaProps: spec.SchemaProps{
+							Default: map[string]interface{}{},
+							Ref:     ref(metav1.ObjectMeta{}.OpenAPIModelName()),
+						},
+					},
+					"appliedToGroups": {
+						SchemaProps: spec.SchemaProps{
+							Description: "AppliedToGroups is the names of the AppliedToGroups that select the Pod. The agent must have received all of them, with the Pod as a member, before enabling the Pod's network.",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: "",
+										Type:    []string{"string"},
+										Format:  "",
+									},
+								},
+							},
+						},
+					},
+					"networkPolicies": {
+						SchemaProps: spec.SchemaProps{
+							Description: "NetworkPolicies is the NetworkPolicies whose appliedTo selects the Pod. The agent must have received each of them at the given generation, and realized their rules, before enabling the Pod's network. Without this, the agent could not tell \"no policy applies to this Pod\" apart from \"this Pod's policies have not been received yet\".",
+							Type:        []string{"array"},
+							Items: &spec.SchemaOrArray{
+								Schema: &spec.Schema{
+									SchemaProps: spec.SchemaProps{
+										Default: map[string]interface{}{},
+										Ref:     ref(v1beta2.PolicyRealizationRef{}.OpenAPIModelName()),
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+		},
+		Dependencies: []string{
+			v1beta2.PolicyRealizationRef{}.OpenAPIModelName(), metav1.ObjectMeta{}.OpenAPIModelName()},
+	}
+}
+
 func schema_pkg_apis_controlplane_v1beta2_PodReference(ref common.ReferenceCallback) common.OpenAPIDefinition {
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
@@ -2441,6 +2507,33 @@ func schema_pkg_apis_controlplane_v1beta2_PodReference(ref common.ReferenceCallb
 							Description: "The Namespace of this Pod.",
 							Type:        []string{"string"},
 							Format:      "",
+						},
+					},
+				},
+			},
+		},
+	}
+}
+
+func schema_pkg_apis_controlplane_v1beta2_PolicyRealizationRef(ref common.ReferenceCallback) common.OpenAPIDefinition {
+	return common.OpenAPIDefinition{
+		Schema: spec.Schema{
+			SchemaProps: spec.SchemaProps{
+				Description: "PolicyRealizationRef identifies a specific generation of a NetworkPolicy.",
+				Type:        []string{"object"},
+				Properties: map[string]spec.Schema{
+					"uid": {
+						SchemaProps: spec.SchemaProps{
+							Description: "UID of the internal NetworkPolicy.",
+							Type:        []string{"string"},
+							Format:      "",
+						},
+					},
+					"generation": {
+						SchemaProps: spec.SchemaProps{
+							Description: "Generation of the internal NetworkPolicy.",
+							Type:        []string{"integer"},
+							Format:      "int64",
 						},
 					},
 				},

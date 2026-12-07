@@ -32,6 +32,7 @@ import (
 	"k8s.io/client-go/rest"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 
 	mcinformers "antrea.io/antrea/v2/multicluster/pkg/client/informers/externalversions"
 	"antrea.io/antrea/v2/pkg/agent"
@@ -583,6 +584,7 @@ func run(o *Options) error {
 		podNetworkWait,
 		l7Reconciler,
 		uint32(o.config.FQDNCacheMinTTL),
+		ptr.Deref(o.config.WaitForControllerBeforePodStart, false),
 	)
 	if err != nil {
 		return fmt.Errorf("error creating new NetworkPolicy controller: %v", err)
@@ -714,7 +716,8 @@ func run(o *Options) error {
 			networkConfig,
 			podNetworkWait,
 			flowRestoreCompleteWait,
-			cniDeleteChecker)
+			cniDeleteChecker,
+			networkPolicyController)
 
 		err = cniServer.Initialize(ovsBridgeClient, ofClient, ifaceStore, podUpdateChannel)
 		if err != nil {

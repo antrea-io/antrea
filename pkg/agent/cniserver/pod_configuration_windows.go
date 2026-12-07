@@ -25,7 +25,6 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/scheme"
-	v1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
@@ -146,10 +145,8 @@ func (pc *podConfigurator) reconcileMissingPods(ifConfigs []*interfacestore.Inte
 }
 
 // initPortStatusMonitor has subscribed a channel to listen for the OpenFlow PortStatus message, and it also
-// initiates the Pod recorder.
-func (pc *podConfigurator) initPortStatusMonitor(podInformer cache.SharedIndexInformer) {
-	pc.podLister = v1.NewPodLister(podInformer.GetIndexer())
-	pc.podListerSynced = podInformer.HasSynced
+// initiates the Pod recorder. The Pod lister is initialized by newPodConfigurator.
+func (pc *podConfigurator) initPortStatusMonitor(_ cache.SharedIndexInformer) {
 	pc.unreadyPortQueue = workqueue.NewTypedDelayingQueueWithConfig[string](
 		workqueue.TypedDelayingQueueConfig[string]{
 			Name: workerName,
@@ -179,6 +176,8 @@ func (pc *podConfigurator) Run(stopCh <-chan struct{}) {
 	pc.eventBroadcaster.StartStructuredLogging(0)
 	pc.eventBroadcaster.StartRecordingToSink(stopCh)
 	defer pc.eventBroadcaster.Shutdown()
+	stopPolicyEventRecording := pc.startPolicyEventRecording()
+	defer stopPolicyEventRecording()
 
 	go wait.Until(pc.worker, time.Second, stopCh)
 

@@ -49,6 +49,11 @@ var (
 		Version:  SchemeGroupVersion.Version,
 		Resource: "networkpolicyevaluation",
 	}
+	PodPolicyRealizationVersionResource = schema.GroupVersionResource{
+		Group:    SchemeGroupVersion.Group,
+		Version:  SchemeGroupVersion.Version,
+		Resource: "podpolicyrealizations",
+	}
 )
 
 // Resource takes an unqualified resource and returns a Group qualified GroupResource.
@@ -80,6 +85,7 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&GroupMembers{},
 		&PaginationGetOptions{},
 		&GroupAssociation{},
+		&PodPolicyRealization{},
 		&IPGroupAssociation{},
 		&EgressGroup{},
 		&EgressGroupPatch{},

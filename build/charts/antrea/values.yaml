@@ -212,6 +212,12 @@ dnsServerOverride: ""
 # in datapath rules for as long as the application caches them. Ideally, this value should be set to
 # the maximum caching duration across all applications.
 fqdnCacheMinTTL: 0
+# -- Whether to wait for antrea-controller to report the NetworkPolicies of a
+# new Pod, and for them to be enforced, before the Pod is started (on Windows
+# Nodes, before its network is enabled). If true, new Pods cannot start while
+# antrea-controller is unavailable. If false, new Pods can start, but a new Pod
+# may run for a short time before all its NetworkPolicies are enforced.
+waitForControllerBeforePodStart: true
 # -- IPv4 CIDR range used for Services. Required when AntreaProxy is disabled.
 serviceCIDR: ""
 # -- IPv6 CIDR range used for Services. Required when AntreaProxy is disabled.

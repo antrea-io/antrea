@@ -16,6 +16,7 @@ package cniserver
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -27,11 +28,15 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"github.com/containernetworking/cni/pkg/version"
 	corev1 "k8s.io/api/core/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
+	typedcorev1 "k8s.io/client-go/kubernetes/typed/core/v1"
 	v1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
@@ -44,6 +49,7 @@ import (
 	"antrea.io/antrea/v2/pkg/agent/util"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 	"antrea.io/antrea/v2/pkg/util/channel"
+	"antrea.io/antrea/v2/pkg/util/env"
 	"antrea.io/antrea/v2/pkg/util/k8s"
 	"antrea.io/antrea/v2/pkg/util/wait"
 )
@@ -66,6 +72,9 @@ const (
 
 const (
 	defaultIFDevName = "eth0"
+	// podPolicyRealizationCheckTimeout is the maximum time updateUnreadyPod waits for the
+	// NetworkPolicies that apply to a Pod to be realized, before retrying later.
+	podPolicyRealizationCheckTimeout = time.Second
 )
 
 var (
@@ -96,11 +105,23 @@ type podConfigurator struct {
 	containerAccess  *containerAccessArbitrator
 	eventBroadcaster events.EventBroadcaster
 	recorder         events.EventRecorder
-	podListerSynced  cache.InformerSynced
-	podLister        v1.PodLister
-	kubeClient       clientset.Interface
-	unreadyPortQueue workqueue.TypedDelayingInterface[string]
-	statusCh         chan *openflow15.PortStatus
+	// policyEventBroadcaster and policyEventRecorder record the events reporting that a Pod's
+	// network is not enabled because its NetworkPolicies are not realized. They use the core/v1
+	// Event API rather than events/v1: the events/v1 client library folds the repeated events of
+	// a Pod into a series that keeps the message of the first event, while what the Pod is
+	// waiting for, which the message describes, can change. The core/v1 client library keeps the
+	// latest message.
+	policyEventBroadcaster record.EventBroadcaster
+	policyEventRecorder    record.EventRecorder
+	podListerSynced        cache.InformerSynced
+	podLister              v1.PodLister
+	kubeClient             clientset.Interface
+	unreadyPortQueue       workqueue.TypedDelayingInterface[string]
+	statusCh               chan *openflow15.PortStatus
+	// podPolicyWaiter is used to wait for the NetworkPolicies that apply to a new Pod to be
+	// realized before enabling the Pod's network, when the network is enabled asynchronously. It
+	// can be nil.
+	podPolicyWaiter PodPolicyRealizationWaiter
 }
 
 func newPodConfigurator(
@@ -132,6 +153,11 @@ func newPodConfigurator(
 		kubeClient:        kubeClient,
 		containerAccess:   containerAccess,
 	}
+	if podInformer != nil {
+		pc.podLister = v1.NewPodLister(podInformer.GetIndexer())
+		pc.podListerSynced = podInformer.HasSynced
+	}
+	pc.initPolicyEventRecorder()
 	// Initiate the PortStatus message listener. This function is a no-op except on Windows.
 	pc.initPortStatusMonitor(podInformer)
 	return pc, nil
@@ -692,6 +718,23 @@ func (pc *podConfigurator) updateUnreadyPod(ovsPort string) error {
 		return fmt.Errorf("pod's OpenFlow port is not ready yet")
 	}
 
+	// Do not enable the Pod's network until the NetworkPolicies that apply to the Pod have been
+	// realized. The Pod's containers may be running already, as the CNI Add request has
+	// completed, but they have no connectivity until the Pod's OpenFlow entries are installed.
+	// The wait is bounded by a short timeout, so that a Pod waiting for its NetworkPolicies does
+	// not hold up the other Pods: it is retried after 5s, and the state of the wait is kept in
+	// between.
+	if pc.podPolicyWaiter != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), podPolicyRealizationCheckTimeout)
+		err := pc.podPolicyWaiter.WaitForPodPolicyRealization(ctx, ifConfig.PodNamespace, ifConfig.PodName,
+			pc.getPodUID(ifConfig.PodNamespace, ifConfig.PodName), ifConfig.ContainerID)
+		cancel()
+		if err != nil {
+			pc.recordPodPolicyNotRealizedEvent(ifConfig.PodNamespace, ifConfig.PodName, err)
+			return fmt.Errorf("NetworkPolicies of the Pod are not realized: %w", err)
+		}
+	}
+
 	// Install OpenFlow entries for the Pod.
 	klog.V(2).InfoS("Setting up Openflow entries for OVS port", "port", ovsPort)
 	if err := pc.ofClient.InstallPodFlows(ovsPort, ifConfig.IPs, ifConfig.MAC, uint32(ifConfig.OFPort), ifConfig.VLANID, nil); err != nil {
@@ -728,6 +771,61 @@ func (pc *podConfigurator) recordPodEvent(ifConfig *interfacestore.InterfaceConf
 	}
 
 	pc.recorder.Eventf(pod, nil, corev1.EventTypeWarning, "NetworkNotReady", "NetworkConfiguration", "Pod network forwarding rules not installed")
+}
+
+// getPodUID returns the UID of the given Pod, or an empty string if the Pod is not found in the
+// local Pod informer, which may not have received the Pod yet.
+func (pc *podConfigurator) getPodUID(namespace, name string) k8stypes.UID {
+	if pc.podLister == nil {
+		return ""
+	}
+	pod, err := pc.podLister.Pods(namespace).Get(name)
+	if err != nil {
+		return ""
+	}
+	return pod.UID
+}
+
+// recordPodPolicyNotRealizedEvent records an event to report that the Pod's network cannot be
+// enabled, because the NetworkPolicies that apply to the Pod are not realized yet.
+func (pc *podConfigurator) recordPodPolicyNotRealizedEvent(namespace, name string, reason error) {
+	if pc.policyEventRecorder == nil || pc.podLister == nil {
+		return
+	}
+	pod, err := pc.podLister.Pods(namespace).Get(name)
+	if err != nil {
+		klog.InfoS("Unable to get Pod, skip recording Pod event", "Pod", klog.KRef(namespace, name))
+		return
+	}
+	pc.policyEventRecorder.Eventf(pod, corev1.EventTypeWarning, "NetworkPolicyNotRealized",
+		"Pod network not enabled because the NetworkPolicies of the Pod are not realized: %v", reason)
+}
+
+// initPolicyEventRecorder creates policyEventBroadcaster and policyEventRecorder, which record events
+// with the Node name as source host. It does nothing if there is no K8s client.
+func (pc *podConfigurator) initPolicyEventRecorder() {
+	if pc.kubeClient == nil {
+		return
+	}
+	eventSource := corev1.EventSource{Component: "AntreaPodConfigurator"}
+	if nodeName, err := env.GetNodeName(); err != nil {
+		klog.ErrorS(err, "Failed to get Node name, recording Pod events without it")
+	} else {
+		eventSource.Host = nodeName
+	}
+	pc.policyEventBroadcaster = record.NewBroadcaster()
+	pc.policyEventRecorder = pc.policyEventBroadcaster.NewRecorder(scheme.Scheme, eventSource)
+}
+
+// startPolicyEventRecording starts sending the events of policyEventRecorder to the K8s API, and
+// returns a function that stops it.
+func (pc *podConfigurator) startPolicyEventRecording() func() {
+	if pc.policyEventBroadcaster == nil {
+		return func() {}
+	}
+	pc.policyEventBroadcaster.StartStructuredLogging(0)
+	pc.policyEventBroadcaster.StartRecordingToSink(&typedcorev1.EventSinkImpl{Interface: pc.kubeClient.CoreV1().Events("")})
+	return pc.policyEventBroadcaster.Shutdown
 }
 
 func (pc *podConfigurator) processPortStatusMessage(status *openflow15.PortStatus) {

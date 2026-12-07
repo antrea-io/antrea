@@ -627,3 +627,35 @@ type SupportBundleCollectionList struct {
 	metav1.ListMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
 	Items           []SupportBundleCollection `json:"items" protobuf:"bytes,2,rep,name=items"`
 }
+
+// +genclient
+// +genclient:onlyVerbs=get
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// PodPolicyRealization tells an antrea-agent which NetworkPolicies must be realized for a Pod
+// before the Pod's network is set up, so that the Pod cannot bypass them while it starts.
+// It only covers policies that select the Pod through their appliedTo. Policies that reference
+// the Pod as a rule peer are not included, as their members are computed from the Pod IPs, which
+// are not known until the Pod's network has been set up.
+// The UID in its metadata is the UID of the Pod, which lets the agent tell the Pod apart from a
+// previous Pod with the same name.
+type PodPolicyRealization struct {
+	metav1.TypeMeta   `json:",inline"`
+	metav1.ObjectMeta `json:"metadata,omitempty" protobuf:"bytes,1,opt,name=metadata"`
+	// AppliedToGroups is the names of the AppliedToGroups that select the Pod. The agent must have
+	// received all of them, with the Pod as a member, before enabling the Pod's network.
+	AppliedToGroups []string `json:"appliedToGroups,omitempty" protobuf:"bytes,2,rep,name=appliedToGroups"`
+	// NetworkPolicies is the NetworkPolicies whose appliedTo selects the Pod. The agent must have
+	// received each of them at the given generation, and realized their rules, before enabling the
+	// Pod's network. Without this, the agent could not tell "no policy applies to this Pod" apart
+	// from "this Pod's policies have not been received yet".
+	NetworkPolicies []PolicyRealizationRef `json:"networkPolicies,omitempty" protobuf:"bytes,3,rep,name=networkPolicies"`
+}
+
+// PolicyRealizationRef identifies a specific generation of a NetworkPolicy.
+type PolicyRealizationRef struct {
+	// UID of the internal NetworkPolicy.
+	UID types.UID `json:"uid,omitempty" protobuf:"bytes,1,opt,name=uid"`
+	// Generation of the internal NetworkPolicy.
+	Generation int64 `json:"generation,omitempty" protobuf:"varint,2,opt,name=generation"`
+}

@@ -233,6 +233,27 @@ var (
 		},
 	)
 
+	PodPolicyRealizationDuration = metrics.NewHistogram(
+		&metrics.HistogramOpts{
+			Namespace:      metricNamespaceAntrea,
+			Subsystem:      metricSubsystemAgent,
+			Name:           "pod_policy_realization_duration_seconds",
+			Help:           "Time new Pods waited for the NetworkPolicies that apply to them to be realized before they could start (on Windows Nodes, before their network was enabled).",
+			StabilityLevel: metrics.ALPHA,
+			Buckets:        []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30},
+		},
+	)
+
+	PodPolicyRealizationPendingCount = metrics.NewGauge(
+		&metrics.GaugeOpts{
+			Namespace:      metricNamespaceAntrea,
+			Subsystem:      metricSubsystemAgent,
+			Name:           "pod_policy_realization_pending_count",
+			Help:           "Number of new local Pods waiting for the NetworkPolicies that apply to them to be realized. A value that stays above zero means that new Pods cannot start.",
+			StabilityLevel: metrics.ALPHA,
+		},
+	)
+
 	ConntrackPollCycleDuration = metrics.NewHistogram(
 		&metrics.HistogramOpts{
 			Namespace:      metricNamespaceAntrea,
@@ -277,6 +298,14 @@ func InitializeNetworkPolicyMetrics() {
 
 	if err := legacyregistry.Register(FQDNCacheSize); err != nil {
 		klog.ErrorS(err, "Failed to register metrics with Prometheus", "metrics", "antrea_agent_fqdn_cache_size")
+	}
+
+	if err := legacyregistry.Register(PodPolicyRealizationDuration); err != nil {
+		klog.ErrorS(err, "Failed to register metrics with Prometheus", "metrics", "antrea_agent_pod_policy_realization_duration_seconds")
+	}
+
+	if err := legacyregistry.Register(PodPolicyRealizationPendingCount); err != nil {
+		klog.ErrorS(err, "Failed to register metrics with Prometheus", "metrics", "antrea_agent_pod_policy_realization_pending_count")
 	}
 
 	if err := legacyregistry.Register(FQDNCacheEvictionCount); err != nil {

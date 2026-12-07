@@ -107,7 +107,8 @@ func newTestController() (*Controller, *fake.Clientset, *mockReconciler) {
 		&config.NodeConfig{},
 		wait.NewGroup(),
 		l7reconciler,
-		0)
+		0,
+		false)
 	reconciler := newMockReconciler()
 	controller.podReconciler = reconciler
 	controller.auditLogger = nil
@@ -649,9 +650,15 @@ func TestFallbackToFileStore(t *testing.T) {
 			select {
 			case ruleID := <-reconciler.updated:
 				actualRule, _ := reconciler.getLastRealized(ruleID)
-				// Rule ID is a hash value, we don't care about its exact value.
-				actualRule.ID = ""
-				assert.Equal(t, tt.expectedRule, actualRule)
+				// Rule ID is a hash value, we don't care about its exact value. Clear
+				// it on a copy: the Controller keeps reading the rule the reconciler
+				// stored, so mutating it here would be a data race. ID belongs to the
+				// embedded *rule, which must be copied too.
+				innerCopy := *actualRule.rule
+				innerCopy.ID = ""
+				ruleCopy := *actualRule
+				ruleCopy.rule = &innerCopy
+				assert.Equal(t, tt.expectedRule, &ruleCopy)
 			case <-time.After(time.Second):
 				t.Fatal("Expected one rule update, got timeout")
 			}

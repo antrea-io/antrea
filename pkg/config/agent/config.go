@@ -173,6 +173,13 @@ type AgentConfig struct {
 	// The Cluster administrators should configure this value, ideally setting it to be equal to or greater than the maximum TTL
 	// value of the application's DNS cache.
 	FQDNCacheMinTTL int `yaml:"fqdnCacheMinTTL,omitempty"`
+	// WaitForControllerBeforePodStart determines whether antrea-agent waits for antrea-controller
+	// to report the NetworkPolicies of a new Pod, and for them to be enforced, before the Pod is
+	// started (on Windows Nodes, before its network is enabled), as required by the K8s
+	// NetworkPolicy API. If false, new Pods can start while antrea-controller is unavailable, but a
+	// new Pod may run for a short time before all its NetworkPolicies are enforced. Defaults to
+	// true.
+	WaitForControllerBeforePodStart *bool `yaml:"waitForControllerBeforePodStart,omitempty"`
 	// Cipher suites to use.
 	TLSCipherSuites string `yaml:"tlsCipherSuites,omitempty"`
 	// TLS min version.

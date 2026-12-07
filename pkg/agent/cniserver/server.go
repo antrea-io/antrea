@@ -30,6 +30,7 @@ import (
 	"github.com/containernetworking/plugins/pkg/ip"
 	"google.golang.org/grpc"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -58,7 +59,22 @@ const (
 	// https://github.com/kubernetes/kubernetes/blob/v1.19.3/staging/src/k8s.io/kubelet/config/v1beta1/types.go#L451
 	// networkReadyTimeout is set to a shorter time so it returns a clear message to the runtime.
 	networkReadyTimeout = 30 * time.Second
+	// podPolicyRealizationTimeout is the maximum time the CNI server will wait for the
+	// NetworkPolicies that apply to a Pod to be realized when processing CNI Add requests. If
+	// timeout occurs, an error is returned, the Pod network configuration is rolled back, and the
+	// runtime retries later. Like networkReadyTimeout, it is shorter than the runtime request
+	// timeout of kubelet, so that a clear message is returned to the runtime.
+	podPolicyRealizationTimeout = 30 * time.Second
 )
+
+// PodPolicyRealizationWaiter waits for the NetworkPolicies that apply to a Pod to be realized.
+type PodPolicyRealizationWaiter interface {
+	// WaitForPodPolicyRealization blocks until the NetworkPolicies that apply to the Pod
+	// interface owned by the given container have been realized, or until ctx is done, in which
+	// case it returns an error describing what the Pod is waiting for. podUID can be empty if
+	// the Pod's UID is unknown.
+	WaitForPodPolicyRealization(ctx context.Context, podNamespace, podName string, podUID k8stypes.UID, containerID string) error
+}
 
 // containerAccessArbitrator is used to ensure that concurrent goroutines cannot perform operations
 // on the same containerID. Other parts of the code make this assumption (in particular the
@@ -129,6 +145,9 @@ type CNIServer struct {
 	podNetworkWait *wait.Group
 	// flowRestoreCompleteWait will be decremented and Pod reconciliation is completed.
 	flowRestoreCompleteWait *wait.Group
+	// podPolicyWaiter is used to wait for the NetworkPolicies that apply to a new Pod to be
+	// realized before enabling the Pod's network. It can be nil.
+	podPolicyWaiter PodPolicyRealizationWaiter
 }
 
 var supportedCNIVersionSet map[string]bool
@@ -479,6 +498,11 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 
 	if s.isChaining {
 		resp, err := s.interceptAdd(cniConfig)
+		if err == nil && resp.GetError() == nil {
+			if errResp := s.waitForPodPolicyRealization(ctx, cniConfig); errResp != nil {
+				return errResp, nil
+			}
+		}
 		if err == nil {
 			success = true
 		}
@@ -528,6 +552,9 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 		klog.ErrorS(err, "Failed to configure interfaces for container", "container", cniConfig.ContainerId)
 		return s.configInterfaceFailureResponse(err), nil
 	}
+	if errResp := s.waitForPodPolicyRealization(ctx, cniConfig); errResp != nil {
+		return errResp, nil
+	}
 	cniVersion := cniConfig.CNIVersion
 	cniResult, _ := result.Result.GetAsVersion(cniVersion)
 
@@ -536,6 +563,37 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 	success = true
 
 	return resultToResponse(cniResult), nil
+}
+
+// waitForPodPolicyRealization waits for the NetworkPolicies that apply to the Pod to be realized, so
+// that the Pod is isolated by its NetworkPolicies from the moment its containers start, as required
+// by the K8s NetworkPolicy API: the runtime does not start the Pod's containers until the CNI Add
+// request completes. It returns an error response if the NetworkPolicies are not realized in time,
+// and nil otherwise.
+func (s *CNIServer) waitForPodPolicyRealization(ctx context.Context, cniConfig *CNIConfig) *cnipb.CniCmdResponse {
+	// On Windows, the Pod's network is enabled asynchronously, once the Pod's OpenFlow port is
+	// ready, which only happens after the CNI Add request has completed. The NetworkPolicies are
+	// waited for at that point instead, see updateUnreadyPod.
+	if !waitForPodPolicyRealizationOnCmdAdd || s.podPolicyWaiter == nil {
+		return nil
+	}
+	podName := string(cniConfig.K8S_POD_NAME)
+	podNamespace := string(cniConfig.K8S_POD_NAMESPACE)
+	podUID := k8stypes.UID(cniConfig.K8S_POD_UID)
+	if podUID == "" {
+		// Not all container runtimes provide the Pod UID.
+		podUID = s.podConfigurator.getPodUID(podNamespace, podName)
+	}
+	ctx, cancel := context.WithTimeout(ctx, podPolicyRealizationTimeout)
+	defer cancel()
+	if err := s.podPolicyWaiter.WaitForPodPolicyRealization(ctx, podNamespace, podName, podUID, cniConfig.ContainerId); err != nil {
+		klog.ErrorS(err, "Cannot set up the network of the Pod because its NetworkPolicies are not realized",
+			"Pod", klog.KRef(podNamespace, podName), "container", cniConfig.ContainerId, "timeout", podPolicyRealizationTimeout)
+		s.podConfigurator.recordPodPolicyNotRealizedEvent(podNamespace, podName, err)
+		return s.generateCNIErrorResponse(cnipb.ErrorCode_TRY_AGAIN_LATER,
+			fmt.Sprintf("NetworkPolicies of the Pod are not realized yet: %v", err))
+	}
+	return nil
 }
 
 // cmdDel deletes the Pod's network configuration. The caller must hold the
@@ -660,6 +718,7 @@ func New(
 	networkConfig *config.NetworkConfig,
 	podNetworkWait, flowRestoreCompleteWait *wait.Group,
 	cniDeleteChecker agenttypes.CNIDeleteChecker,
+	podPolicyWaiter PodPolicyRealizationWaiter,
 ) *CNIServer {
 	return &CNIServer{
 		cniSocket:                  cniSocket,
@@ -678,6 +737,7 @@ func New(
 		podNetworkWait:             podNetworkWait,
 		flowRestoreCompleteWait:    flowRestoreCompleteWait.Increment(),
 		cniDeleteChecker:           cniDeleteChecker,
+		podPolicyWaiter:            podPolicyWaiter,
 	}
 }
 
@@ -695,6 +755,7 @@ func (s *CNIServer) Initialize(
 	if err != nil {
 		return fmt.Errorf("error during initialize podConfigurator: %v", err)
 	}
+	s.podConfigurator.podPolicyWaiter = s.podPolicyWaiter
 	if err := s.reconcile(); err != nil {
 		return fmt.Errorf("error during initial reconciliation for CNI server: %v", err)
 	}

@@ -191,6 +191,12 @@ operations, partitioned by operation type (add, modify and delete).
 OVS meter. The value is greater than 0 when the packets exceed the rate-limit.
 - **antrea_agent_ovs_total_flow_count:** Total flow count of all OVS flow
 tables.
+- **antrea_agent_pod_policy_realization_duration_seconds:** Time new Pods
+waited for the NetworkPolicies that apply to them to be realized before they
+could start (on Windows Nodes, before their network was enabled).
+- **antrea_agent_pod_policy_realization_pending_count:** Number of new local
+Pods waiting for the NetworkPolicies that apply to them to be realized. A value
+that stays above zero means that new Pods cannot start.
 
 #### Antrea Controller Metrics
 

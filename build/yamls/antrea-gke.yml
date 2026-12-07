@@ -5168,6 +5168,14 @@ data:
     # the maximum caching duration across all applications.
     fqdnCacheMinTTL: 0
 
+    # Determines whether antrea-agent waits for antrea-controller to report the NetworkPolicies of a new
+    # Pod, and for them to be enforced, before the Pod is started (on Windows Nodes, before its network
+    # is enabled), as required by the K8s NetworkPolicy API. If false, new Pods can start while
+    # antrea-controller is unavailable, but a new Pod may run for a short time before all its
+    # NetworkPolicies are enforced. The NetworkPolicies that antrea-agent has already received for a
+    # new Pod are enforced before it starts either way.
+    waitForControllerBeforePodStart: true
+
     # Comma-separated list of Cipher Suites. If omitted, the default Go Cipher Suites will be used.
     # https://golang.org/pkg/crypto/tls/#pkg-constants
     # Note that TLS1.3 Cipher Suites cannot be added to the list. But the apiserver will always
@@ -5566,6 +5574,12 @@ rules:
   - apiGroups:
       - controlplane.antrea.io
     resources:
+      - podpolicyrealizations
+    verbs:
+      - get
+  - apiGroups:
+      - controlplane.antrea.io
+    resources:
       - egressgroups
     verbs:
       - get
@@ -5750,7 +5764,9 @@ rules:
       - get
       - list
       - watch
+  # Events of the core API group report that the NetworkPolicies of a Pod are not realized.
   - apiGroups:
+      - ""
       - events.k8s.io
     resources:
       - events
@@ -6382,7 +6398,7 @@ spec:
         kubectl.kubernetes.io/default-container: antrea-agent
         # Automatically restart Pods with a RollingUpdate if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: 0489bcc90f914cffaa5f69141d4d55a4ec029b8fc5b9f8dc1f1bab2a9400d593
+        checksum/config: ae02b50f41c3247e3561e31d5dc8f767146bb7fb08cc2d81d93822fd0932ef5d
       labels:
         app: antrea
         component: antrea-agent
@@ -6628,7 +6644,7 @@ spec:
       annotations:
         # Automatically restart Pod if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: 0489bcc90f914cffaa5f69141d4d55a4ec029b8fc5b9f8dc1f1bab2a9400d593
+        checksum/config: ae02b50f41c3247e3561e31d5dc8f767146bb7fb08cc2d81d93822fd0932ef5d
       labels:
         app: antrea
         component: antrea-controller

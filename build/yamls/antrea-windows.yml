@@ -123,6 +123,14 @@ data:
     # Defaults to "". It must be a host string, a host:port pair, or a URL to the base of the apiserver.
     #kubeAPIServerOverride: ""
 
+    # Determines whether antrea-agent waits for antrea-controller to report the NetworkPolicies of a new
+    # Pod, and for them to be enforced, before the Pod's network is enabled, as required by the K8s
+    # NetworkPolicy API. If false, new Pods get network connectivity while antrea-controller is
+    # unavailable, but a new Pod may communicate for a short time before all its NetworkPolicies are
+    # enforced. The NetworkPolicies that antrea-agent has already received for a new Pod are enforced
+    # before its network is enabled either way.
+    #waitForControllerBeforePodStart: true
+
     # Option antreaProxy contains AntreaProxy related configuration options.
     antreaProxy:
       # To disable AntreaProxy, set this to false. It should be enabled on Windows, otherwise NetworkPolicy will
@@ -188,7 +196,7 @@ spec:
     metadata:
       annotations:
         checksum/agent-windows: 63f16e1fadb6b1354efda21c73702b4290400181136d4d47d4b1cd6a5f82d037
-        checksum/windows-config: 25fbe0add2041817f8d57d17e6f83bfe1d0f60aeac7ea189827ab2d42db1802b
+        checksum/windows-config: 521ca59199127b90092b09fa061359aec27e7dc16a537de86e293f3c88702edf
         microsoft.com/hostprocess-inherit-user: "true"
       labels:
         app: antrea

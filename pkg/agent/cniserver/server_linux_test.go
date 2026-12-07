@@ -30,8 +30,12 @@ import (
 	"go.uber.org/mock/gomock"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
+	corelisters "k8s.io/client-go/listers/core/v1"
+	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/record"
 
 	"antrea.io/antrea/v2/pkg/agent/cniserver/ipam"
 	ipamtest "antrea.io/antrea/v2/pkg/agent/cniserver/ipam/testing"
@@ -408,6 +412,129 @@ func TestCmdAdd(t *testing.T) {
 				successResponse := resultToResponse(versionedResult)
 				assert.Equal(t, successResponse, resp)
 			}
+		})
+	}
+}
+
+func newTestPodLister(t *testing.T, pods ...*v1.Pod) corelisters.PodLister {
+	indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{cache.NamespaceIndex: cache.MetaNamespaceIndexFunc})
+	for _, pod := range pods {
+		require.NoError(t, indexer.Add(pod))
+	}
+	return corelisters.NewPodLister(indexer)
+}
+
+func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
+	ctx := context.TODO()
+	const podUIDFromRuntime = k8stypes.UID("pod-uid-from-runtime")
+	const podUIDFromLister = k8stypes.UID("pod-uid-from-lister")
+	notRealizedErr := errors.New("waiting for rule r1 of NetworkPolicy K8sNetworkPolicy:ns1/np1 to be realized")
+
+	for _, tc := range []struct {
+		name       string
+		isChaining bool
+		// podUIDArg is the Pod UID provided by the container runtime in the CNI args.
+		podUIDArg k8stypes.UID
+		waitErr   error
+		expPodUID k8stypes.UID
+	}{
+		{
+			name:      "NetworkPolicies realized",
+			podUIDArg: podUIDFromRuntime,
+			expPodUID: podUIDFromRuntime,
+		}, {
+			name:      "NetworkPolicies realized without Pod UID in CNI args",
+			expPodUID: podUIDFromLister,
+		}, {
+			name:      "NetworkPolicies not realized",
+			podUIDArg: podUIDFromRuntime,
+			waitErr:   notRealizedErr,
+			expPodUID: podUIDFromRuntime,
+		}, {
+			name:       "chaining NetworkPolicies realized",
+			isChaining: true,
+			podUIDArg:  podUIDFromRuntime,
+			expPodUID:  podUIDFromRuntime,
+		}, {
+			name:       "chaining NetworkPolicies not realized",
+			isChaining: true,
+			podUIDArg:  podUIDFromRuntime,
+			waitErr:    notRealizedErr,
+			expPodUID:  podUIDFromRuntime,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			defer mockGetNSPath(nil)()
+			ipam.ResetIPAMResults()
+			controller := gomock.NewController(t)
+			ipamMock := ipamtest.NewMockIPAMDriver(controller)
+			ipamType := "test-cni-ipam"
+			cniserver := newMockCNIServer(t, controller, ipamMock, ipamType, false, tc.isChaining, false)
+			podPolicyWaiter := &fakePodPolicyWaiter{err: tc.waitErr}
+			cniserver.podPolicyWaiter = podPolicyWaiter
+			recorder := record.NewFakeRecorder(10)
+			cniserver.podConfigurator.policyEventRecorder = recorder
+			cniserver.podConfigurator.podLister = newTestPodLister(t, &v1.Pod{
+				ObjectMeta: metav1.ObjectMeta{Name: testPodNameA, Namespace: testPodNamespace, UID: podUIDFromLister},
+			})
+			testIfaceConfigurator := newTestInterfaceConfigurator()
+			requestMsg, hostInterfaceName := createCNIRequestAndInterfaceName(t, testPodNameA, "", ipamResult, ipamType, true)
+			if tc.podUIDArg != "" {
+				requestMsg.CniArgs.Args += ";K8S_POD_UID=" + string(tc.podUIDArg)
+			}
+			testIfaceConfigurator.hostIfaceName = hostInterfaceName
+			cniserver.podConfigurator.ifConfigurator = testIfaceConfigurator
+
+			ovsPortID := generateUUID()
+			mockOVSBridgeClient.EXPECT().CreatePort(hostInterfaceName, gomock.Any(), gomock.Any()).Return(ovsPortID, nil).Times(1)
+			mockOVSBridgeClient.EXPECT().GetOFPort(hostInterfaceName).Return(int32(100), nil).Times(1)
+			mockOFClient.EXPECT().InstallPodFlows(hostInterfaceName, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			if tc.isChaining {
+				mockRoute.EXPECT().MigrateRoutesToGw(hostInterfaceName).Return(nil).Times(1)
+			} else {
+				ipamMock.EXPECT().Add(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, &ipam.IPAMResult{Result: *ipamResult}, nil).Times(1)
+				mockRoute.EXPECT().AddLocalAntreaFlexibleIPAMPodRule(gomock.Any()).Return(nil).Times(1)
+			}
+			if tc.waitErr != nil {
+				// The Pod network configuration is rolled back.
+				mockOFClient.EXPECT().UninstallPodFlows(hostInterfaceName).Return(nil).Times(1)
+				mockOVSBridgeClient.EXPECT().DeletePort(ovsPortID).Return(nil).Times(1)
+				if tc.isChaining {
+					mockRoute.EXPECT().UnMigrateRoutesFromGw(gomock.Any(), "").Return(nil).Times(len(ipamResult.IPs))
+				} else {
+					mockRoute.EXPECT().DeleteLocalAntreaFlexibleIPAMPodRule(gomock.Any()).Return(nil).Times(1)
+					ipamMock.EXPECT().Del(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
+				}
+			}
+
+			resp, err := cniserver.CmdAdd(ctx, requestMsg)
+			require.NoError(t, err)
+			containerID := requestMsg.CniArgs.ContainerId
+			assert.Equal(t, []podPolicyWaitCall{{
+				podNamespace: testPodNamespace,
+				podName:      testPodNameA,
+				podUID:       tc.expPodUID,
+				containerID:  containerID,
+				hasDeadline:  true,
+			}}, podPolicyWaiter.calls)
+			_, exists := ifaceStore.GetContainerInterface(containerID)
+			var gotEvent string
+			select {
+			case gotEvent = <-recorder.Events:
+			default:
+			}
+			if tc.waitErr != nil {
+				require.NotNil(t, resp.Error)
+				assert.Equal(t, cnipb.ErrorCode_TRY_AGAIN_LATER, resp.Error.Code)
+				assert.Equal(t, "NetworkPolicies of the Pod are not realized yet: "+tc.waitErr.Error(), resp.Error.Message)
+				assert.False(t, exists)
+				assert.Equal(t, "Warning NetworkPolicyNotRealized Pod network not enabled because the NetworkPolicies of the Pod are not realized: "+tc.waitErr.Error(), gotEvent)
+				return
+			}
+			assert.Nil(t, resp.Error)
+			assert.NotEmpty(t, resp.CniResult)
+			assert.True(t, exists)
+			assert.Empty(t, gotEvent)
 		})
 	}
 }

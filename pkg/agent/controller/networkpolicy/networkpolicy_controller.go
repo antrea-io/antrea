@@ -29,6 +29,8 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/serializer"
 	"k8s.io/apimachinery/pkg/runtime/serializer/protobuf"
+	k8stypes "k8s.io/apimachinery/pkg/types"
+	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/apimachinery/pkg/watch"
 	"k8s.io/client-go/util/workqueue"
@@ -144,7 +146,11 @@ type Controller struct {
 	auditLogger *AuditLogger
 	// statusManager syncs NetworkPolicy statuses with the antrea-controller.
 	// It's only for Antrea NetworkPolicies.
-	statusManager         StatusManager
+	statusManager StatusManager
+	// podPolicyWaiter lets the CNI server wait for the NetworkPolicies that apply to a new Pod
+	// to be realized before enabling the Pod's network. It is nil on an ExternalNode, which runs
+	// no Pod.
+	podPolicyWaiter       *podPolicyWaiter
 	fqdnController        *fqdnController
 	networkPolicyWatcher  *watcher
 	appliedToGroupWatcher *watcher
@@ -196,7 +202,8 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 	nodeConfig *config.NodeConfig,
 	podNetworkWait *utilwait.Group,
 	l7Reconciler *l7engine.Reconciler,
-	fqdnCacheMinTTL uint32) (*Controller, error) {
+	fqdnCacheMinTTL uint32,
+	waitForControllerBeforePodStart bool) (*Controller, error) {
 	idAllocator := newIDAllocator(asyncRuleDeleteInterval, dnsInterceptRuleID)
 	c := &Controller{
 		antreaClientProvider: antreaClientGetter,
@@ -242,6 +249,10 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 		c.nodeReconciler = newNodeReconciler(routeClient, v4Enabled, v6Enabled)
 	}
 	c.ruleCache = newRuleCache(c.enqueueRule, podUpdateSubscriber, externalEntityUpdateSubscriber, groupIDUpdates, nodeType)
+	if nodeType == config.K8sNode {
+		c.podPolicyWaiter = newPodPolicyWaiter(ifaceStore, antreaClientGetter, c.ruleCache, waitForControllerBeforePodStart)
+		podUpdateSubscriber.Subscribe(c.podPolicyWaiter.processPodUpdate)
+	}
 
 	serializer := protobuf.NewSerializer(scheme, scheme)
 	codec := codecs.CodecForVersions(serializer, serializer, v1beta2.SchemeGroupVersion, v1beta2.SchemeGroupVersion)
@@ -776,6 +787,9 @@ func (c *Controller) syncRule(key string) error {
 	rule, effective, realizable := c.ruleCache.GetCompletedRule(key)
 	if !effective {
 		klog.V(2).InfoS("Rule was not effective, removing it", "ruleID", key)
+		// The rule must not count as realized for a Pod waiting for its NetworkPolicies if it
+		// is installed again later.
+		c.setPodRuleRealization(key, nil)
 		// Uncertain whether this rule applies to a Node or Pod, but it's safe to delete it redundantly.
 		if err := c.podReconciler.Forget(key); err != nil {
 			return err
@@ -827,6 +841,7 @@ func (c *Controller) syncRule(key string) error {
 	if isNodeNetworkPolicy {
 		err = c.nodeReconciler.Reconcile(rule)
 	} else {
+		realizedFor := c.interfacesToRealize(rule)
 		err = c.podReconciler.Reconcile(rule)
 		if c.fqdnController != nil {
 			// No matter whether the rule reconciliation succeeds or not, fqdnController
@@ -834,6 +849,10 @@ func (c *Controller) syncRule(key string) error {
 			klog.V(2).InfoS("Rule realization was done", "ruleID", key)
 			c.fqdnController.notifyRuleUpdate(key, err)
 		}
+		if err != nil {
+			realizedFor = nil
+		}
+		c.setPodRuleRealization(key, realizedFor)
 	}
 	if err != nil {
 		return err
@@ -842,6 +861,36 @@ func (c *Controller) syncRule(key string) error {
 		c.statusManager.SetRuleRealization(key, rule.PolicyUID)
 	}
 	return nil
+}
+
+// interfacesToRealize returns the IDs of the containers whose interfaces are waiting for the
+// NetworkPolicies of their Pod to be realized, and that the given rule is realized for if it is
+// reconciled successfully. It must be called before the rule is reconciled.
+func (c *Controller) interfacesToRealize(rule *CompletedRule) sets.Set[string] {
+	if c.podPolicyWaiter == nil {
+		return nil
+	}
+	return c.podPolicyWaiter.interfacesToRealize(rule)
+}
+
+// setPodRuleRealization records that the given rule has been realized for the interfaces of the
+// given containers, and for no other interface waiting for the NetworkPolicies of its Pod.
+func (c *Controller) setPodRuleRealization(ruleID string, containerIDs sets.Set[string]) {
+	if c.podPolicyWaiter == nil {
+		return
+	}
+	c.podPolicyWaiter.setRuleRealization(ruleID, containerIDs)
+}
+
+// WaitForPodPolicyRealization blocks until the NetworkPolicies that apply to the Pod interface owned
+// by the given container have been realized, or until ctx is done, in which case it returns an error
+// describing what the Pod is still waiting for. podUID can be empty if the Pod's UID is unknown. The
+// CNI server calls it before enabling the network of a new Pod.
+func (c *Controller) WaitForPodPolicyRealization(ctx context.Context, podNamespace, podName string, podUID k8stypes.UID, containerID string) error {
+	if c.podPolicyWaiter == nil {
+		return nil
+	}
+	return c.podPolicyWaiter.Wait(ctx, podNamespace, podName, podUID, containerID)
 }
 
 // syncRules calls the reconciler to sync all the rules after watchers complete full sync.
@@ -889,8 +938,20 @@ func (c *Controller) syncRules(keys []string) error {
 			return err
 		}
 	}
+	// As in syncRule, the interfaces that the rules are realized for must be determined before
+	// reconciling the rules.
+	realizedFor := make(map[string]sets.Set[string], len(allPodRules))
+	for _, rule := range allPodRules {
+		realizedFor[rule.ID] = c.interfacesToRealize(rule)
+	}
 	if err := c.podReconciler.BatchReconcile(allPodRules); err != nil {
+		for _, rule := range allPodRules {
+			c.setPodRuleRealization(rule.ID, nil)
+		}
 		return err
+	}
+	for _, rule := range allPodRules {
+		c.setPodRuleRealization(rule.ID, realizedFor[rule.ID])
 	}
 	if c.statusManagerEnabled {
 		for _, rule := range allPodRules {

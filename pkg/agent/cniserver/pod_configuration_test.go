@@ -15,6 +15,8 @@
 package cniserver
 
 import (
+	"context"
+	"errors"
 	"fmt"
 	"net"
 	"testing"
@@ -28,17 +30,20 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/runtime"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	fakeclientset "k8s.io/client-go/kubernetes/fake"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
+	"k8s.io/client-go/tools/record"
 	"k8s.io/client-go/util/workqueue"
 
 	"antrea.io/antrea/v2/pkg/agent/interfacestore"
 	openflowtest "antrea.io/antrea/v2/pkg/agent/openflow/testing"
 	"antrea.io/antrea/v2/pkg/agent/types"
 	"antrea.io/antrea/v2/pkg/util/channel"
+	"antrea.io/antrea/v2/pkg/util/env"
 )
 
 var (
@@ -51,6 +56,7 @@ var (
 		ObjectMeta: metav1.ObjectMeta{
 			Name:      testPodNameA,
 			Namespace: testPodNamespace,
+			UID:       "test-pod-uid",
 		},
 		Spec: corev1.PodSpec{
 			NodeName: nodeName,
@@ -75,6 +81,9 @@ type mockClients struct {
 	podListerSynced  cache.InformerSynced
 	ofClient         *openflowtest.MockClient
 	recorder         *events.FakeRecorder
+	// policyEventRecorder receives the events reporting that the NetworkPolicies of a Pod are
+	// not realized, which use the core/v1 Event API.
+	policyEventRecorder *record.FakeRecorder
 }
 
 func newMockClients(ctrl *gomock.Controller, nodeName string, objects ...runtime.Object) *mockClients {
@@ -92,14 +101,16 @@ func newMockClients(ctrl *gomock.Controller, nodeName string, objects ...runtime
 	podLister := corelisters.NewPodLister(localPodInformer.GetIndexer())
 	ofClient := openflowtest.NewMockClient(ctrl)
 	recorder := events.NewFakeRecorder(100)
+	policyEventRecorder := record.NewFakeRecorder(100)
 
 	return &mockClients{
-		kubeClient:       kubeClient,
-		localPodInformer: localPodInformer,
-		podLister:        podLister,
-		podListerSynced:  localPodInformer.HasSynced,
-		ofClient:         ofClient,
-		recorder:         recorder,
+		kubeClient:          kubeClient,
+		localPodInformer:    localPodInformer,
+		podLister:           podLister,
+		podListerSynced:     localPodInformer.HasSynced,
+		ofClient:            ofClient,
+		recorder:            recorder,
+		policyEventRecorder: policyEventRecorder,
 	}
 }
 
@@ -143,6 +154,34 @@ func newAsyncWaiter(podName, containerID string, stopCh chan struct{}) *asyncWai
 	return waiter
 }
 
+// podPolicyWaitCall records a call to fakePodPolicyWaiter.WaitForPodPolicyRealization.
+type podPolicyWaitCall struct {
+	podNamespace string
+	podName      string
+	podUID       k8stypes.UID
+	containerID  string
+	// hasDeadline indicates whether the context of the call has a deadline.
+	hasDeadline bool
+}
+
+// fakePodPolicyWaiter is a PodPolicyRealizationWaiter which records its calls and returns err.
+type fakePodPolicyWaiter struct {
+	err   error
+	calls []podPolicyWaitCall
+}
+
+func (w *fakePodPolicyWaiter) WaitForPodPolicyRealization(ctx context.Context, podNamespace, podName string, podUID k8stypes.UID, containerID string) error {
+	_, hasDeadline := ctx.Deadline()
+	w.calls = append(w.calls, podPolicyWaitCall{
+		podNamespace: podNamespace,
+		podName:      podName,
+		podUID:       podUID,
+		containerID:  containerID,
+		hasDeadline:  hasDeadline,
+	})
+	return w.err
+}
+
 func mockRetryInterval(t *testing.T) {
 	oriRetryInterval := retryInterval
 	retryInterval = -1
@@ -162,15 +201,16 @@ func newTestPodConfigurator(testClients *mockClients, waiter *asyncWaiter) *podC
 		},
 	)
 	podCfg := &podConfigurator{
-		kubeClient:       testClients.kubeClient,
-		ofClient:         testClients.ofClient,
-		podLister:        testClients.podLister,
-		podListerSynced:  testClients.podListerSynced,
-		ifaceStore:       interfaceStore,
-		eventBroadcaster: eventBroadcaster,
-		recorder:         testClients.recorder,
-		unreadyPortQueue: queue,
-		containerAccess:  newContainerAccessArbitrator(),
+		kubeClient:          testClients.kubeClient,
+		ofClient:            testClients.ofClient,
+		podLister:           testClients.podLister,
+		podListerSynced:     testClients.podListerSynced,
+		ifaceStore:          interfaceStore,
+		eventBroadcaster:    eventBroadcaster,
+		recorder:            testClients.recorder,
+		policyEventRecorder: testClients.policyEventRecorder,
+		unreadyPortQueue:    queue,
+		containerAccess:     newContainerAccessArbitrator(),
 	}
 	if waiter != nil {
 		podCfg.podUpdateNotifier = waiter.notifier
@@ -181,15 +221,20 @@ func newTestPodConfigurator(testClients *mockClients, waiter *asyncWaiter) *podC
 func TestUpdateUnreadyPod(t *testing.T) {
 	mockRetryInterval(t)
 
+	podPolicyNotRealizedErr := errors.New("waiting for rule r1 of NetworkPolicy K8sNetworkPolicy:ns1/np1 to be realized")
 	for _, tc := range []struct {
 		name               string
 		ofPortAssigned     bool
 		podIfaceIsCached   bool
+		noPodPolicyWaiter  bool
+		podPolicyWaitErr   error
+		expPodPolicyWait   bool
 		installFlow        bool
 		flowInstalled      bool
 		installOpenFlowErr error
 		expErr             string
 		expEvent           string
+		expPolicyEvent     string
 	}{
 		{
 			name:             "updated Port is not in interface store",
@@ -206,14 +251,33 @@ func TestUpdateUnreadyPod(t *testing.T) {
 			name:               "failed to install OpenFlow entries for updated Port",
 			podIfaceIsCached:   true,
 			ofPortAssigned:     true,
+			expPodPolicyWait:   true,
 			installFlow:        true,
 			installOpenFlowErr: fmt.Errorf("failure to install flow"),
 			expErr:             "failed to add Openflow entries for OVS port test: failure to install flow",
 			expEvent:           "Warning NetworkNotReady Pod network forwarding rules not installed",
 		}, {
+			name:             "NetworkPolicies of the Pod not realized",
+			podIfaceIsCached: true,
+			ofPortAssigned:   true,
+			podPolicyWaitErr: podPolicyNotRealizedErr,
+			expPodPolicyWait: true,
+			installFlow:      false,
+			expErr:           "NetworkPolicies of the Pod are not realized: " + podPolicyNotRealizedErr.Error(),
+			expPolicyEvent:   "Warning NetworkPolicyNotRealized Pod network not enabled because the NetworkPolicies of the Pod are not realized: " + podPolicyNotRealizedErr.Error(),
+		}, {
 			name:               "succeeded",
 			podIfaceIsCached:   true,
 			ofPortAssigned:     true,
+			expPodPolicyWait:   true,
+			installFlow:        true,
+			installOpenFlowErr: nil,
+			expEvent:           "Normal NetworkReady Installed Pod network forwarding rules",
+		}, {
+			name:               "succeeded without NetworkPolicy waiter",
+			podIfaceIsCached:   true,
+			ofPortAssigned:     true,
+			noPodPolicyWaiter:  true,
 			installFlow:        true,
 			installOpenFlowErr: nil,
 			expEvent:           "Normal NetworkReady Installed Pod network forwarding rules",
@@ -231,6 +295,10 @@ func TestUpdateUnreadyPod(t *testing.T) {
 			fakeOFClient := testClients.ofClient
 
 			configurator := newTestPodConfigurator(testClients, waiter)
+			podPolicyWaiter := &fakePodPolicyWaiter{err: tc.podPolicyWaitErr}
+			if !tc.noPodPolicyWaiter {
+				configurator.podPolicyWaiter = podPolicyWaiter
+			}
 
 			flowInstalled := false
 
@@ -273,6 +341,17 @@ func TestUpdateUnreadyPod(t *testing.T) {
 			if flowInstalled {
 				assert.True(t, waiter.waitUntil(5*time.Second))
 			}
+			if tc.expPodPolicyWait {
+				assert.Equal(t, []podPolicyWaitCall{{
+					podNamespace: testPodNamespace,
+					podName:      testPodNameA,
+					podUID:       pod.UID,
+					containerID:  podInfraContainerID,
+					hasDeadline:  true,
+				}}, podPolicyWaiter.calls)
+			} else {
+				assert.Empty(t, podPolicyWaiter.calls)
+			}
 
 			var gotEvent string
 			select {
@@ -280,8 +359,57 @@ func TestUpdateUnreadyPod(t *testing.T) {
 			default:
 			}
 			require.Equal(t, tc.expEvent, gotEvent)
+
+			var gotPolicyEvent string
+			select {
+			case gotPolicyEvent = <-testClients.policyEventRecorder.Events:
+			default:
+			}
+			require.Equal(t, tc.expPolicyEvent, gotPolicyEvent)
 		})
 	}
+}
+
+func TestRecordPodPolicyNotRealizedEvent(t *testing.T) {
+	t.Setenv(env.NodeNameEnvKey, nodeName)
+	controller := gomock.NewController(t)
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	testClients := newMockClients(controller, nodeName, pod)
+	testClients.startInformers(stopCh)
+	configurator := newTestPodConfigurator(testClients, nil)
+	// Replace the fake recorder with the one that antrea-agent uses.
+	configurator.initPolicyEventRecorder()
+	stopRecording := configurator.startPolicyEventRecording()
+	defer stopRecording()
+
+	// What a Pod waits for can change while it waits, and each event must report what the Pod was
+	// waiting for when it was recorded.
+	reasons := []string{
+		"waiting for antrea-controller to report the NetworkPolicies of the Pod",
+		"waiting for rule r1 of NetworkPolicy K8sNetworkPolicy:ns1/np1 to be realized",
+	}
+	for _, reason := range reasons {
+		configurator.recordPodPolicyNotRealizedEvent(pod.Namespace, pod.Name, errors.New(reason))
+	}
+	assert.EventuallyWithT(t, func(c *assert.CollectT) {
+		events, err := testClients.kubeClient.CoreV1().Events(pod.Namespace).List(context.TODO(), metav1.ListOptions{})
+		if !assert.NoError(c, err) {
+			return
+		}
+		var messages []string
+		for _, event := range events.Items {
+			assert.Equal(c, corev1.EventTypeWarning, event.Type)
+			assert.Equal(c, "NetworkPolicyNotRealized", event.Reason)
+			assert.Equal(c, pod.UID, event.InvolvedObject.UID)
+			assert.Equal(c, corev1.EventSource{Component: "AntreaPodConfigurator", Host: nodeName}, event.Source)
+			messages = append(messages, event.Message)
+		}
+		assert.ElementsMatch(c, []string{
+			"Pod network not enabled because the NetworkPolicies of the Pod are not realized: " + reasons[0],
+			"Pod network not enabled because the NetworkPolicies of the Pod are not realized: " + reasons[1],
+		}, messages)
+	}, 5*time.Second, 50*time.Millisecond)
 }
 
 func TestProcessNextWorkItem(t *testing.T) {
