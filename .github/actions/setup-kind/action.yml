@@ -1,10 +1,26 @@
 name: Install Kind
 description: >
-  Install the Kind binary. The version is read from ci/kind/version.
+  Install the Kind binary and ensure sufficient host inotify limits.
+  The Kind version is read from ci/kind/version.
 
 runs:
   using: composite
   steps:
+    - name: Ensure sufficient inotify limits
+      if: runner.os == 'Linux'
+      shell: bash
+      # On GitHub-hosted ubuntu-26.04 runners, /etc/sysctl.conf is not applied at boot
+      # (https://github.com/actions/runner-images/issues/15108), leaving fs.inotify.max_user_instances
+      # at the kernel default of 128 instead of 1280. Creating multiple Kind clusters (e.g., 3
+      # clusters in multi-cluster e2e tests) exhausts this limit and causes node startup to fail.
+      # Remove once https://github.com/actions/runner-images/pull/15146 is released.
+      run: |
+        if [ "$(sysctl -n fs.inotify.max_user_instances)" -lt 1280 ]; then
+          sudo sysctl -w fs.inotify.max_user_instances=1280
+        fi
+        if [ "$(sysctl -n fs.inotify.max_user_watches)" -lt 655360 ]; then
+          sudo sysctl -w fs.inotify.max_user_watches=655360
+        fi
     - name: Get Kind version
       id: get_kind_version
       shell: bash
