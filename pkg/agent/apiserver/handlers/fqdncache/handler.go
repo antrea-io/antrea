@@ -29,12 +29,7 @@ import (
 
 func HandleFunc(npq querier.AgentNetworkPolicyInfoQuerier) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
-		fqdnFilter, err := newFilterFromURLQuery(r.URL.Query())
-		if err != nil {
-			http.Error(w, "Invalid regex: "+err.Error(), http.StatusBadRequest)
-			klog.ErrorS(err, "Invalid regex")
-			return
-		}
+		fqdnFilter := newFilterFromURLQuery(r.URL.Query())
 		dnsEntryCache := npq.GetFQDNCache(fqdnFilter)
 		resp := make([]agentapi.FQDNCacheResponse, 0, len(dnsEntryCache))
 		for _, entry := range dnsEntryCache {
@@ -52,22 +47,17 @@ func HandleFunc(npq querier.AgentNetworkPolicyInfoQuerier) http.HandlerFunc {
 	}
 }
 
-func newFilterFromURLQuery(query url.Values) (*querier.FQDNCacheFilter, error) {
+// newFilterFromURLQuery builds the filter for the "domain" query parameter,
+// which uses the syntax of the fqdn field in Antrea-native policies: a DNS
+// name in which "*" matches any sequence of characters. The name is lowercased
+// like the fqdn field, since the cache stores lowercase names, and all other
+// characters are matched literally.
+func newFilterFromURLQuery(query url.Values) *querier.FQDNCacheFilter {
 	domain := query.Get("domain")
 	if domain == "" {
-		return nil, nil
+		return nil
 	}
-	pattern := strings.TrimSpace(domain)
-	// Replace "." as a regex literal, since it's recogized as a separator in FQDN.
-	pattern = strings.ReplaceAll(pattern, ".", "[.]")
-	// Replace "*" with ".*".
-	pattern = strings.ReplaceAll(pattern, "*", ".*")
-	// Anchor the regex match expression.
-	pattern = "^" + pattern + "$"
-
-	regex, err := regexp.Compile(pattern)
-	if err != nil {
-		return nil, err
-	}
-	return &querier.FQDNCacheFilter{DomainRegex: regex}, nil
+	pattern := regexp.QuoteMeta(strings.ToLower(strings.TrimSpace(domain)))
+	pattern = strings.ReplaceAll(pattern, `\*`, ".*")
+	return &querier.FQDNCacheFilter{DomainRegex: regexp.MustCompile("^" + pattern + "$")}
 }
