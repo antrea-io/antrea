@@ -251,6 +251,9 @@ type NetworkPolicyController struct {
 	// internalGroupQueue maintains the networkpolicy.Group objects that needs to be
 	// synced.
 	internalGroupQueue workqueue.TypedRateLimitingInterface[string]
+	// initialPolicySync tracks whether the internal NetworkPolicies and Groups that exist when
+	// the controller starts have all been processed once.
+	initialPolicySync *initialSyncTracker
 
 	// internalNetworkPolicyMutex prevents concurrent processing of internal networkpolicies who refer
 	// to the same addressgroups/appliedtogroups.
@@ -488,6 +491,7 @@ func NewNetworkPolicyController(kubeClient clientset.Interface,
 		stretchNPEnabled:         stretchedNPEnabled,
 		appliedToGroupNotifier:   newNotifier(),
 		syncCNPCreationAllowedCh: make(chan struct{}, 1),
+		initialPolicySync:        newInitialSyncTracker(),
 	}
 	n.groupingInterface.AddEventHandler(appliedToGroupType, n.enqueueAppliedToGroup)
 	n.groupingInterface.AddEventHandler(addressGroupType, n.enqueueAddressGroup)
@@ -497,14 +501,14 @@ func NewNetworkPolicyController(kubeClient clientset.Interface,
 	n.namespaceInformer = namespaceInformer
 	n.namespaceLister = namespaceInformer.Lister()
 	n.namespaceListerSynced = namespaceInformer.Informer().HasSynced
-	networkPolicyInformer.Informer().AddEventHandlerWithResyncPeriod(
+	n.initialPolicySync.addHandler(networkPolicyInformer.Informer().AddEventHandlerWithResyncPeriod(
 		cache.ResourceEventHandlerFuncs{
 			AddFunc:    n.addNetworkPolicy,
 			UpdateFunc: n.updateNetworkPolicy,
 			DeleteFunc: n.deleteNetworkPolicy,
 		},
 		resyncPeriod,
-	)
+	))
 	// Register Informer and add handlers for AntreaPolicy events only if the feature is enabled.
 	// The upstream AdminNetworkPolicy/BaselineAdminNetworkPolicy and ClusterNetworkPolicy handlers
 	// (and the Tier indexer/lister wiring they depend on) are nested in this block on purpose: those
@@ -560,41 +564,41 @@ func NewNetworkPolicyController(kubeClient clientset.Interface,
 		)
 		tierInformer.Informer().AddIndexers(tierIndexers)
 		acnpInformer.Informer().AddIndexers(acnpIndexers)
-		acnpInformer.Informer().AddEventHandlerWithResyncPeriod(
+		n.initialPolicySync.addHandler(acnpInformer.Informer().AddEventHandlerWithResyncPeriod(
 			cache.ResourceEventHandlerFuncs{
 				AddFunc:    n.addACNP,
 				UpdateFunc: n.updateACNP,
 				DeleteFunc: n.deleteACNP,
 			},
 			resyncPeriod,
-		)
+		))
 		annpInformer.Informer().AddIndexers(annpIndexers)
-		annpInformer.Informer().AddEventHandlerWithResyncPeriod(
+		n.initialPolicySync.addHandler(annpInformer.Informer().AddEventHandlerWithResyncPeriod(
 			cache.ResourceEventHandlerFuncs{
 				AddFunc:    n.addANNP,
 				UpdateFunc: n.updateANNP,
 				DeleteFunc: n.deleteANNP,
 			},
 			resyncPeriod,
-		)
+		))
 		// Add event handlers for ClusterGroup notification.
-		cgInformer.Informer().AddEventHandlerWithResyncPeriod(
+		n.initialPolicySync.addHandler(cgInformer.Informer().AddEventHandlerWithResyncPeriod(
 			cache.ResourceEventHandlerFuncs{
 				AddFunc:    n.addClusterGroup,
 				UpdateFunc: n.updateClusterGroup,
 				DeleteFunc: n.deleteClusterGroup,
 			},
 			resyncPeriod,
-		)
+		))
 		// Add event handlers for Group notification.
-		grpInformer.Informer().AddEventHandlerWithResyncPeriod(
+		n.initialPolicySync.addHandler(grpInformer.Informer().AddEventHandlerWithResyncPeriod(
 			cache.ResourceEventHandlerFuncs{
 				AddFunc:    n.addGroup,
 				UpdateFunc: n.updateGroup,
 				DeleteFunc: n.deleteGroup,
 			},
 			resyncPeriod,
-		)
+		))
 		if features.DefaultFeatureGate.Enabled(features.AdminNetworkPolicy) {
 			adminNPInformer.Informer().AddEventHandlerWithResyncPeriod(
 				cache.ResourceEventHandlerFuncs{
@@ -1028,6 +1032,8 @@ func (n *NetworkPolicyController) enqueueAddressGroup(key string) {
 
 func (n *NetworkPolicyController) enqueueInternalNetworkPolicy(key *controlplane.NetworkPolicyReference) {
 	klog.V(4).Infof("Adding new key %v to internal NetworkPolicy queue", key)
+	// The key must be recorded before it is added, so that it cannot be processed first.
+	n.initialPolicySync.policyEnqueued(*key)
 	// It must use value instead of pointer as the key, otherwise the same NetworkPolicies will not be treated as same
 	// item because the pointers may be different.
 	n.internalNetworkPolicyQueue.Add(*key)
@@ -1061,6 +1067,7 @@ func (n *NetworkPolicyController) Run(stopCh <-chan struct{}) {
 	if !cache.WaitForNamedCacheSync(controllerName, stopCh, cacheSyncs...) {
 		return
 	}
+	go n.initialPolicySync.run(stopCh)
 	// Start the single goroutine that owns cnpCreationAllowed, and trigger an initial computation
 	// now that the Tier cache is synced. All subsequent updates are driven by Tier add/delete events
 	// through the same goroutine, so the flag is always consistent with the current Tier state.
@@ -1118,6 +1125,9 @@ func (n *NetworkPolicyController) processNextInternalNetworkPolicyWorkItem() boo
 	// example, we do not call Forget if a transient error occurs, instead the item is put back
 	// on the workqueue and attempted again after a back-off period.
 	defer n.internalNetworkPolicyQueue.Done(networkPolicyRef)
+	// A policy that fails to be synced is considered processed: its internal NetworkPolicy is in
+	// the state it would be in on an antrea-controller that has not restarted.
+	defer n.initialPolicySync.policyProcessed(networkPolicyRef)
 
 	if err := n.syncInternalNetworkPolicy(&networkPolicyRef); err != nil {
 		// Put the item back on the workqueue to handle any transient errors.

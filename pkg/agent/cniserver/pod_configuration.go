@@ -16,7 +16,6 @@ package cniserver
 
 import (
 	"bytes"
-	"context"
 	"encoding/json"
 	"fmt"
 	"net"
@@ -68,13 +67,13 @@ const (
 	ovsExternalIDPodNamespace = "pod-namespace"
 	ovsExternalIDIFDev        = "if-dev"
 	ovsExternalIDNetNS        = "net-ns"
+	// ovsExternalIDNetworkPending is set, to "true", for a Pod whose network has not been enabled
+	// yet, see interfacestore.ContainerInterfaceConfig.NetworkPending.
+	ovsExternalIDNetworkPending = "network-pending"
 )
 
 const (
 	defaultIFDevName = "eth0"
-	// podPolicyRealizationCheckTimeout is the maximum time updateUnreadyPod waits for the
-	// NetworkPolicies that apply to a Pod to be realized, before retrying later.
-	podPolicyRealizationCheckTimeout = time.Second
 )
 
 var (
@@ -122,6 +121,9 @@ type podConfigurator struct {
 	// realized before enabling the Pod's network, when the network is enabled asynchronously. It
 	// can be nil.
 	podPolicyWaiter PodPolicyRealizationWaiter
+	// podNetworkWait notifies that the network is ready, so that the network of Pods can be
+	// enabled. It can be nil.
+	podNetworkWait *wait.Group
 }
 
 func newPodConfigurator(
@@ -211,6 +213,9 @@ func BuildOVSPortExternalIDs(containerConfig *interfacestore.InterfaceConfig) ma
 	}
 	// Save NetNS which is needed for secondary interface creation.
 	externalIDs[ovsExternalIDNetNS] = containerConfig.NetNS
+	if containerConfig.NetworkPending {
+		externalIDs[ovsExternalIDNetworkPending] = "true"
+	}
 	return externalIDs
 }
 
@@ -267,6 +272,7 @@ func ParseOVSPortInterfaceConfig(portData *ovsconfig.OVSPortData, portConfig *in
 		containerIPs,
 		portData.VLANID)
 	interfaceConfig.OVSPortConfig = portConfig
+	interfaceConfig.NetworkPending = portData.ExternalIDs[ovsExternalIDNetworkPending] == "true"
 	return interfaceConfig
 }
 
@@ -502,6 +508,7 @@ func (pc *podConfigurator) reconcile(pods []corev1.Pod, containerAccess *contain
 	}
 
 	missingIfConfigs := make([]*interfacestore.InterfaceConfig, 0)
+	var pendingIfConfigs []*interfacestore.InterfaceConfig
 	for _, containerConfig := range knownInterfaces {
 		namespace := containerConfig.PodNamespace
 		name := containerConfig.PodName
@@ -554,6 +561,13 @@ func (pc *podConfigurator) reconcile(pods []corev1.Pod, containerAccess *contain
 			missingIfConfigs = append(missingIfConfigs, containerConfig)
 			continue
 		}
+		// This should also only happen on Windows Nodes, where the network of a new Pod is enabled
+		// after CNI ADD, once its NetworkPolicies are realized: the Pod was still waiting for them
+		// when antrea-agent stopped. Its network must not be enabled before they are realized.
+		if containerConfig.NetworkPending {
+			pendingIfConfigs = append(pendingIfConfigs, containerConfig)
+			continue
+		}
 
 		podWg.Add(1)
 		go func(containerID, pod, namespace string) {
@@ -592,6 +606,9 @@ func (pc *podConfigurator) reconcile(pods []corev1.Pod, containerAccess *contain
 	}()
 	if len(missingIfConfigs) > 0 {
 		pc.reconcileMissingPods(missingIfConfigs, containerAccess)
+	}
+	if len(pendingIfConfigs) > 0 {
+		pc.reconcilePendingPods(pendingIfConfigs)
 	}
 
 	// clean-up IPs that may still be allocated
@@ -718,17 +735,17 @@ func (pc *podConfigurator) updateUnreadyPod(ovsPort string) error {
 		return fmt.Errorf("pod's OpenFlow port is not ready yet")
 	}
 
-	// Do not enable the Pod's network until the NetworkPolicies that apply to the Pod have been
-	// realized. The Pod's containers may be running already, as the CNI Add request has
+	// Do not enable the network of a new Pod until the NetworkPolicies that apply to the Pod have
+	// been realized. The Pod's containers may be running already, as the CNI Add request has
 	// completed, but they have no connectivity until the Pod's OpenFlow entries are installed.
-	// The wait is bounded by a short timeout, so that a Pod waiting for its NetworkPolicies does
-	// not hold up the other Pods: it is retried after 5s, and the state of the wait is kept in
-	// between.
-	if pc.podPolicyWaiter != nil {
-		ctx, cancel := context.WithTimeout(context.Background(), podPolicyRealizationCheckTimeout)
-		err := pc.podPolicyWaiter.WaitForPodPolicyRealization(ctx, ifConfig.PodNamespace, ifConfig.PodName,
-			pc.getPodUID(ifConfig.PodNamespace, ifConfig.PodName), ifConfig.ContainerID)
-		cancel()
+	// The check does not block, so that a Pod waiting for its NetworkPolicies does not hold up
+	// the other Pods: the port is processed again once they may have been realized, and the
+	// state of the wait is kept in between.
+	if ifConfig.NetworkPending && pc.podPolicyWaiter != nil {
+		err := pc.podPolicyWaiter.CheckPodPolicyRealization(ifConfig.PodNamespace, ifConfig.PodName,
+			pc.getPodUID(ifConfig.PodNamespace, ifConfig.PodName), ifConfig.ContainerID, func() {
+				pc.unreadyPortQueue.Add(ovsPort)
+			})
 		if err != nil {
 			pc.recordPodPolicyNotRealizedEvent(ifConfig.PodNamespace, ifConfig.PodName, err)
 			return fmt.Errorf("NetworkPolicies of the Pod are not realized: %w", err)
@@ -742,6 +759,13 @@ func (pc *podConfigurator) updateUnreadyPod(ovsPort string) error {
 		// Returns error so that we can have a retry after 5s.
 		pc.recordPodEvent(ifConfig, false)
 		return fmt.Errorf("failed to add Openflow entries for OVS port %s: %v", ovsPort, err)
+	}
+	if ifConfig.NetworkPending {
+		if err := pc.clearNetworkPending(ifConfig); err != nil {
+			// The Pod's network is enabled, but it would not be enabled again after a
+			// restart of antrea-agent before the NetworkPolicies of the Pod are realized.
+			return fmt.Errorf("failed to record that the network of the Pod is enabled for OVS port %s: %w", ovsPort, err)
+		}
 	}
 
 	// Notify the Pod update event to required components.
@@ -771,6 +795,25 @@ func (pc *podConfigurator) recordPodEvent(ifConfig *interfacestore.InterfaceConf
 	}
 
 	pc.recorder.Eventf(pod, nil, corev1.EventTypeWarning, "NetworkNotReady", "NetworkConfiguration", "Pod network forwarding rules not installed")
+}
+
+// clearNetworkPending records, in the external IDs of the OVS port and in the interface store, that
+// the network of the Pod has been enabled.
+func (pc *podConfigurator) clearNetworkPending(ifConfig *interfacestore.InterfaceConfig) error {
+	externalIDs, err := pc.ovsBridgeClient.GetPortExternalIDs(ifConfig.InterfaceName)
+	if err != nil {
+		return err
+	}
+	if _, ok := externalIDs[ovsExternalIDNetworkPending]; ok {
+		delete(externalIDs, ovsExternalIDNetworkPending)
+		if err := pc.ovsBridgeClient.SetPortExternalIDs(ifConfig.InterfaceName, externalIDs); err != nil {
+			return err
+		}
+	}
+	newIfConfig := ifConfig.DeepCopy()
+	newIfConfig.NetworkPending = false
+	pc.ifaceStore.UpdateInterface(newIfConfig)
+	return nil
 }
 
 // getPodUID returns the UID of the given Pod, or an empty string if the Pod is not found in the

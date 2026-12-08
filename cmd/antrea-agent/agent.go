@@ -584,7 +584,7 @@ func run(o *Options) error {
 		podNetworkWait,
 		l7Reconciler,
 		uint32(o.config.FQDNCacheMinTTL),
-		ptr.Deref(o.config.WaitForControllerBeforePodStart, false),
+		ptr.Deref(o.config.RequireControllerForNewPodNetworkPolicies, false),
 	)
 	if err != nil {
 		return fmt.Errorf("error creating new NetworkPolicy controller: %v", err)

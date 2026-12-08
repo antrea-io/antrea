@@ -428,6 +428,7 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 	ctx := context.TODO()
 	const podUIDFromRuntime = k8stypes.UID("pod-uid-from-runtime")
 	const podUIDFromLister = k8stypes.UID("pod-uid-from-lister")
+	notReceivedErr := errors.New("waiting for antrea-controller to report the NetworkPolicies of the Pod")
 	notRealizedErr := errors.New("waiting for rule r1 of NetworkPolicy K8sNetworkPolicy:ns1/np1 to be realized")
 
 	for _, tc := range []struct {
@@ -435,7 +436,12 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 		isChaining bool
 		// podUIDArg is the Pod UID provided by the container runtime in the CNI args.
 		podUIDArg k8stypes.UID
-		waitErr   error
+		// receivedErr is the error of the wait before the Pod's interface is created.
+		receivedErr error
+		// realizationErr is the error of the wait once the Pod's interface is created.
+		realizationErr error
+		// configErr is the error of the configuration of the Pod's interface.
+		configErr error
 		expPodUID k8stypes.UID
 	}{
 		{
@@ -446,9 +452,21 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 			name:      "NetworkPolicies realized without Pod UID in CNI args",
 			expPodUID: podUIDFromLister,
 		}, {
-			name:      "NetworkPolicies not realized",
+			// Nothing has been set up yet, so there is nothing to roll back.
+			name:        "NetworkPolicies not received",
+			podUIDArg:   podUIDFromRuntime,
+			receivedErr: notReceivedErr,
+			expPodUID:   podUIDFromRuntime,
+		}, {
+			name:           "NetworkPolicies not realized",
+			podUIDArg:      podUIDFromRuntime,
+			realizationErr: notRealizedErr,
+			expPodUID:      podUIDFromRuntime,
+		}, {
+			// The interface is not going to be created: the waiter must forget it.
+			name:      "interface configuration failed",
 			podUIDArg: podUIDFromRuntime,
-			waitErr:   notRealizedErr,
+			configErr: fmt.Errorf("failed to configure route"),
 			expPodUID: podUIDFromRuntime,
 		}, {
 			name:       "chaining NetworkPolicies realized",
@@ -456,11 +474,17 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 			podUIDArg:  podUIDFromRuntime,
 			expPodUID:  podUIDFromRuntime,
 		}, {
-			name:       "chaining NetworkPolicies not realized",
-			isChaining: true,
-			podUIDArg:  podUIDFromRuntime,
-			waitErr:    notRealizedErr,
-			expPodUID:  podUIDFromRuntime,
+			name:        "chaining NetworkPolicies not received",
+			isChaining:  true,
+			podUIDArg:   podUIDFromRuntime,
+			receivedErr: notReceivedErr,
+			expPodUID:   podUIDFromRuntime,
+		}, {
+			name:           "chaining NetworkPolicies not realized",
+			isChaining:     true,
+			podUIDArg:      podUIDFromRuntime,
+			realizationErr: notRealizedErr,
+			expPodUID:      podUIDFromRuntime,
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -470,7 +494,10 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 			ipamMock := ipamtest.NewMockIPAMDriver(controller)
 			ipamType := "test-cni-ipam"
 			cniserver := newMockCNIServer(t, controller, ipamMock, ipamType, false, tc.isChaining, false)
-			podPolicyWaiter := &fakePodPolicyWaiter{err: tc.waitErr}
+			podPolicyWaiter := &fakePodPolicyWaiter{errs: map[string]error{
+				waitForPoliciesReceived: tc.receivedErr,
+				waitForRealization:      tc.realizationErr,
+			}}
 			cniserver.podPolicyWaiter = podPolicyWaiter
 			recorder := record.NewFakeRecorder(10)
 			cniserver.podConfigurator.policyEventRecorder = recorder
@@ -486,23 +513,27 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 			cniserver.podConfigurator.ifConfigurator = testIfaceConfigurator
 
 			ovsPortID := generateUUID()
-			mockOVSBridgeClient.EXPECT().CreatePort(hostInterfaceName, gomock.Any(), gomock.Any()).Return(ovsPortID, nil).Times(1)
-			mockOVSBridgeClient.EXPECT().GetOFPort(hostInterfaceName).Return(int32(100), nil).Times(1)
-			mockOFClient.EXPECT().InstallPodFlows(hostInterfaceName, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
-			if tc.isChaining {
-				mockRoute.EXPECT().MigrateRoutesToGw(hostInterfaceName).Return(nil).Times(1)
-			} else {
-				ipamMock.EXPECT().Add(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, &ipam.IPAMResult{Result: *ipamResult}, nil).Times(1)
-				mockRoute.EXPECT().AddLocalAntreaFlexibleIPAMPodRule(gomock.Any()).Return(nil).Times(1)
+			if tc.receivedErr == nil {
+				mockOVSBridgeClient.EXPECT().CreatePort(hostInterfaceName, gomock.Any(), gomock.Any()).Return(ovsPortID, nil).Times(1)
+				mockOVSBridgeClient.EXPECT().GetOFPort(hostInterfaceName).Return(int32(100), nil).Times(1)
+				mockOFClient.EXPECT().InstallPodFlows(hostInterfaceName, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+				if tc.isChaining {
+					mockRoute.EXPECT().MigrateRoutesToGw(hostInterfaceName).Return(nil).Times(1)
+				} else {
+					ipamMock.EXPECT().Add(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, &ipam.IPAMResult{Result: *ipamResult}, nil).Times(1)
+					mockRoute.EXPECT().AddLocalAntreaFlexibleIPAMPodRule(gomock.Any()).Return(tc.configErr).Times(1)
+				}
 			}
-			if tc.waitErr != nil {
+			if tc.realizationErr != nil || tc.configErr != nil {
 				// The Pod network configuration is rolled back.
 				mockOFClient.EXPECT().UninstallPodFlows(hostInterfaceName).Return(nil).Times(1)
 				mockOVSBridgeClient.EXPECT().DeletePort(ovsPortID).Return(nil).Times(1)
 				if tc.isChaining {
 					mockRoute.EXPECT().UnMigrateRoutesFromGw(gomock.Any(), "").Return(nil).Times(len(ipamResult.IPs))
 				} else {
-					mockRoute.EXPECT().DeleteLocalAntreaFlexibleIPAMPodRule(gomock.Any()).Return(nil).Times(1)
+					if tc.configErr == nil {
+						mockRoute.EXPECT().DeleteLocalAntreaFlexibleIPAMPodRule(gomock.Any()).Return(nil).Times(1)
+					}
 					ipamMock.EXPECT().Del(gomock.Any(), gomock.Any(), gomock.Any()).Return(true, nil).Times(1)
 				}
 			}
@@ -510,31 +541,57 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 			resp, err := cniserver.CmdAdd(ctx, requestMsg)
 			require.NoError(t, err)
 			containerID := requestMsg.CniArgs.ContainerId
-			assert.Equal(t, []podPolicyWaitCall{{
-				podNamespace: testPodNamespace,
-				podName:      testPodNameA,
-				podUID:       tc.expPodUID,
-				containerID:  containerID,
-				hasDeadline:  true,
-			}}, podPolicyWaiter.calls)
+			waitCall := func(method string) podPolicyWaitCall {
+				return podPolicyWaitCall{
+					method:       method,
+					podNamespace: testPodNamespace,
+					podName:      testPodNameA,
+					podUID:       tc.expPodUID,
+					containerID:  containerID,
+				}
+			}
+			forgetCall := podPolicyWaitCall{method: forgetWait, containerID: containerID}
+			var expCalls []podPolicyWaitCall
+			var waitErr error
+			switch {
+			case tc.receivedErr != nil:
+				// The waiter forgets the interface by itself when the wait fails.
+				expCalls = []podPolicyWaitCall{waitCall(waitForPoliciesReceived)}
+				waitErr = tc.receivedErr
+			case tc.configErr != nil:
+				expCalls = []podPolicyWaitCall{waitCall(waitForPoliciesReceived), forgetCall}
+			case tc.realizationErr != nil:
+				expCalls = []podPolicyWaitCall{waitCall(waitForPoliciesReceived), waitCall(waitForRealization), forgetCall}
+				waitErr = tc.realizationErr
+			default:
+				expCalls = []podPolicyWaitCall{waitCall(waitForPoliciesReceived), waitCall(waitForRealization)}
+			}
+			assertPodPolicyWaitCalls(t, expCalls, podPolicyWaiter)
+
 			_, exists := ifaceStore.GetContainerInterface(containerID)
 			var gotEvent string
 			select {
 			case gotEvent = <-recorder.Events:
 			default:
 			}
-			if tc.waitErr != nil {
+			if waitErr != nil {
 				require.NotNil(t, resp.Error)
 				assert.Equal(t, cnipb.ErrorCode_TRY_AGAIN_LATER, resp.Error.Code)
-				assert.Equal(t, "NetworkPolicies of the Pod are not realized yet: "+tc.waitErr.Error(), resp.Error.Message)
+				assert.Equal(t, "NetworkPolicies of the Pod are not realized yet: "+waitErr.Error(), resp.Error.Message)
 				assert.False(t, exists)
-				assert.Equal(t, "Warning NetworkPolicyNotRealized Pod network not enabled because the NetworkPolicies of the Pod are not realized: "+tc.waitErr.Error(), gotEvent)
+				assert.Equal(t, "Warning NetworkPolicyNotRealized Pod network not enabled because the NetworkPolicies of the Pod are not realized: "+waitErr.Error(), gotEvent)
+				return
+			}
+			assert.Empty(t, gotEvent)
+			if tc.configErr != nil {
+				require.NotNil(t, resp.Error)
+				assert.Equal(t, cnipb.ErrorCode_CONFIG_INTERFACE_FAILURE, resp.Error.Code)
+				assert.False(t, exists)
 				return
 			}
 			assert.Nil(t, resp.Error)
 			assert.NotEmpty(t, resp.CniResult)
 			assert.True(t, exists)
-			assert.Empty(t, gotEvent)
 		})
 	}
 }

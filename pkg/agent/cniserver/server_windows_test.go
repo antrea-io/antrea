@@ -20,6 +20,7 @@ import (
 	"net"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"antrea.io/libOpenflow/openflow15"
@@ -412,7 +413,10 @@ func TestCmdAdd(t *testing.T) {
 			if tc.connectOVS {
 				ofPortNumber := uint32(100)
 				portStatusCh := server.podConfigurator.statusCh
-				mockOVSBridgeClient.EXPECT().CreatePort(ovsPortName, ovsPortName, gomock.Any()).Return(ovsPortID, nil).Times(1)
+				// The network of the Pod is enabled once its NetworkPolicies are realized.
+				mockOVSBridgeClient.EXPECT().CreatePort(ovsPortName, ovsPortName, gomock.Cond(func(externalIDs map[string]string) bool {
+					return externalIDs[ovsExternalIDNetworkPending] == "true"
+				})).Return(ovsPortID, nil).Times(1)
 				mockOVSBridgeClient.EXPECT().SetInterfaceType(ovsPortName, "internal").Return(nil).Times(1).Do(
 					func(name, ifType string) error {
 						go func() {
@@ -433,6 +437,9 @@ func TestCmdAdd(t *testing.T) {
 					},
 				)
 				mockOFClient.EXPECT().InstallPodFlows(ovsPortName, gomock.Any(), gomock.Any(), uint32(ofPortNumber), gomock.Any(), gomock.Any()).Return(nil)
+				// The network of the Pod is recorded as enabled.
+				mockOVSBridgeClient.EXPECT().GetPortExternalIDs(ovsPortName).Return(map[string]string{ovsExternalIDNetworkPending: "true"}, nil).Times(1)
+				mockOVSBridgeClient.EXPECT().SetPortExternalIDs(ovsPortName, map[string]string{}).Return(nil).Times(1)
 				mockRoute.EXPECT().AddLocalAntreaFlexibleIPAMPodRule(gomock.Any()).Return(nil).Times(1)
 			}
 			resp, err := server.CmdAdd(ctx, requestMsg)
@@ -903,4 +910,20 @@ func mockListHnsEndpoint(endpoints []hcsshim.HNSEndpoint, listError error) func(
 	return func() {
 		listHnsEndpointFunc = originalListHnsEndpoint
 	}
+}
+
+// TestReconcilePendingPods tests that the Pods whose network was not enabled when antrea-agent
+// stopped, as their NetworkPolicies were not realized, go through the same processing as new Pods.
+func TestReconcilePendingPods(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		controller := gomock.NewController(t)
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		configurator, _ := newSynctestPodConfigurator(t, controller, nil, stopCh)
+		configurator.reconcilePendingPods([]*interfacestore.InterfaceConfig{
+			{InterfaceName: "iface1"},
+			{InterfaceName: "iface2"},
+		})
+		assert.Equal(t, 2, configurator.unreadyPortQueue.Len())
+	})
 }

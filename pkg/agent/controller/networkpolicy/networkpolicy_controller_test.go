@@ -73,6 +73,13 @@ func (g *antreaClientGetter) GetAntreaClient() (versioned.Interface, error) {
 }
 
 func newTestController() (*Controller, *fake.Clientset, *mockReconciler) {
+	controller, clientset, reconciler, _ := newTestControllerWithGroupIDUpdates()
+	return controller, clientset, reconciler
+}
+
+// newTestControllerWithGroupIDUpdates is like newTestController, and also returns the channel of
+// Service groupID updates, which must be closed to stop the rule cache.
+func newTestControllerWithGroupIDUpdates() (*Controller, *fake.Clientset, *mockReconciler, chan string) {
 	clientset := &fake.Clientset{}
 	podUpdateChannel := channel.NewSubscribableChannel("PodUpdate", 100)
 	ch2 := make(chan string, 100)
@@ -112,7 +119,7 @@ func newTestController() (*Controller, *fake.Clientset, *mockReconciler) {
 	reconciler := newMockReconciler()
 	controller.podReconciler = reconciler
 	controller.auditLogger = nil
-	return controller, clientset, reconciler
+	return controller, clientset, reconciler, ch2
 }
 
 // mockReconciler implements Reconciler. It simply records the latest states of rules

@@ -293,9 +293,14 @@ waiting for:
 kubectl get events -n <Pod Namespace> --field-selector involvedObject.name=<Pod name>,reason=NetworkPolicyNotRealized
 ```
 
-The `antrea_agent_pod_policy_realization_pending_count` metric reports how many
-local Pods are waiting for their NetworkPolicies. It should be 0, except briefly
-while Pods are being created.
+On Linux Nodes, the `antrea_agent_pod_policy_realization_timeout_count` metric
+counts the CNI ADD requests that gave up waiting for the NetworkPolicies of a
+new Pod. It should not increase. The
+`antrea_agent_pod_policy_realization_pending_count` metric reports how many
+local Pods are waiting for their NetworkPolicies. On Windows Nodes, it should be
+0, except briefly while Pods are being created. On Linux Nodes, it only counts
+the Pods for which a CNI ADD request is in progress, so it can be 0 between the
+retries of kubelet even though some new Pods cannot start.
 
 If the Pod is `waiting for antrea-controller to report the NetworkPolicies of the
 Pod`, `antrea-agent` cannot get them from `antrea-controller`. Check that the
@@ -310,8 +315,10 @@ kubectl get antreaagentinfo <Node name> -o jsonpath='{.agentConditions[?(@.type=
 If `antrea-controller` is running and reachable, check that it is not older than
 `antrea-agent`: an `antrea-controller` that does not serve the
 `podpolicyrealizations` resource cannot report the NetworkPolicies of a Pod.
-`antrea-controller` must be upgraded first. If `antrea-controller` cannot be
-restored, setting the `waitForControllerBeforePodStart` configuration option of
+`antrea-controller` must be upgraded first. Right after `antrea-controller`
+starts, it does not report the NetworkPolicies of any Pod until it has processed
+all the existing NetworkPolicies. If `antrea-controller` cannot be restored,
+setting the `requireControllerForNewPodNetworkPolicies` configuration option of
 `antrea-agent` to `false` lets new Pods start without it, but a new Pod may then
 run for a short time before all its NetworkPolicies are enforced.
 

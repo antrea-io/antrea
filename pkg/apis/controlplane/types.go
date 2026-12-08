@@ -629,7 +629,9 @@ type SupportBundleCollectionNodeStatus struct {
 // the Pod as a rule peer are not included, as their members are computed from the Pod IPs, which
 // are not known until the Pod's network has been set up.
 // The UID in its metadata is the UID of the Pod, which lets the agent tell the Pod apart from a
-// previous Pod with the same name.
+// previous Pod with the same name. For a mirror Pod, its annotations include the
+// kubernetes.io/config.mirror annotation of the Pod, which holds the UID of the static Pod that
+// kubelet and the container runtime know the Pod by.
 type PodPolicyRealization struct {
 	metav1.TypeMeta
 	metav1.ObjectMeta
@@ -643,10 +645,17 @@ type PodPolicyRealization struct {
 	NetworkPolicies []PolicyRealizationRef
 }
 
-// PolicyRealizationRef identifies a specific generation of a NetworkPolicy.
+// PolicyRealizationRef identifies a specific generation of a NetworkPolicy, and the rules of the
+// NetworkPolicy that apply to a Pod.
 type PolicyRealizationRef struct {
 	// UID of the internal NetworkPolicy.
 	UID types.UID
 	// Generation of the internal NetworkPolicy.
 	Generation int64
+	// AppliedToGroups is the names of the AppliedToGroups that select the Pod and that a rule of the
+	// NetworkPolicy applies to, either through the rule's own AppliedToGroups or, for a rule without
+	// them, through the AppliedToGroups of the NetworkPolicy. The agent must have received the
+	// NetworkPolicy with a rule applied to each of them: antrea-controller can add an
+	// AppliedToGroup, and the rules using it, to a NetworkPolicy without changing its generation.
+	AppliedToGroups []string
 }

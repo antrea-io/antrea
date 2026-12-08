@@ -18,9 +18,11 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -92,12 +94,21 @@ type podPolicyWaiter struct {
 type waitingInterface struct {
 	podNamespace string
 	podName      string
+	containerID  string
 	// podUID is the UID of the Pod, empty if unknown. When it is known, it is used to ignore what
 	// antrea-controller reports about a previous Pod with the same name.
-	podUID      types.UID
-	containerID string
+	podUID types.UID
 	// since is when the agent started waiting for the interface.
 	since time.Time
+	// preCreation indicates that the interface was registered before it was created, to wait
+	// for what antrea-controller reports for the Pod before setting up the Pod's network. Until
+	// it is registered again after its creation, it is not in the interface store, and it is
+	// only unregistered explicitly.
+	preCreation bool
+	// activeWaits is the number of calls to Wait in progress for the interface.
+	activeWaits int
+	// watching indicates whether a goroutine started by watch is evaluating the interface.
+	watching bool
 	// realizedRules holds the IDs of the rules that have been realized with the interface
 	// included.
 	realizedRules sets.Set[string]
@@ -109,6 +120,8 @@ type waitingInterface struct {
 	fetchErr error
 	// stopFetch stops fetching required, nil if required is not needed.
 	stopFetch context.CancelFunc
+	// done is closed when the interface is unregistered. It stops the goroutines started for it.
+	done chan struct{}
 }
 
 func newPodPolicyWaiter(
@@ -132,49 +145,150 @@ func newPodPolicyWaiter(
 // been realized, or until ctx is done, in which case it returns an error describing what the Pod is
 // still waiting for. podUID can be empty if the Pod's UID is unknown.
 //
-// The interface is tracked until Wait succeeds or the interface is deleted, so that a subsequent
-// call for the same interface resumes where a previous one stopped. Once Wait has succeeded for an
-// interface, subsequent calls for the same interface return immediately, until it is deleted.
-func (w *podPolicyWaiter) Wait(ctx context.Context, podNamespace, podName string, podUID types.UID, containerID string) error {
-	iface := w.register(podNamespace, podName, podUID, containerID)
+// If created is false, the interface has not been created yet, and Wait only waits for what does
+// not depend on it: the NetworkPolicies that antrea-controller reports for the Pod, and the
+// AppliedToGroups that select it, must have been received. This lets the CNI server wait for
+// antrea-controller before setting up the Pod's network, which it would have to roll back if
+// antrea-controller is unavailable. Once Wait has succeeded for an interface that has not been
+// created yet, the caller must either call Wait again once it has been created, or call Forget.
+//
+// The interface is tracked until Wait succeeds with created set to true or the interface is deleted,
+// so that a subsequent call for the same interface resumes where a previous one stopped. Once Wait
+// has succeeded for an interface, subsequent calls for the same interface return immediately, until
+// it is deleted.
+func (w *podPolicyWaiter) Wait(ctx context.Context, podNamespace, podName string, podUID types.UID, containerID string, created bool) error {
+	iface := w.register(podNamespace, podName, podUID, containerID, created)
 	if iface == nil {
 		return nil
 	}
+	w.mutex.Lock()
+	iface.activeWaits++
+	w.mutex.Unlock()
+	err := w.wait(ctx, iface, created)
+	w.mutex.Lock()
+	iface.activeWaits--
+	// Nothing else unregisters an interface that has not been created: if the caller gives up
+	// on the Pod, the interface is never going to be created.
+	if err != nil && iface.preCreation && iface.activeWaits == 0 {
+		w.unregisterLocked(iface, false)
+	}
+	w.mutex.Unlock()
+	if err != nil {
+		metrics.PodPolicyRealizationTimeoutCount.Inc()
+		klog.V(2).InfoS("Stopped waiting for the NetworkPolicies of the Pod to be realized", "Pod", klog.KRef(podNamespace, podName),
+			"container", containerID, "reason", err)
+		return err
+	}
+	if created {
+		w.unregister(iface, true)
+	}
+	return nil
+}
+
+func (w *podPolicyWaiter) wait(ctx context.Context, iface *waitingInterface, created bool) error {
 	ticker := time.NewTicker(podPolicyRecheckInterval)
 	defer ticker.Stop()
 	for {
 		// Get the channel before evaluating the state, so that a change that happens in
 		// between is not missed.
 		changed := w.changedCh()
-		err := w.check(iface)
+		err := w.check(iface, created)
 		if err == nil {
-			w.unregister(iface, true)
 			return nil
 		}
 		select {
 		case <-ctx.Done():
-			klog.V(2).InfoS("Stopped waiting for the NetworkPolicies of the Pod to be realized", "Pod", klog.KRef(podNamespace, podName),
-				"container", containerID, "reason", err)
 			return err
+		case <-iface.done:
+			return fmt.Errorf("the interface of the Pod has been deleted")
 		case <-changed:
 		case <-ticker.C:
 		}
 	}
 }
 
+// Check is the non-blocking version of Wait, for an interface that has been created. It returns nil
+// if the NetworkPolicies that apply to the Pod interface owned by containerID have been realized, or
+// an error describing what the Pod is waiting for otherwise. In the latter case, onRealized is called
+// once, from another goroutine, when they may have been realized, so that the caller can call Check
+// again. onRealized is not called if the interface is deleted first.
+func (w *podPolicyWaiter) Check(podNamespace, podName string, podUID types.UID, containerID string, onRealized func()) error {
+	iface := w.register(podNamespace, podName, podUID, containerID, true)
+	if iface == nil {
+		return nil
+	}
+	if err := w.check(iface, true); err != nil {
+		w.watch(iface, onRealized)
+		return err
+	}
+	w.unregister(iface, true)
+	return nil
+}
+
+// watch starts a goroutine which calls onRealized once the NetworkPolicies of the given interface
+// have been realized, unless one is running already. The goroutine stops if the interface is
+// unregistered first.
+func (w *podPolicyWaiter) watch(iface *waitingInterface, onRealized func()) {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	if w.waiting[iface.containerID] != iface || iface.watching {
+		return
+	}
+	iface.watching = true
+	go func() {
+		ticker := time.NewTicker(podPolicyRecheckInterval)
+		defer ticker.Stop()
+		for {
+			changed := w.changedCh()
+			if w.check(iface, true) == nil {
+				w.mutex.Lock()
+				iface.watching = false
+				w.mutex.Unlock()
+				onRealized()
+				return
+			}
+			select {
+			case <-iface.done:
+				return
+			case <-changed:
+			case <-ticker.C:
+			}
+		}
+	}()
+}
+
+// Forget stops tracking the Pod interface owned by containerID, which is not going to be created.
+// The CNI server calls it when it gives up on setting up an interface it has waited for before
+// creating it.
+func (w *podPolicyWaiter) Forget(containerID string) {
+	w.mutex.Lock()
+	defer w.mutex.Unlock()
+	if iface, exists := w.waiting[containerID]; exists && iface.preCreation {
+		w.unregisterLocked(iface, false)
+	}
+}
+
 // register starts tracking the given Pod interface, if it is not tracked already. It returns nil if
 // the NetworkPolicies of the interface have been realized already.
-func (w *podPolicyWaiter) register(podNamespace, podName string, podUID types.UID, containerID string) *waitingInterface {
+func (w *podPolicyWaiter) register(podNamespace, podName string, podUID types.UID, containerID string, created bool) *waitingInterface {
 	w.mutex.Lock()
 	if w.realized.Has(containerID) {
 		w.mutex.Unlock()
 		return nil
 	}
 	iface, exists := w.waiting[containerID]
+	// The rules that apply to the Pod must be reconciled again, with the interface registered,
+	// when it is registered for the first time with the interface created: they may have been
+	// reconciled for the interface before, in which case they were not recorded as realized for
+	// it.
+	markRulesDirty := created && (!exists || iface.preCreation)
 	if !exists {
 		// Forget the interfaces that have been deleted without a Pod update event being
 		// received for them, as a safety net.
 		for id, waiting := range w.waiting {
+			if waiting.preCreation || waiting.activeWaits > 0 {
+				continue
+			}
 			if _, found := w.ifaceStore.GetContainerInterface(id); !found {
 				w.unregisterLocked(waiting, false)
 			}
@@ -190,23 +304,34 @@ func (w *podPolicyWaiter) register(podNamespace, podName string, podUID types.UI
 			podUID:        podUID,
 			containerID:   containerID,
 			since:         time.Now(),
+			preCreation:   !created,
 			realizedRules: sets.New[string](),
+			done:          make(chan struct{}),
 		}
-		if w.requireController {
-			fetchCtx, cancel := context.WithCancel(context.Background())
-			iface.stopFetch = cancel
-			go w.fetchRequirement(fetchCtx, iface)
-		}
+		w.startFetchLocked(iface)
 		w.waiting[containerID] = iface
 		metrics.PodPolicyRealizationPendingCount.Set(float64(len(w.waiting)))
-	}
-	w.mutex.Unlock()
-	if !exists {
 		klog.V(2).InfoS("Waiting for the NetworkPolicies of the Pod to be realized", "Pod", klog.KRef(podNamespace, podName),
 			"container", containerID)
-		// The rules that apply to the Pod may have been reconciled for its interface before
-		// the interface was registered, in which case they were not recorded as realized for
-		// it. Mark them dirty so that they are reconciled again, now that it is registered.
+	} else {
+		if created {
+			iface.preCreation = false
+		}
+		// On Windows, the UID comes from the Pod informer every time the Pod's network is
+		// checked, and the one passed initially may have been empty, or the UID of a previous
+		// Pod with the same name. What was fetched for another UID must be discarded.
+		if podUID != "" && podUID != iface.podUID {
+			klog.InfoS("UID of the Pod has changed while waiting for its NetworkPolicies to be realized", "Pod", klog.KRef(podNamespace, podName),
+				"container", containerID, "oldUID", iface.podUID, "newUID", podUID)
+			iface.podUID = podUID
+			iface.required = nil
+			iface.fetchErr = nil
+			w.startFetchLocked(iface)
+			w.notifyLocked()
+		}
+	}
+	w.mutex.Unlock()
+	if markRulesDirty {
 		w.ruleCache.processPodUpdate(agenttypes.PodUpdate{
 			PodNamespace: podNamespace,
 			PodName:      podName,
@@ -215,6 +340,20 @@ func (w *podPolicyWaiter) register(podNamespace, podName string, podUID types.UI
 		})
 	}
 	return iface
+}
+
+// startFetchLocked starts fetching the requirement of the given interface from antrea-controller, if
+// it is needed, and stops fetching it for a previous UID of the Pod.
+func (w *podPolicyWaiter) startFetchLocked(iface *waitingInterface) {
+	if !w.requireController {
+		return
+	}
+	if iface.stopFetch != nil {
+		iface.stopFetch()
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	iface.stopFetch = cancel
+	go w.fetchRequirement(ctx, iface)
 }
 
 // unregister stops tracking the given Pod interface. realized indicates whether its NetworkPolicies
@@ -235,6 +374,7 @@ func (w *podPolicyWaiter) unregisterLocked(iface *waitingInterface, realized boo
 	if iface.stopFetch != nil {
 		iface.stopFetch()
 	}
+	close(iface.done)
 	metrics.PodPolicyRealizationPendingCount.Set(float64(len(w.waiting)))
 	if realized {
 		w.realized.Insert(iface.containerID)
@@ -283,11 +423,17 @@ func (w *podPolicyWaiter) fetchRequirement(ctx context.Context, iface *waitingIn
 			return
 		case <-timer.C:
 		}
-		required, err := w.getPodPolicyRealization(ctx, iface)
+		w.mutex.Lock()
+		podUID := iface.podUID
+		w.mutex.Unlock()
+		required, err := w.getPodPolicyRealization(ctx, iface, podUID)
+		w.mutex.Lock()
+		// ctx is canceled with the mutex held, when the interface is unregistered or when the
+		// UID of the Pod changes: what was fetched must not be stored then.
 		if ctx.Err() != nil {
+			w.mutex.Unlock()
 			return
 		}
-		w.mutex.Lock()
 		// A requirement fetched previously remains valid if a refresh fails: it is what
 		// antrea-controller computed after it had processed the Pod.
 		if err == nil {
@@ -308,7 +454,7 @@ func (w *podPolicyWaiter) fetchRequirement(ctx context.Context, iface *waitingIn
 	}
 }
 
-func (w *podPolicyWaiter) getPodPolicyRealization(ctx context.Context, iface *waitingInterface) (*v1beta2.PodPolicyRealization, error) {
+func (w *podPolicyWaiter) getPodPolicyRealization(ctx context.Context, iface *waitingInterface, podUID types.UID) (*v1beta2.PodPolicyRealization, error) {
 	antreaClient, err := w.antreaClientProvider.GetAntreaClient()
 	if err != nil {
 		return nil, fmt.Errorf("failed to get antrea-controller client: %w", err)
@@ -328,15 +474,24 @@ func (w *podPolicyWaiter) getPodPolicyRealization(ctx context.Context, iface *wa
 	// antrea-controller may not have received the deletion of a previous Pod with the same name
 	// yet, as is the case for a StatefulSet Pod that has just been recreated. Its NetworkPolicies
 	// are not necessarily the same as this Pod's, as the labels can differ.
-	if iface.podUID != "" && required.UID != iface.podUID {
+	if podUID != "" && required.UID != podUID && !isMirrorPodOf(required, podUID) {
 		return nil, errPodNotProcessed
 	}
 	return required, nil
 }
 
+// isMirrorPodOf returns whether the Pod that the given requirement was computed for is the mirror Pod
+// of the static Pod with the given UID. The container runtime reports the UID of a static Pod, which
+// kubelet derives from its manifest, while antrea-controller only knows its mirror Pod.
+func isMirrorPodOf(required *v1beta2.PodPolicyRealization, staticPodUID types.UID) bool {
+	mirrorOf, ok := required.Annotations[corev1.MirrorPodAnnotationKey]
+	return ok && types.UID(mirrorOf) == staticPodUID
+}
+
 // check returns nil if the NetworkPolicies that apply to the given Pod interface have been realized,
-// or an error describing what the interface is waiting for otherwise.
-func (w *podPolicyWaiter) check(iface *waitingInterface) error {
+// or an error describing what the interface is waiting for otherwise. If created is false, it only
+// checks what does not depend on the interface, see Wait.
+func (w *podPolicyWaiter) check(iface *waitingInterface, created bool) error {
 	w.mutex.Lock()
 	required := iface.required
 	fetchErr := iface.fetchErr
@@ -361,8 +516,9 @@ func (w *podPolicyWaiter) check(iface *waitingInterface) error {
 			}
 		}
 		// The policies must have been received, at least at the generation antrea-controller
-		// computed the requirement from. Without this check, rules that have not been received
-		// yet would look the same as no rule at all.
+		// computed the requirement from, and with a rule for each AppliedToGroup of the Pod
+		// that their rules apply to. Without this check, rules that have not been received yet
+		// would look the same as no rule at all.
 		for _, ref := range required.NetworkPolicies {
 			policy := w.ruleCache.getNetworkPolicy(string(ref.UID))
 			if policy == nil {
@@ -372,7 +528,19 @@ func (w *podPolicyWaiter) check(iface *waitingInterface) error {
 				return fmt.Errorf("waiting for generation %d of NetworkPolicy %s to be received, current generation is %d",
 					ref.Generation, policyName(policy), policy.Generation)
 			}
+			// antrea-controller can add an AppliedToGroup, and the rules using it, to a
+			// policy without changing its generation, and the AppliedToGroup can be
+			// received before the policy update.
+			for _, group := range ref.AppliedToGroups {
+				if !hasRuleAppliedToGroup(policy, group) {
+					return fmt.Errorf("waiting for NetworkPolicy %s to be received with a rule applied to AppliedToGroup %s",
+						policyName(policy), group)
+				}
+			}
 		}
+	}
+	if !created {
+		return nil
 	}
 
 	// Every rule that applies to the Pod must have been realized with the Pod's interface
@@ -385,6 +553,22 @@ func (w *podPolicyWaiter) check(iface *waitingInterface) error {
 		}
 	}
 	return nil
+}
+
+// hasRuleAppliedToGroup returns whether a rule of the given NetworkPolicy applies to the given
+// AppliedToGroup. A rule without AppliedToGroups applies to the AppliedToGroups of the policy, see
+// toRule.
+func hasRuleAppliedToGroup(policy *v1beta2.NetworkPolicy, group string) bool {
+	for i := range policy.Rules {
+		groups := policy.Rules[i].AppliedToGroups
+		if len(groups) == 0 {
+			groups = policy.AppliedToGroups
+		}
+		if slices.Contains(groups, group) {
+			return true
+		}
+	}
+	return false
 }
 
 // interfacesToRealize returns the container IDs of the waiting interfaces that the given rule

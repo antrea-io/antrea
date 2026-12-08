@@ -1928,6 +1928,9 @@ NetworkPolicies that apply to it have been realized in the OVS datapath, with
 the Pod's OVS port included in the flows of their rules. On Linux Nodes, the
 CNI ADD request for the Pod, which must complete before the container runtime
 starts any container of the Pod, waits for these NetworkPolicies to be realized.
+It first waits for `antrea-agent` to know and receive these NetworkPolicies,
+before anything is set up for the Pod's network, and then, once the Pod's
+network interface has been created, for their rules to be realized for the Pod.
 On Windows Nodes, the Pod's network is enabled asynchronously after CNI ADD has
 completed, and it is not enabled until these NetworkPolicies are realized: the
 containers of the Pod may start, but they have no network connectivity until
@@ -1939,7 +1942,7 @@ The NetworkPolicies that apply to a Pod are determined in two ways:
   i.e. the policies applied to an AppliedToGroup that `antrea-agent` has
   received with the Pod as a member, are always realized before the Pod starts.
   This does not require `antrea-controller` to be available.
-- When the `waitForControllerBeforePodStart` configuration option of
+- When the `requireControllerForNewPodNetworkPolicies` configuration option of
   `antrea-agent` is set to `true` (the default), `antrea-agent` also asks
   `antrea-controller` which NetworkPolicies apply to the new Pod, and at which
   generation, and waits until it has received these NetworkPolicies, and the
@@ -1948,7 +1951,9 @@ The NetworkPolicies that apply to a Pod are determined in two ways:
   Pod whose AppliedToGroups have not been computed yet, for which
   `antrea-agent` has received nothing when the Pod is created. For a Pod that
   no NetworkPolicy applies to, this normally only takes a single request to
-  `antrea-controller`.
+  `antrea-controller`. With this setting, new Pods cannot start while
+  `antrea-controller` is unavailable, whether or not a NetworkPolicy applies to
+  them.
 
 There is no timeout after which a Pod is allowed to start regardless:
 Kubernetes makes no provision for removing the isolation of a Pod when its
@@ -1957,10 +1962,11 @@ NetworkPolicies stays in the `ContainerCreating` state on Linux Nodes, and has
 no network connectivity on Windows Nodes, and the reason is surfaced to the
 user:
 
-- On Linux Nodes, CNI ADD fails with a retriable error after 30 seconds, and the
-  Pod's network configuration is rolled back. kubelet reports the error in a
-  `FailedCreatePodSandBox` event of the Pod and retries creating the Pod
-  sandbox.
+- On Linux Nodes, CNI ADD fails with a retriable error after 30 seconds, and
+  what has been set up for the Pod's network is rolled back. Nothing has been
+  set up yet if the Pod was waiting for `antrea-controller`. kubelet reports the
+  error in a `FailedCreatePodSandBox` event of the Pod and retries creating the
+  Pod sandbox.
 - On all Nodes, `antrea-agent` records a `NetworkPolicyNotRealized` Warning
   event for the Pod, which says what the Pod is waiting for, e.g. `waiting for
   antrea-controller to report the NetworkPolicies of the Pod` or `waiting for
@@ -1971,23 +1977,31 @@ between `antrea-agent` and `antrea-controller`, or deleting the NetworkPolicy
 that cannot be realized. See [New Pods do not start or have no network
 connectivity](troubleshooting.md#new-pods-do-not-start-or-have-no-network-connectivity).
 
-Setting `waitForControllerBeforePodStart` to `false` preserves the ability to
-start new Pods while `antrea-controller` is unavailable, e.g. during an outage
-or an upgrade of `antrea-controller`. This is intended for clusters which do
-not rely on NetworkPolicies, or which can tolerate a new Pod running for a short
-time before all its NetworkPolicies are enforced: with this setting, only the
-NetworkPolicies that `antrea-agent` has already received for a new Pod are
-guaranteed to be enforced when the Pod starts, and the other ones are enforced
-as soon as `antrea-agent` receives them.
+Setting `requireControllerForNewPodNetworkPolicies` to `false` preserves the
+ability to start new Pods while `antrea-controller` is unavailable, e.g. during
+an outage or an upgrade of `antrea-controller`. This is intended for clusters
+which do not rely on NetworkPolicies, or which can tolerate a new Pod running
+for a short time before all its NetworkPolicies are enforced: with this setting,
+only the NetworkPolicies that `antrea-agent` has already received for a new Pod
+are guaranteed to be enforced when the Pod starts, and the other ones are
+enforced as soon as `antrea-agent` receives them.
 
-Two `antrea-agent` metrics report on this mechanism:
+Three `antrea-agent` metrics report on this mechanism:
 
-- `antrea_agent_pod_policy_realization_duration_seconds`: how long new Pods
-  waited for their NetworkPolicies to be realized.
+- `antrea_agent_pod_policy_realization_timeout_count` (Linux Nodes only): the
+  number of times a CNI ADD request gave up waiting for the NetworkPolicies of a
+  new Pod to be realized. A value that keeps increasing means that some new Pods
+  cannot start, and usually indicates that `antrea-agent` cannot reach
+  `antrea-controller`. This is the metric to alert on.
 - `antrea_agent_pod_policy_realization_pending_count`: the number of local Pods
-  currently waiting for their NetworkPolicies to be realized. A value that stays
-  above 0 means that some new Pods cannot start, and usually indicates that
-  `antrea-agent` cannot reach `antrea-controller`.
+  currently waiting for their NetworkPolicies to be realized. On Windows Nodes,
+  a value that stays above 0 means that some new Pods have no network
+  connectivity. On Linux Nodes, a Pod is only counted while a CNI ADD request is
+  in progress for it, so the value can drop to 0 between the retries of kubelet
+  even though new Pods cannot start.
+- `antrea_agent_pod_policy_realization_duration_seconds`: how long new Pods
+  waited for their NetworkPolicies to be realized. Only the Pods that started
+  are measured, and on Linux Nodes, only the CNI ADD request that succeeded.
 
 An AppliedToGroup that `antrea-controller` cannot compute the members of, which
 is what a misconfigured Group or ClusterGroup produces, is not reported to
@@ -1998,7 +2012,8 @@ new Pods from starting without providing any isolation.
 `antrea-controller` must be upgraded before `antrea-agent`, as documented in
 [Antrea upgrade and supported version skew](versioning.md#antrea-upgrade-and-supported-version-skew):
 an `antrea-controller` that is too old to report the NetworkPolicies of a Pod
-keeps new Pods from starting when `waitForControllerBeforePodStart` is `true`.
+keeps new Pods from starting when `requireControllerForNewPodNetworkPolicies`
+is `true`.
 
 This mechanism covers the NetworkPolicies that select the Pod through their
 `appliedTo`. It does not cover NetworkPolicies that select the new Pod as a rule
@@ -2017,7 +2032,12 @@ NetworkPolicies do not apply to them.
 
 Finally, Pods that are already running are not affected when `antrea-agent`
 restarts. `antrea-agent` restores the policies it saved to its local filesystem,
-as it does for all other NetworkPolicy state.
+as it does for all other NetworkPolicy state. On Windows Nodes, a Pod whose
+network was not enabled yet when `antrea-agent` stopped still waits for its
+NetworkPolicies to be realized after the restart. When `antrea-controller`
+restarts, it does not report the NetworkPolicies of any Pod until it has
+processed all the NetworkPolicies that exist when it starts, so new Pods may
+wait longer than usual while it does.
 
 ## Notes and constraints
 

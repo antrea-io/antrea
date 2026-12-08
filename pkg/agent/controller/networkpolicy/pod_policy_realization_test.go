@@ -20,10 +20,12 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -38,12 +40,16 @@ import (
 )
 
 const (
-	testPodName        = "podA"
-	testPodNamespace   = "nsA"
-	testPodUID         = types.UID("uidPodA")
-	testContainerID    = "containerA"
-	testAppliedToGroup = "appliedToGroup1"
-	testAddressGroup   = "addressGroup1"
+	testPodName         = "podA"
+	testPodNamespace    = "nsA"
+	testPodUID          = types.UID("uidPodA")
+	testContainerID     = "containerA"
+	testAppliedToGroup  = "appliedToGroup1"
+	testAppliedToGroup2 = "appliedToGroup2"
+	testAddressGroup    = "addressGroup1"
+	// testWaitTimeout is the time limit of the waits in the tests, as in CNI ADD. As the tests
+	// run in a synctest bubble, a wait that is expected to fail does not take that long.
+	testWaitTimeout = 30 * time.Second
 )
 
 type podPolicyWaiterTest struct {
@@ -54,19 +60,33 @@ type podPolicyWaiterTest struct {
 	reconciler *mockReconciler
 }
 
-// newPodPolicyWaiterTest returns a Controller whose podPolicyWaiter uses a real interface store.
-func newPodPolicyWaiterTest(requireController bool) *podPolicyWaiterTest {
+// newPodPolicyWaiterTest returns a Controller whose podPolicyWaiter uses a real interface store. It
+// must be called in a synctest bubble: everything that it starts is stopped when the test ends.
+func newPodPolicyWaiterTest(t *testing.T, requireController bool) *podPolicyWaiterTest {
 	prepareMockTables()
-	c, clientset, reconciler := newTestController()
+	c, clientset, reconciler, groupIDUpdates := newTestControllerWithGroupIDUpdates()
 	ifaceStore := interfacestore.NewInterfaceStore()
 	c.podPolicyWaiter = newPodPolicyWaiter(ifaceStore, &antreaClientGetter{clientset}, c.ruleCache, requireController)
-	return &podPolicyWaiterTest{
+	tc := &podPolicyWaiterTest{
 		controller: c,
 		waiter:     c.podPolicyWaiter,
 		clientset:  clientset,
 		ifaceStore: ifaceStore,
 		reconciler: reconciler,
 	}
+	t.Cleanup(func() {
+		c.queue.ShutDown()
+		c.fqdnController.idAllocator.deleteQueue.ShutDown()
+		c.statusManager.(*StatusController).queue.ShutDown()
+		close(groupIDUpdates)
+		// Stop the goroutines of the interfaces left waiting.
+		tc.waiter.mutex.Lock()
+		defer tc.waiter.mutex.Unlock()
+		for _, iface := range tc.waiter.waiting {
+			tc.waiter.unregisterLocked(iface, false)
+		}
+	})
+	return tc
 }
 
 // runWorkers processes the rules marked dirty, as the Controller does after its initial sync, until
@@ -85,7 +105,6 @@ func (tc *podPolicyWaiterTest) runWorkers(t *testing.T) {
 		}
 	}()
 	go tc.controller.worker()
-	t.Cleanup(tc.controller.queue.ShutDown)
 }
 
 // runRuleSyncTracker consumes the rule realization updates sent to the fqdnController when rules are
@@ -113,29 +132,51 @@ func (tc *podPolicyWaiterTest) setControllerResponse(f func() (*v1beta2.PodPolic
 	})
 }
 
+// isWaiting returns whether the interface owned by the given container is waiting.
+func (tc *podPolicyWaiterTest) isWaiting(containerID string) bool {
+	tc.waiter.mutex.Lock()
+	defer tc.waiter.mutex.Unlock()
+	_, waiting := tc.waiter.waiting[containerID]
+	return waiting
+}
+
+// newTestPodPolicyRealization returns what antrea-controller reports for the test Pod. The
+// AppliedToGroups reported for each policy are those of the policy that select the Pod.
 func newTestPodPolicyRealization(uid types.UID, appliedToGroups []string, policies ...*v1beta2.NetworkPolicy) *v1beta2.PodPolicyRealization {
 	ppr := &v1beta2.PodPolicyRealization{
 		ObjectMeta:      v1.ObjectMeta{Name: testPodName, Namespace: testPodNamespace, UID: uid},
 		AppliedToGroups: appliedToGroups,
 	}
 	for _, policy := range policies {
-		ppr.NetworkPolicies = append(ppr.NetworkPolicies, v1beta2.PolicyRealizationRef{UID: policy.UID, Generation: policy.Generation})
+		groups := sets.New(appliedToGroups...).Intersection(sets.New(policy.AppliedToGroups...))
+		ppr.NetworkPolicies = append(ppr.NetworkPolicies, v1beta2.PolicyRealizationRef{
+			UID:             policy.UID,
+			Generation:      policy.Generation,
+			AppliedToGroups: sets.List(groups),
+		})
 	}
 	return ppr
 }
 
-func newTestPolicy(generation int64) *v1beta2.NetworkPolicy {
-	policy := newNetworkPolicy("npA", "uidA", []string{testAddressGroup}, nil, []string{testAppliedToGroup}, nil)
+func newTestPolicy(generation int64, appliedToGroups ...string) *v1beta2.NetworkPolicy {
+	if len(appliedToGroups) == 0 {
+		appliedToGroups = []string{testAppliedToGroup}
+	}
+	policy := newNetworkPolicy("npA", "uidA", []string{testAddressGroup}, nil, appliedToGroups, nil)
 	policy.Generation = generation
 	return policy
 }
 
-func newTestAppliedToGroup(podNames ...string) *v1beta2.AppliedToGroup {
+func newTestAppliedToGroupWithName(name string, podNames ...string) *v1beta2.AppliedToGroup {
 	var members []v1beta2.GroupMember
 	for _, podName := range podNames {
 		members = append(members, *newAppliedToGroupMemberPod(podName, testPodNamespace))
 	}
-	return newAppliedToGroup(testAppliedToGroup, members)
+	return newAppliedToGroup(name, members)
+}
+
+func newTestAppliedToGroup(podNames ...string) *v1beta2.AppliedToGroup {
+	return newTestAppliedToGroupWithName(testAppliedToGroup, podNames...)
 }
 
 func newTestAddressGroup() *v1beta2.AddressGroup {
@@ -155,6 +196,8 @@ func TestPodPolicyWaiterCheck(t *testing.T) {
 	tests := []struct {
 		name              string
 		requireController bool
+		// notCreated indicates that the interface has not been created yet.
+		notCreated bool
 		// prepare sets up the rule cache, and returns the requirement reported by
 		// antrea-controller and the rules realized for the Pod interface.
 		prepare     func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string])
@@ -175,6 +218,16 @@ func TestPodPolicyWaiterCheck(t *testing.T) {
 				return nil, nil
 			},
 			expectedErr: "waiting for rule",
+		},
+		{
+			// Rules are only realized once the interface has been created.
+			name:       "received rule not realized for the Pod before its interface is created",
+			notCreated: true,
+			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
+				c.AddNetworkPolicy(policy)
+				c.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+				return nil, nil
+			},
 		},
 		{
 			name: "received rule realized for the Pod",
@@ -202,6 +255,16 @@ func TestPodPolicyWaiterCheck(t *testing.T) {
 			expectedErr: "waiting for antrea-controller to report the NetworkPolicies of the Pod: antrea-controller has not processed the Pod yet",
 		},
 		{
+			name:              "requirement not reported by antrea-controller before the interface is created",
+			requireController: true,
+			notCreated:        true,
+			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
+				return nil, nil
+			},
+			fetchErr:    errPodNotProcessed,
+			expectedErr: "waiting for antrea-controller to report the NetworkPolicies of the Pod: antrea-controller has not processed the Pod yet",
+		},
+		{
 			name:              "no NetworkPolicy applies to the Pod",
 			requireController: true,
 			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
@@ -211,6 +274,16 @@ func TestPodPolicyWaiterCheck(t *testing.T) {
 		{
 			name:              "AppliedToGroup not received",
 			requireController: true,
+			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
+				c.AddNetworkPolicy(policy)
+				return newTestPodPolicyRealization(testPodUID, []string{testAppliedToGroup}, policy), nil
+			},
+			expectedErr: "waiting for AppliedToGroup appliedToGroup1 to be received with the Pod as a member",
+		},
+		{
+			name:              "AppliedToGroup not received before the interface is created",
+			requireController: true,
+			notCreated:        true,
 			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
 				c.AddNetworkPolicy(policy)
 				return newTestPodPolicyRealization(testPodUID, []string{testAppliedToGroup}, policy), nil
@@ -247,6 +320,34 @@ func TestPodPolicyWaiterCheck(t *testing.T) {
 			expectedErr: "waiting for generation 2 of NetworkPolicy K8sNetworkPolicy:ns1/npA to be received, current generation is 1",
 		},
 		{
+			// antrea-controller adds an AppliedToGroup, and a rule using it, to a policy
+			// without changing its generation, and the agent receives the AppliedToGroup
+			// before the policy update.
+			name:              "NetworkPolicy received without a rule for an AppliedToGroup",
+			requireController: true,
+			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
+				c.AddNetworkPolicy(policy)
+				c.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+				c.AddAppliedToGroup(newTestAppliedToGroupWithName(testAppliedToGroup2, testPodName))
+				required := newTestPodPolicyRealization(testPodUID, []string{testAppliedToGroup, testAppliedToGroup2},
+					newTestPolicy(2, testAppliedToGroup, testAppliedToGroup2))
+				return required, policyRuleIDs(c, policy)
+			},
+			expectedErr: "waiting for NetworkPolicy K8sNetworkPolicy:ns1/npA to be received with a rule applied to AppliedToGroup appliedToGroup2",
+		},
+		{
+			name:              "NetworkPolicy received with a rule for each AppliedToGroup",
+			requireController: true,
+			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
+				policy := newTestPolicy(2, testAppliedToGroup, testAppliedToGroup2)
+				c.AddNetworkPolicy(policy)
+				c.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+				c.AddAppliedToGroup(newTestAppliedToGroupWithName(testAppliedToGroup2, testPodName))
+				required := newTestPodPolicyRealization(testPodUID, []string{testAppliedToGroup, testAppliedToGroup2}, policy)
+				return required, policyRuleIDs(c, policy)
+			},
+		},
+		{
 			name:              "NetworkPolicy received but not realized for the Pod",
 			requireController: true,
 			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
@@ -255,6 +356,16 @@ func TestPodPolicyWaiterCheck(t *testing.T) {
 				return newTestPodPolicyRealization(testPodUID, []string{testAppliedToGroup}, policy), nil
 			},
 			expectedErr: "of NetworkPolicy K8sNetworkPolicy:ns1/npA to be realized",
+		},
+		{
+			name:              "NetworkPolicy received before the interface is created",
+			requireController: true,
+			notCreated:        true,
+			prepare: func(c *ruleCache) (*v1beta2.PodPolicyRealization, sets.Set[string]) {
+				c.AddNetworkPolicy(policy)
+				c.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+				return newTestPodPolicyRealization(testPodUID, []string{testAppliedToGroup}, policy), nil
+			},
 		},
 		{
 			name:              "NetworkPolicy realized for the Pod",
@@ -281,26 +392,28 @@ func TestPodPolicyWaiterCheck(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tc := newPodPolicyWaiterTest(tt.requireController)
-			required, realizedRules := tt.prepare(tc.controller.ruleCache)
-			if realizedRules == nil {
-				realizedRules = sets.New[string]()
-			}
-			iface := &waitingInterface{
-				podNamespace:  testPodNamespace,
-				podName:       testPodName,
-				podUID:        testPodUID,
-				containerID:   testContainerID,
-				realizedRules: realizedRules,
-				required:      required,
-				fetchErr:      tt.fetchErr,
-			}
-			err := tc.waiter.check(iface)
-			if tt.expectedErr == "" {
-				assert.NoError(t, err)
-			} else {
-				assert.ErrorContains(t, err, tt.expectedErr)
-			}
+			synctest.Test(t, func(t *testing.T) {
+				tc := newPodPolicyWaiterTest(t, tt.requireController)
+				required, realizedRules := tt.prepare(tc.controller.ruleCache)
+				if realizedRules == nil {
+					realizedRules = sets.New[string]()
+				}
+				iface := &waitingInterface{
+					podNamespace:  testPodNamespace,
+					podName:       testPodName,
+					podUID:        testPodUID,
+					containerID:   testContainerID,
+					realizedRules: realizedRules,
+					required:      required,
+					fetchErr:      tt.fetchErr,
+				}
+				err := tc.waiter.check(iface, !tt.notCreated)
+				if tt.expectedErr == "" {
+					assert.NoError(t, err)
+				} else {
+					assert.ErrorContains(t, err, tt.expectedErr)
+				}
+			})
 		})
 	}
 }
@@ -326,9 +439,18 @@ func TestPodPolicyWaiterInterfacesToRealize(t *testing.T) {
 			name: "waiting interface",
 			prepare: func(tc *podPolicyWaiterTest) {
 				tc.addPodInterface(testContainerID, 10)
-				tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID)
+				tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
 			},
 			expected: sets.New[string](testContainerID),
+		},
+		{
+			// The interface is registered before it is created, while waiting for
+			// antrea-controller.
+			name: "waiting interface not created yet",
+			prepare: func(tc *podPolicyWaiterTest) {
+				tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, false)
+			},
+			expected: sets.New[string](),
 		},
 		{
 			// On Windows, the OpenFlow port of a Pod is only known once the container
@@ -337,7 +459,7 @@ func TestPodPolicyWaiterInterfacesToRealize(t *testing.T) {
 			name: "waiting interface without an OpenFlow port",
 			prepare: func(tc *podPolicyWaiterTest) {
 				tc.addPodInterface(testContainerID, 0)
-				tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID)
+				tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
 			},
 			expected: sets.New[string](),
 		},
@@ -347,7 +469,7 @@ func TestPodPolicyWaiterInterfacesToRealize(t *testing.T) {
 			name: "waiting interface replaced",
 			prepare: func(tc *podPolicyWaiterTest) {
 				tc.addPodInterface(testContainerID, 10)
-				tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID)
+				tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
 				iface, _ := tc.ifaceStore.GetContainerInterface(testContainerID)
 				tc.ifaceStore.DeleteInterface(iface)
 				tc.addPodInterface("containerB", 11)
@@ -360,91 +482,121 @@ func TestPodPolicyWaiterInterfacesToRealize(t *testing.T) {
 				iface := interfacestore.NewContainerInterface("iface-containerB", "containerB", "otherPod", testPodNamespace, "eth0", "netns", nil, nil, 0)
 				iface.OVSPortConfig = &interfacestore.OVSPortConfig{OFPort: 11}
 				tc.ifaceStore.AddInterface(iface)
-				tc.waiter.register(testPodNamespace, "otherPod", "", "containerB")
+				tc.waiter.register(testPodNamespace, "otherPod", "", "containerB", true)
 			},
 			expected: sets.New[string](),
 		},
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tc := newPodPolicyWaiterTest(false)
-			tt.prepare(tc)
-			assert.Equal(t, tt.expected, tc.waiter.interfacesToRealize(completedRule))
+			synctest.Test(t, func(t *testing.T) {
+				tc := newPodPolicyWaiterTest(t, false)
+				tt.prepare(tc)
+				assert.Equal(t, tt.expected, tc.waiter.interfacesToRealize(completedRule))
+			})
 		})
 	}
 }
 
 func TestPodPolicyWaiterSetRuleRealization(t *testing.T) {
-	tc := newPodPolicyWaiterTest(false)
-	tc.addPodInterface(testContainerID, 10)
-	iface := tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID)
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, false)
+		tc.addPodInterface(testContainerID, 10)
+		iface := tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
 
-	tc.waiter.setRuleRealization("rule1", sets.New[string](testContainerID))
-	tc.waiter.setRuleRealization("rule2", sets.New[string](testContainerID))
-	assert.Equal(t, sets.New[string]("rule1", "rule2"), iface.realizedRules)
+		tc.waiter.setRuleRealization("rule1", sets.New[string](testContainerID))
+		tc.waiter.setRuleRealization("rule2", sets.New[string](testContainerID))
+		assert.Equal(t, sets.New[string]("rule1", "rule2"), iface.realizedRules)
 
-	// The rule has been reconciled again, without the interface.
-	tc.waiter.setRuleRealization("rule1", sets.New[string]("containerB"))
-	assert.Equal(t, sets.New[string]("rule2"), iface.realizedRules)
+		// The rule has been reconciled again, without the interface.
+		tc.waiter.setRuleRealization("rule1", sets.New[string]("containerB"))
+		assert.Equal(t, sets.New[string]("rule2"), iface.realizedRules)
 
-	// The rule has been removed, or has failed to be reconciled.
-	tc.waiter.setRuleRealization("rule2", nil)
-	assert.Empty(t, iface.realizedRules)
+		// The rule has been removed, or has failed to be reconciled.
+		tc.waiter.setRuleRealization("rule2", nil)
+		assert.Empty(t, iface.realizedRules)
+	})
 }
 
-// TestPodPolicyWaiterRegisterMarksRulesDirty tests that registering an interface marks the rules of
-// the Pod dirty, so that they are reconciled, and recorded as realized, with the interface waiting.
-// The rules may have been reconciled for the interface before it was registered.
+// TestPodPolicyWaiterRegisterMarksRulesDirty tests that registering an interface that has been created
+// marks the rules of the Pod dirty, so that they are reconciled, and recorded as realized, with the
+// interface waiting. The rules may have been reconciled for the interface before it was registered.
 func TestPodPolicyWaiterRegisterMarksRulesDirty(t *testing.T) {
-	tc := newPodPolicyWaiterTest(false)
-	policy := newTestPolicy(1)
-	tc.controller.ruleCache.AddNetworkPolicy(policy)
-	tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
-	ruleIDs := policyRuleIDs(tc.controller.ruleCache, policy)
-	require.NotEmpty(t, ruleIDs)
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, false)
+		policy := newTestPolicy(1)
+		tc.controller.ruleCache.AddNetworkPolicy(policy)
+		tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+		ruleIDs := policyRuleIDs(tc.controller.ruleCache, policy)
+		require.NotEmpty(t, ruleIDs)
 
-	var mutex sync.Mutex
-	dirtied := sets.New[string]()
-	tc.controller.ruleCache.dirtyRuleHandler = func(ruleID string) {
-		mutex.Lock()
-		defer mutex.Unlock()
-		dirtied.Insert(ruleID)
-		// The interface must be registered by the time the rule is marked dirty, or the
-		// reconciliation that follows would not record the rule as realized for it.
-		assert.Contains(t, tc.waiter.waiting, testContainerID)
-	}
-	tc.addPodInterface(testContainerID, 10)
-	tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID)
-	mutex.Lock()
-	defer mutex.Unlock()
-	assert.Equal(t, ruleIDs, dirtied)
+		var mutex sync.Mutex
+		dirtied := sets.New[string]()
+		tc.controller.ruleCache.dirtyRuleHandler = func(ruleID string) {
+			mutex.Lock()
+			defer mutex.Unlock()
+			dirtied.Insert(ruleID)
+			// The interface must be registered by the time the rule is marked dirty, or the
+			// reconciliation that follows would not record the rule as realized for it.
+			assert.Contains(t, tc.waiter.waiting, testContainerID)
+		}
+		getDirtied := func() sets.Set[string] {
+			mutex.Lock()
+			defer mutex.Unlock()
+			return dirtied.Clone()
+		}
+
+		// Registering the interface before it is created does not mark the rules dirty: they
+		// cannot be realized for it yet.
+		tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, false)
+		assert.Empty(t, getDirtied())
+
+		tc.addPodInterface(testContainerID, 10)
+		tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
+		assert.Equal(t, ruleIDs, getDirtied())
+	})
 }
 
 func TestPodPolicyWaiterProcessPodUpdate(t *testing.T) {
-	tc := newPodPolicyWaiterTest(false)
-	tc.addPodInterface(testContainerID, 10)
-	tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID)
-	tc.waiter.register(testPodNamespace, "otherPod", "", "containerB")
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, false)
+		tc.addPodInterface(testContainerID, 10)
+		tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
+		// containerD is waited for before its interface is created.
+		tc.waiter.register(testPodNamespace, testPodName, testPodUID, "containerD", false)
+		// The interface of containerB is never added to the interface store.
+		tc.waiter.register(testPodNamespace, "otherPod", "", "containerB", true)
 
-	tc.waiter.processPodUpdate(agenttypes.PodUpdate{PodNamespace: testPodNamespace, PodName: testPodName, ContainerID: testContainerID, IsAdd: true})
-	assert.Len(t, tc.waiter.waiting, 2)
-	tc.waiter.processPodUpdate(agenttypes.PodUpdate{PodNamespace: testPodNamespace, PodName: testPodName, ContainerID: testContainerID, IsAdd: false})
-	assert.NotContains(t, tc.waiter.waiting, testContainerID)
-	assert.Contains(t, tc.waiter.waiting, "containerB")
+		tc.waiter.processPodUpdate(agenttypes.PodUpdate{PodNamespace: testPodNamespace, PodName: testPodName, ContainerID: testContainerID, IsAdd: true})
+		assert.Len(t, tc.waiter.waiting, 3)
+		tc.waiter.processPodUpdate(agenttypes.PodUpdate{PodNamespace: testPodNamespace, PodName: testPodName, ContainerID: testContainerID, IsAdd: false})
+		assert.NotContains(t, tc.waiter.waiting, testContainerID)
+		assert.Contains(t, tc.waiter.waiting, "containerB")
 
-	// An interface whose deletion was missed is forgotten when a new interface is registered.
-	tc.addPodInterface("containerC", 12)
-	tc.waiter.register(testPodNamespace, testPodName, testPodUID, "containerC")
-	assert.NotContains(t, tc.waiter.waiting, "containerB")
-	assert.Contains(t, tc.waiter.waiting, "containerC")
+		// An interface whose deletion was missed is forgotten when a new interface is
+		// registered, but not an interface that has not been created yet.
+		tc.addPodInterface("containerC", 12)
+		tc.waiter.register(testPodNamespace, testPodName, testPodUID, "containerC", true)
+		assert.NotContains(t, tc.waiter.waiting, "containerB")
+		assert.Contains(t, tc.waiter.waiting, "containerC")
+		assert.Contains(t, tc.waiter.waiting, "containerD")
+
+		// An interface that is not going to be created is forgotten explicitly.
+		tc.waiter.Forget("containerD")
+		assert.NotContains(t, tc.waiter.waiting, "containerD")
+		// Forget does nothing for an interface that has been created.
+		tc.waiter.Forget("containerC")
+		assert.Contains(t, tc.waiter.waiting, "containerC")
+	})
 }
 
-func waitAsync(tc *podPolicyWaiterTest, timeout time.Duration) <-chan error {
+// waitAsync calls WaitForPodPolicyRealization in a goroutine, with the given time limit.
+func waitAsync(tc *podPolicyWaiterTest, podUID types.UID, timeout time.Duration) <-chan error {
 	errCh := make(chan error, 1)
 	go func() {
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		defer cancel()
-		errCh <- tc.controller.WaitForPodPolicyRealization(ctx, testPodNamespace, testPodName, testPodUID, testContainerID)
+		errCh <- tc.controller.WaitForPodPolicyRealization(ctx, testPodNamespace, testPodName, podUID, testContainerID)
 	}()
 	return errCh
 }
@@ -454,6 +606,8 @@ func TestWaitForPodPolicyRealization(t *testing.T) {
 	tests := []struct {
 		name              string
 		requireController bool
+		// podUID is the UID of the Pod known by the agent, testPodUID if empty.
+		podUID types.UID
 		// controllerResponse is the response of antrea-controller, nil if it is unavailable.
 		controllerResponse func() (*v1beta2.PodPolicyRealization, error)
 		// prepare sets up the rule cache before the Pod waits.
@@ -468,14 +622,6 @@ func TestWaitForPodPolicyRealization(t *testing.T) {
 		{
 			name: "NetworkPolicy received",
 			prepare: func(c *ruleCache) {
-				c.AddNetworkPolicy(policy)
-				c.AddAddressGroup(newTestAddressGroup())
-				c.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
-			},
-		},
-		{
-			name: "NetworkPolicy received while waiting",
-			update: func(c *ruleCache) {
 				c.AddNetworkPolicy(policy)
 				c.AddAddressGroup(newTestAddressGroup())
 				c.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
@@ -535,6 +681,29 @@ func TestWaitForPodPolicyRealization(t *testing.T) {
 			expectedErr: "antrea-controller has not processed the Pod yet",
 		},
 		{
+			// The container runtime reports the UID of a static Pod, and antrea-controller
+			// reports its mirror Pod.
+			name:              "static Pod reported through its mirror Pod",
+			requireController: true,
+			podUID:            "uidStaticPodA",
+			controllerResponse: func() (*v1beta2.PodPolicyRealization, error) {
+				ppr := newTestPodPolicyRealization("uidMirrorPodA", nil)
+				ppr.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "uidStaticPodA"}
+				return ppr, nil
+			},
+		},
+		{
+			name:              "mirror Pod of another static Pod reported by antrea-controller",
+			requireController: true,
+			podUID:            "uidStaticPodA",
+			controllerResponse: func() (*v1beta2.PodPolicyRealization, error) {
+				ppr := newTestPodPolicyRealization("uidMirrorPodA", nil)
+				ppr.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "uidPreviousStaticPodA"}
+				return ppr, nil
+			},
+			expectedErr: "antrea-controller has not processed the Pod yet",
+		},
+		{
 			name:              "no NetworkPolicy applies to the Pod",
 			requireController: true,
 			controllerResponse: func() (*v1beta2.PodPolicyRealization, error) {
@@ -582,43 +751,191 @@ func TestWaitForPodPolicyRealization(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			tc := newPodPolicyWaiterTest(tt.requireController)
-			if tt.controllerResponse != nil {
-				tc.setControllerResponse(tt.controllerResponse)
-			}
-			if tt.prepare != nil {
-				tt.prepare(tc.controller.ruleCache)
-			}
-			tc.runWorkers(t)
-			tc.addPodInterface(testContainerID, 10)
+			synctest.Test(t, func(t *testing.T) {
+				tc := newPodPolicyWaiterTest(t, tt.requireController)
+				if tt.controllerResponse != nil {
+					tc.setControllerResponse(tt.controllerResponse)
+				}
+				if tt.prepare != nil {
+					tt.prepare(tc.controller.ruleCache)
+				}
+				tc.runWorkers(t)
+				tc.addPodInterface(testContainerID, 10)
+				podUID := tt.podUID
+				if podUID == "" {
+					podUID = testPodUID
+				}
 
-			timeout := 5 * time.Second
-			if tt.expectedErr != "" {
-				timeout = 500 * time.Millisecond
-			}
-			errCh := waitAsync(tc, timeout)
-			if tt.update != nil {
-				// Let the waiter process the initial state first.
-				time.Sleep(100 * time.Millisecond)
-				tt.update(tc.controller.ruleCache)
-			}
-			select {
-			case err := <-errCh:
+				errCh := waitAsync(tc, podUID, testWaitTimeout)
+				if tt.update != nil {
+					// Let the waiter process the initial state first.
+					synctest.Wait()
+					select {
+					case err := <-errCh:
+						require.Fail(t, "WaitForPodPolicyRealization returned before the update", "err: %v", err)
+					default:
+					}
+					tt.update(tc.controller.ruleCache)
+				}
+				err := <-errCh
 				if tt.expectedErr == "" {
 					require.NoError(t, err)
-					// The interface is no longer tracked once its NetworkPolicies
-					// have been realized.
-					tc.waiter.mutex.Lock()
-					defer tc.waiter.mutex.Unlock()
-					assert.Empty(t, tc.waiter.waiting)
+					// The interface is no longer tracked once its NetworkPolicies have
+					// been realized.
+					assert.False(t, tc.isWaiting(testContainerID))
 				} else {
 					assert.ErrorContains(t, err, tt.expectedErr)
+					// The interface is still tracked: a subsequent wait resumes where
+					// the previous one stopped.
+					assert.True(t, tc.isWaiting(testContainerID))
 				}
-			case <-time.After(10 * time.Second):
-				t.Fatal("WaitForPodPolicyRealization did not return")
-			}
+			})
 		})
 	}
+}
+
+// TestWaitForPodPoliciesReceived tests that the CNI server can wait for antrea-controller before
+// creating the Pod's interface, and for the rules to be realized once it is created.
+func TestWaitForPodPoliciesReceived(t *testing.T) {
+	policy := newTestPolicy(1)
+	waitForPoliciesReceived := func(tc *podPolicyWaiterTest) error {
+		ctx, cancel := context.WithTimeout(context.Background(), testWaitTimeout)
+		defer cancel()
+		return tc.controller.WaitForPodPoliciesReceived(ctx, testPodNamespace, testPodName, testPodUID, testContainerID)
+	}
+
+	t.Run("antrea-controller unavailable", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tc := newPodPolicyWaiterTest(t, true)
+			tc.setControllerResponse(func() (*v1beta2.PodPolicyRealization, error) { return nil, fmt.Errorf("connection refused") })
+			tc.runWorkers(t)
+
+			err := waitForPoliciesReceived(tc)
+			assert.ErrorContains(t, err, "waiting for antrea-controller to report the NetworkPolicies of the Pod")
+			// Nothing else would stop tracking the interface, which is not going to be
+			// created.
+			assert.False(t, tc.isWaiting(testContainerID))
+		})
+	})
+
+	t.Run("NetworkPolicies received", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			tc := newPodPolicyWaiterTest(t, true)
+			var requests atomic.Int32
+			tc.setControllerResponse(func() (*v1beta2.PodPolicyRealization, error) {
+				requests.Add(1)
+				return newTestPodPolicyRealization(testPodUID, []string{testAppliedToGroup}, policy), nil
+			})
+			tc.controller.ruleCache.AddNetworkPolicy(policy)
+			tc.controller.ruleCache.AddAddressGroup(newTestAddressGroup())
+			tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+			tc.runWorkers(t)
+
+			// The rules are not realized for the interface, which does not exist yet.
+			require.NoError(t, waitForPoliciesReceived(tc))
+			assert.True(t, tc.isWaiting(testContainerID))
+			assert.Equal(t, int32(1), requests.Load())
+
+			// Another interface registered in the meantime does not make the waiter forget
+			// the interface, which is not in the interface store yet.
+			tc.addPodInterface("containerB", 11)
+			tc.waiter.register(testPodNamespace, "podB", "", "containerB", true)
+			assert.True(t, tc.isWaiting(testContainerID))
+			synctest.Wait()
+			tc.waiter.processPodUpdate(agenttypes.PodUpdate{PodNamespace: testPodNamespace, PodName: "podB", ContainerID: "containerB", IsAdd: false})
+			requestsBefore := requests.Load()
+
+			// The interface is created, and its rules are realized.
+			tc.addPodInterface(testContainerID, 10)
+			require.NoError(t, <-waitAsync(tc, testPodUID, testWaitTimeout))
+			assert.False(t, tc.isWaiting(testContainerID))
+			// The requirement fetched before the interface was created was used.
+			assert.Equal(t, requestsBefore, requests.Load())
+		})
+	})
+}
+
+// TestCheckPodPolicyRealization tests the non-blocking check used on Windows Nodes, where the network
+// of a Pod is enabled after CNI ADD.
+func TestCheckPodPolicyRealization(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, false)
+		policy := newTestPolicy(1)
+		tc.controller.ruleCache.AddNetworkPolicy(policy)
+		tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+		tc.runWorkers(t)
+		tc.addPodInterface(testContainerID, 10)
+
+		var notified atomic.Int32
+		onRealized := func() { notified.Add(1) }
+		check := func() error {
+			return tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, onRealized)
+		}
+
+		// The rule cannot be realized until the AddressGroup it references is received.
+		require.ErrorContains(t, check(), "waiting for rule")
+		require.ErrorContains(t, check(), "waiting for rule")
+		synctest.Wait()
+		assert.Equal(t, int32(0), notified.Load())
+
+		tc.controller.ruleCache.AddAddressGroup(newTestAddressGroup())
+		synctest.Wait()
+		// The caller is notified once, even though it checked twice.
+		assert.Equal(t, int32(1), notified.Load())
+		require.NoError(t, check())
+		assert.False(t, tc.isWaiting(testContainerID))
+		// The NetworkPolicies are not checked again for the interface.
+		require.NoError(t, check())
+	})
+}
+
+// TestCheckPodPolicyRealizationPodUIDChange tests that what antrea-controller reports for a Pod is
+// fetched again when the UID of the Pod known by the agent changes, as it is read from the Pod
+// informer every time the network of a Windows Pod is checked.
+func TestCheckPodPolicyRealizationPodUIDChange(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, true)
+		var reportedUID atomic.Value
+		reportedUID.Store(types.UID("uidPreviousPodA"))
+		tc.setControllerResponse(func() (*v1beta2.PodPolicyRealization, error) {
+			return newTestPodPolicyRealization(reportedUID.Load().(types.UID), nil), nil
+		})
+		tc.runWorkers(t)
+		tc.addPodInterface(testContainerID, 10)
+		getRequired := func(iface *waitingInterface) (*v1beta2.PodPolicyRealization, error) {
+			tc.waiter.mutex.Lock()
+			defer tc.waiter.mutex.Unlock()
+			return iface.required, iface.fetchErr
+		}
+
+		// The Pod informer does not have the Pod yet, and its UID is unknown: what
+		// antrea-controller reports for the previous Pod with the same name is accepted.
+		iface := tc.waiter.register(testPodNamespace, testPodName, "", testContainerID, true)
+		synctest.Wait()
+		required, _ := getRequired(iface)
+		require.NotNil(t, required)
+		assert.Equal(t, types.UID("uidPreviousPodA"), required.UID)
+
+		// Once the UID is known, what was reported for the previous Pod is discarded.
+		tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
+		required, _ = getRequired(iface)
+		assert.Nil(t, required)
+		synctest.Wait()
+		required, fetchErr := getRequired(iface)
+		assert.Nil(t, required)
+		assert.ErrorIs(t, fetchErr, errPodNotProcessed)
+		err := tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, func() {})
+		require.ErrorContains(t, err, "waiting for antrea-controller to report the NetworkPolicies of the Pod")
+
+		// antrea-controller processes the new Pod.
+		reportedUID.Store(testPodUID)
+		time.Sleep(podPolicyMaxRetryDelay)
+		synctest.Wait()
+		required, _ = getRequired(iface)
+		require.NotNil(t, required)
+		assert.Equal(t, testPodUID, required.UID)
+		require.NoError(t, tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, func() {}))
+	})
 }
 
 // errorReconciler is a mockReconciler that fails to reconcile rules while fail is true.
@@ -647,91 +964,96 @@ func (r *errorReconciler) Reconcile(rule *CompletedRule) error {
 // TestWaitForPodPolicyRealizationRuleNotRealized tests that a rule that cannot be realized keeps the
 // Pod waiting: there is no timeout after which the Pod's network is enabled anyway.
 func TestWaitForPodPolicyRealizationRuleNotRealized(t *testing.T) {
-	tc := newPodPolicyWaiterTest(false)
-	reconciler := &errorReconciler{mockReconciler: tc.reconciler, fail: true}
-	tc.controller.podReconciler = reconciler
-	policy := newTestPolicy(1)
-	tc.controller.ruleCache.AddNetworkPolicy(policy)
-	tc.controller.ruleCache.AddAddressGroup(newTestAddressGroup())
-	tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
-	tc.runWorkers(t)
-	tc.addPodInterface(testContainerID, 10)
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, false)
+		reconciler := &errorReconciler{mockReconciler: tc.reconciler, fail: true}
+		tc.controller.podReconciler = reconciler
+		policy := newTestPolicy(1)
+		tc.controller.ruleCache.AddNetworkPolicy(policy)
+		tc.controller.ruleCache.AddAddressGroup(newTestAddressGroup())
+		tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+		tc.runWorkers(t)
+		tc.addPodInterface(testContainerID, 10)
 
-	err := <-waitAsync(tc, 500*time.Millisecond)
-	require.ErrorContains(t, err, "waiting for rule")
-	// The interface is still tracked: a subsequent wait resumes where the previous one stopped.
-	tc.waiter.mutex.Lock()
-	assert.Contains(t, tc.waiter.waiting, testContainerID)
-	tc.waiter.mutex.Unlock()
+		err := <-waitAsync(tc, testPodUID, testWaitTimeout)
+		require.ErrorContains(t, err, "waiting for rule")
+		// The interface is still tracked: a subsequent wait resumes where the previous one
+		// stopped.
+		assert.True(t, tc.isWaiting(testContainerID))
 
-	// The rule is realized once the reconciler recovers. Do not wait for the retry backoff.
-	reconciler.setFail(false)
-	for ruleID := range policyRuleIDs(tc.controller.ruleCache, policy) {
-		tc.controller.enqueueRule(ruleID)
-	}
-	require.NoError(t, <-waitAsync(tc, 5*time.Second))
+		// The rule is realized once the reconciler recovers. Do not wait for the retry backoff.
+		reconciler.setFail(false)
+		for ruleID := range policyRuleIDs(tc.controller.ruleCache, policy) {
+			tc.controller.enqueueRule(ruleID)
+		}
+		require.NoError(t, <-waitAsync(tc, testPodUID, testWaitTimeout))
+	})
 }
 
 // TestWaitForPodPolicyRealizationAlreadyRealized tests that NetworkPolicies are only waited for once
 // for a Pod interface: the network of a Windows Pod's interface can be enabled again, every time its
 // OpenFlow port is reported.
 func TestWaitForPodPolicyRealizationAlreadyRealized(t *testing.T) {
-	tc := newPodPolicyWaiterTest(true)
-	var requests atomic.Int32
-	tc.setControllerResponse(func() (*v1beta2.PodPolicyRealization, error) {
-		requests.Add(1)
-		return newTestPodPolicyRealization(testPodUID, nil), nil
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, true)
+		var requests atomic.Int32
+		tc.setControllerResponse(func() (*v1beta2.PodPolicyRealization, error) {
+			requests.Add(1)
+			return newTestPodPolicyRealization(testPodUID, nil), nil
+		})
+		tc.runWorkers(t)
+		tc.addPodInterface(testContainerID, 10)
+
+		require.NoError(t, <-waitAsync(tc, testPodUID, testWaitTimeout))
+		require.Equal(t, int32(1), requests.Load())
+
+		// The interface is not waited for again, even if antrea-controller is unavailable.
+		tc.setControllerResponse(func() (*v1beta2.PodPolicyRealization, error) {
+			requests.Add(1)
+			return nil, fmt.Errorf("antrea-controller is unavailable")
+		})
+		require.NoError(t, <-waitAsync(tc, testPodUID, testWaitTimeout))
+		assert.Equal(t, int32(1), requests.Load())
+
+		// Once the interface is deleted, an interface with the same container ID is waited for.
+		tc.waiter.processPodUpdate(agenttypes.PodUpdate{PodNamespace: testPodNamespace, PodName: testPodName, ContainerID: testContainerID, IsAdd: false})
+		err := <-waitAsync(tc, testPodUID, testWaitTimeout)
+		require.ErrorContains(t, err, "waiting for antrea-controller to report the NetworkPolicies of the Pod: failed to get the NetworkPolicies of the Pod from antrea-controller: antrea-controller is unavailable")
 	})
-	tc.runWorkers(t)
-	tc.addPodInterface(testContainerID, 10)
-
-	require.NoError(t, <-waitAsync(tc, 5*time.Second))
-	require.Equal(t, int32(1), requests.Load())
-
-	// The interface is not waited for again, even if antrea-controller is unavailable.
-	tc.setControllerResponse(func() (*v1beta2.PodPolicyRealization, error) {
-		requests.Add(1)
-		return nil, fmt.Errorf("antrea-controller is unavailable")
-	})
-	require.NoError(t, <-waitAsync(tc, 500*time.Millisecond))
-	assert.Equal(t, int32(1), requests.Load())
-
-	// Once the interface is deleted, an interface with the same container ID is waited for.
-	tc.waiter.processPodUpdate(agenttypes.PodUpdate{PodNamespace: testPodNamespace, PodName: testPodName, ContainerID: testContainerID, IsAdd: false})
-	err := <-waitAsync(tc, 500*time.Millisecond)
-	require.ErrorContains(t, err, "waiting for antrea-controller to report the NetworkPolicies of the Pod: failed to get the NetworkPolicies of the Pod from antrea-controller: antrea-controller is unavailable")
 }
 
 // TestWaitForPodPolicyRealizationRuleReinstalled tests that a rule realized for the Pod, then removed,
 // does not count as realized when it is installed again: the Pod must wait for it to be realized
 // again.
 func TestWaitForPodPolicyRealizationRuleReinstalled(t *testing.T) {
-	tc := newPodPolicyWaiterTest(false)
-	tc.runRuleSyncTracker(t)
-	reconciler := &errorReconciler{mockReconciler: tc.reconciler}
-	tc.controller.podReconciler = reconciler
-	policy := newTestPolicy(1)
-	tc.controller.ruleCache.AddNetworkPolicy(policy)
-	tc.controller.ruleCache.AddAddressGroup(newTestAddressGroup())
-	tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
-	tc.addPodInterface(testContainerID, 10)
-	iface := tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID)
-	ruleIDs := policyRuleIDs(tc.controller.ruleCache, policy)
-	for ruleID := range ruleIDs {
-		require.NoError(t, tc.controller.syncRule(ruleID))
-	}
-	require.NoError(t, tc.waiter.check(iface))
+	synctest.Test(t, func(t *testing.T) {
+		tc := newPodPolicyWaiterTest(t, false)
+		tc.runRuleSyncTracker(t)
+		reconciler := &errorReconciler{mockReconciler: tc.reconciler}
+		tc.controller.podReconciler = reconciler
+		policy := newTestPolicy(1)
+		tc.controller.ruleCache.AddNetworkPolicy(policy)
+		tc.controller.ruleCache.AddAddressGroup(newTestAddressGroup())
+		tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+		tc.addPodInterface(testContainerID, 10)
+		iface := tc.waiter.register(testPodNamespace, testPodName, testPodUID, testContainerID, true)
+		ruleIDs := policyRuleIDs(tc.controller.ruleCache, policy)
+		for ruleID := range ruleIDs {
+			require.NoError(t, tc.controller.syncRule(ruleID))
+		}
+		require.NoError(t, tc.waiter.check(iface, true))
 
-	// The rule is removed, as its AppliedToGroup is removed.
-	tc.controller.ruleCache.DeleteAppliedToGroup(newTestAppliedToGroup(testPodName))
-	for ruleID := range ruleIDs {
-		require.NoError(t, tc.controller.syncRule(ruleID))
-	}
-	// The rule is installed again, but fails to be realized.
-	reconciler.setFail(true)
-	tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
-	for ruleID := range ruleIDs {
-		require.Error(t, tc.controller.syncRule(ruleID))
-	}
-	assert.ErrorContains(t, tc.waiter.check(iface), "waiting for rule")
+		// The rule is removed, as its AppliedToGroup is removed.
+		tc.controller.ruleCache.DeleteAppliedToGroup(newTestAppliedToGroup(testPodName))
+		for ruleID := range ruleIDs {
+			require.NoError(t, tc.controller.syncRule(ruleID))
+		}
+		// The rule is installed again, but fails to be realized.
+		reconciler.setFail(true)
+		tc.controller.ruleCache.AddAppliedToGroup(newTestAppliedToGroup(testPodName))
+		for ruleID := range ruleIDs {
+			require.Error(t, tc.controller.syncRule(ruleID))
+		}
+		assert.ErrorContains(t, tc.waiter.check(iface, true), "waiting for rule")
+	})
 }

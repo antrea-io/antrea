@@ -199,13 +199,14 @@ data:
     # Defaults to "". It must be a host string, a host:port pair, or a URL to the base of the apiserver.
     #kubeAPIServerOverride: ""
 
-    # Determines whether antrea-agent waits for antrea-controller to report the NetworkPolicies of a new
-    # Pod, and for them to be enforced, before the Pod's network is enabled, as required by the K8s
-    # NetworkPolicy API. If false, new Pods get network connectivity while antrea-controller is
-    # unavailable, but a new Pod may communicate for a short time before all its NetworkPolicies are
-    # enforced. The NetworkPolicies that antrea-agent has already received for a new Pod are enforced
-    # before its network is enabled either way.
-    #waitForControllerBeforePodStart: true
+    # Determines whether antrea-agent gets from antrea-controller the NetworkPolicies that apply to a new
+    # Pod, and waits for them to be enforced, before the Pod's network is enabled, as required by the
+    # K8s NetworkPolicy API. If true, new Pods get no network connectivity while antrea-controller is
+    # unavailable, whether or not a NetworkPolicy applies to them. If false, new Pods get network
+    # connectivity while antrea-controller is unavailable, but a new Pod may communicate for a short time
+    # before all its NetworkPolicies are enforced. The NetworkPolicies that antrea-agent has already
+    # received for a new Pod are enforced before its network is enabled either way.
+    #requireControllerForNewPodNetworkPolicies: true
 
     # Option antreaProxy contains AntreaProxy related configuration options.
     antreaProxy:
@@ -272,7 +273,7 @@ spec:
     metadata:
       annotations:
         checksum/agent-windows: 4a8b62e6d8076e1792f4a0a880a806016eb6991994c7cc63ac71bcf5bb2f9432
-        checksum/windows-config: 521ca59199127b90092b09fa061359aec27e7dc16a537de86e293f3c88702edf
+        checksum/windows-config: 622dbc4b81fd3851433ad9dc8c5cf3f8513e78b6606ce20a5b27d5290665e300
         microsoft.com/hostprocess-inherit-user: "true"
       labels:
         app: antrea

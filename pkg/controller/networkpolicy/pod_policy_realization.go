@@ -15,10 +15,14 @@
 package networkpolicy
 
 import (
+	"sync"
+	"sync/atomic"
+
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 
 	"antrea.io/antrea/v2/pkg/apis/controlplane"
@@ -53,6 +57,12 @@ func (n *NetworkPolicyController) GetPodPolicyRealization(namespace, name string
 	if !n.groupingInterface.HasSynced() {
 		return nil, false
 	}
+	// After a restart, the AppliedToGroups and the internal Groups are only registered with the
+	// grouping interface once the internal NetworkPolicies and Groups have been processed again.
+	// Until then, a result would be empty or partial, and the agent would take it as complete.
+	if !n.initialPolicySync.hasSynced() {
+		return nil, false
+	}
 	// podScheduled is set by the exclusion filter, which the grouping interface calls with the
 	// Pod it holds. It tells the transient exclusion condition apart from the permanent ones: a
 	// Pod this antrea-controller has not seen scheduled yet has no known Node, so the
@@ -61,9 +71,15 @@ func (n *NetworkPolicyController) GetPodPolicyRealization(namespace, name string
 	// this Pod", and would let the agent enable the Pod's network before its policies are known.
 	podScheduled := false
 	var podUID types.UID
+	var annotations map[string]string
 	excludePod := func(pod *v1.Pod) bool {
 		podUID = pod.UID
 		podScheduled = isPodScheduled(pod)
+		// kubelet and the container runtime know a static Pod by its own UID, not by the UID
+		// of its mirror Pod, which the API server assigns. The agent may only have the former.
+		if staticPodUID, ok := pod.Annotations[v1.MirrorPodAnnotationKey]; ok {
+			annotations = map[string]string{v1.MirrorPodAnnotationKey: staticPodUID}
+		}
 		return AppliedToGroupExcludedPodFilter(pod)
 	}
 	groups, exists := n.groupingInterface.GetGroupsForPod(namespace, name, excludePod)
@@ -103,21 +119,50 @@ func (n *NetworkPolicyController) GetPodPolicyRealization(namespace, name string
 				continue
 			}
 			seen.Insert(policy.Name)
+			if policy.SyncError != nil {
+				// Such a policy is not sent to any Node (its span is empty), so it is not
+				// in effect for any Pod, and the agent would wait for it forever. See
+				// dropUnrealizableAppliedToGroups.
+				klog.V(2).InfoS("Ignoring internal NetworkPolicy that could not be synced for Pod policy realization",
+					"policy", policy.SourceRef.ToString(), "Pod", klog.KRef(namespace, name), "err", policy.SyncError)
+				continue
+			}
 			policies = append(policies, controlplane.PolicyRealizationRef{
-				UID:        policy.UID,
-				Generation: policy.Generation,
+				UID:             policy.UID,
+				Generation:      policy.Generation,
+				AppliedToGroups: ruleAppliedToGroups(policy, appliedToGroups),
 			})
 		}
 	}
 	return &controlplane.PodPolicyRealization{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace: namespace,
-			Name:      name,
-			UID:       podUID,
+			Namespace:   namespace,
+			Name:        name,
+			UID:         podUID,
+			Annotations: annotations,
 		},
 		AppliedToGroups: sets.List(appliedToGroups),
 		NetworkPolicies: policies,
 	}, true
+}
+
+// ruleAppliedToGroups returns the AppliedToGroups among the given ones that a rule of the given
+// internal NetworkPolicy applies to. A rule without AppliedToGroups applies to the AppliedToGroups of
+// the policy, as on the agent.
+func ruleAppliedToGroups(policy *antreatypes.NetworkPolicy, appliedToGroups sets.Set[string]) []string {
+	used := sets.New[string]()
+	for i := range policy.Rules {
+		ruleGroups := policy.Rules[i].AppliedToGroups
+		if len(ruleGroups) == 0 {
+			ruleGroups = policy.AppliedToGroups
+		}
+		for _, group := range ruleGroups {
+			if appliedToGroups.Has(group) {
+				used.Insert(group)
+			}
+		}
+	}
+	return sets.List(used)
 }
 
 // dropUnrealizableAppliedToGroups removes the AppliedToGroups that antrea-controller cannot compute
@@ -140,6 +185,111 @@ func (n *NetworkPolicyController) dropUnrealizableAppliedToGroups(appliedToGroup
 			appliedToGroups.Delete(atgName)
 		}
 	}
+}
+
+// initialSyncTracker tracks whether the internal NetworkPolicies and Groups that exist when
+// antrea-controller starts have all been processed once. The keys enqueued before the event handlers
+// of the policy and group informers have been notified of the initial list of their informers are
+// recorded, and the initial sync is done once every one of them has been processed.
+type initialSyncTracker struct {
+	// handlers are the registrations of the event handlers that enqueue the initial internal
+	// NetworkPolicies and Groups.
+	handlers []cache.ResourceEventHandlerRegistration
+	synced   atomic.Bool
+
+	mutex sync.Mutex
+	// listed is set once all the initial keys have been enqueued.
+	listed          bool
+	pendingPolicies sets.Set[controlplane.NetworkPolicyReference]
+	pendingGroups   sets.Set[string]
+}
+
+func newInitialSyncTracker() *initialSyncTracker {
+	return &initialSyncTracker{
+		pendingPolicies: sets.New[controlplane.NetworkPolicyReference](),
+		pendingGroups:   sets.New[string](),
+	}
+}
+
+// addHandler adds the registration of an event handler that enqueues internal NetworkPolicies or
+// Groups. It must be called before run. An informer whose CRD may not be installed must not be
+// added, as its handler would never be notified of an initial list.
+func (t *initialSyncTracker) addHandler(registration cache.ResourceEventHandlerRegistration, err error) {
+	if err != nil {
+		// This only happens if the informer has been stopped already.
+		klog.ErrorS(err, "Failed to add event handler")
+		return
+	}
+	t.handlers = append(t.handlers, registration)
+}
+
+// run waits for the event handlers to have been notified of the initial list of their informers,
+// i.e. for all the initial keys to have been enqueued.
+func (t *initialSyncTracker) run(stopCh <-chan struct{}) {
+	handlersSynced := make([]cache.InformerSynced, 0, len(t.handlers))
+	for _, handler := range t.handlers {
+		handlersSynced = append(handlersSynced, handler.HasSynced)
+	}
+	if !cache.WaitForCacheSync(stopCh, handlersSynced...) {
+		return
+	}
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.listed = true
+	t.updateSyncedLocked()
+}
+
+func (t *initialSyncTracker) updateSyncedLocked() {
+	if t.listed && t.pendingPolicies.Len() == 0 && t.pendingGroups.Len() == 0 && !t.synced.Load() {
+		klog.InfoS("Processed the initial internal NetworkPolicies and Groups")
+		t.synced.Store(true)
+	}
+}
+
+func (t *initialSyncTracker) hasSynced() bool {
+	return t.synced.Load()
+}
+
+func (t *initialSyncTracker) policyEnqueued(key controlplane.NetworkPolicyReference) {
+	if t.synced.Load() {
+		return
+	}
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if !t.listed {
+		t.pendingPolicies.Insert(key)
+	}
+}
+
+func (t *initialSyncTracker) policyProcessed(key controlplane.NetworkPolicyReference) {
+	if t.synced.Load() {
+		return
+	}
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.pendingPolicies.Delete(key)
+	t.updateSyncedLocked()
+}
+
+func (t *initialSyncTracker) groupEnqueued(key string) {
+	if t.synced.Load() {
+		return
+	}
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	if !t.listed {
+		t.pendingGroups.Insert(key)
+	}
+}
+
+func (t *initialSyncTracker) groupProcessed(key string) {
+	if t.synced.Load() {
+		return
+	}
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.pendingGroups.Delete(key)
+	t.updateSyncedLocked()
 }
 
 func (n *NetworkPolicyController) collectAppliedToGroupsForSourceGroup(group antreatypes.Group, appliedToGroups sets.Set[string]) {

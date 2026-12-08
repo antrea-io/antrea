@@ -1691,6 +1691,7 @@ func Convert_controlplane_PodReference_To_v1beta2_PodReference(in *controlplane.
 func autoConvert_v1beta2_PolicyRealizationRef_To_controlplane_PolicyRealizationRef(in *PolicyRealizationRef, out *controlplane.PolicyRealizationRef, s conversion.Scope) error {
 	out.UID = types.UID(in.UID)
 	out.Generation = in.Generation
+	out.AppliedToGroups = *(*[]string)(unsafe.Pointer(&in.AppliedToGroups))
 	return nil
 }
 
@@ -1702,6 +1703,7 @@ func Convert_v1beta2_PolicyRealizationRef_To_controlplane_PolicyRealizationRef(i
 func autoConvert_controlplane_PolicyRealizationRef_To_v1beta2_PolicyRealizationRef(in *controlplane.PolicyRealizationRef, out *PolicyRealizationRef, s conversion.Scope) error {
 	out.UID = types.UID(in.UID)
 	out.Generation = in.Generation
+	out.AppliedToGroups = *(*[]string)(unsafe.Pointer(&in.AppliedToGroups))
 	return nil
 }
 

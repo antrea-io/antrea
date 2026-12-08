@@ -101,6 +101,11 @@ func (pc *podConfigurator) configureInterfaces(
 func (pc *podConfigurator) reconcileMissingPods(ifConfigs []*interfacestore.InterfaceConfig, containerAccess *containerAccessArbitrator) {
 }
 
+// reconcilePendingPods is never called on Linux, where the network of a new Pod is enabled by CNI
+// ADD, and NetworkPending is never set, see reconcile logic.
+func (pc *podConfigurator) reconcilePendingPods(ifConfigs []*interfacestore.InterfaceConfig) {
+}
+
 // isInterfaceInvalid returns true if the OVS interface's ofport is "-1" which means the host interface is disconnected.
 func (pc *podConfigurator) isInterfaceInvalid(ifaceConfig *interfacestore.InterfaceConfig) bool {
 	return ifaceConfig.OFPort == -1

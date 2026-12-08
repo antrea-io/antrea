@@ -203,7 +203,7 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 	podNetworkWait *utilwait.Group,
 	l7Reconciler *l7engine.Reconciler,
 	fqdnCacheMinTTL uint32,
-	waitForControllerBeforePodStart bool) (*Controller, error) {
+	requireControllerForNewPodNetworkPolicies bool) (*Controller, error) {
 	idAllocator := newIDAllocator(asyncRuleDeleteInterval, dnsInterceptRuleID)
 	c := &Controller{
 		antreaClientProvider: antreaClientGetter,
@@ -250,7 +250,7 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 	}
 	c.ruleCache = newRuleCache(c.enqueueRule, podUpdateSubscriber, externalEntityUpdateSubscriber, groupIDUpdates, nodeType)
 	if nodeType == config.K8sNode {
-		c.podPolicyWaiter = newPodPolicyWaiter(ifaceStore, antreaClientGetter, c.ruleCache, waitForControllerBeforePodStart)
+		c.podPolicyWaiter = newPodPolicyWaiter(ifaceStore, antreaClientGetter, c.ruleCache, requireControllerForNewPodNetworkPolicies)
 		podUpdateSubscriber.Subscribe(c.podPolicyWaiter.processPodUpdate)
 	}
 
@@ -882,6 +882,20 @@ func (c *Controller) setPodRuleRealization(ruleID string, containerIDs sets.Set[
 	c.podPolicyWaiter.setRuleRealization(ruleID, containerIDs)
 }
 
+// WaitForPodPoliciesReceived blocks until this Node has received the NetworkPolicies that
+// antrea-controller reports for the Pod, and the AppliedToGroups that select the Pod, or until ctx is
+// done, in which case it returns an error describing what the Pod is still waiting for. It does not
+// wait for anything that depends on the Pod's interface, which the CNI server calls it before
+// creating. podUID can be empty if the Pod's UID is unknown. Once it has succeeded, the CNI server
+// must either call WaitForPodPolicyRealization once the interface has been created, or
+// ForgetPodPolicyWait.
+func (c *Controller) WaitForPodPoliciesReceived(ctx context.Context, podNamespace, podName string, podUID k8stypes.UID, containerID string) error {
+	if c.podPolicyWaiter == nil {
+		return nil
+	}
+	return c.podPolicyWaiter.Wait(ctx, podNamespace, podName, podUID, containerID, false)
+}
+
 // WaitForPodPolicyRealization blocks until the NetworkPolicies that apply to the Pod interface owned
 // by the given container have been realized, or until ctx is done, in which case it returns an error
 // describing what the Pod is still waiting for. podUID can be empty if the Pod's UID is unknown. The
@@ -890,7 +904,27 @@ func (c *Controller) WaitForPodPolicyRealization(ctx context.Context, podNamespa
 	if c.podPolicyWaiter == nil {
 		return nil
 	}
-	return c.podPolicyWaiter.Wait(ctx, podNamespace, podName, podUID, containerID)
+	return c.podPolicyWaiter.Wait(ctx, podNamespace, podName, podUID, containerID, true)
+}
+
+// CheckPodPolicyRealization is the non-blocking version of WaitForPodPolicyRealization. If the
+// NetworkPolicies of the Pod interface have not been realized, it returns an error describing what
+// the Pod is waiting for, and calls onRealized once, from another goroutine, when they may have been
+// realized.
+func (c *Controller) CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) error {
+	if c.podPolicyWaiter == nil {
+		return nil
+	}
+	return c.podPolicyWaiter.Check(podNamespace, podName, podUID, containerID, onRealized)
+}
+
+// ForgetPodPolicyWait stops tracking the interface of the given container, for which
+// WaitForPodPoliciesReceived has been called, when it is not going to be created.
+func (c *Controller) ForgetPodPolicyWait(containerID string) {
+	if c.podPolicyWaiter == nil {
+		return
+	}
+	c.podPolicyWaiter.Forget(containerID)
 }
 
 // syncRules calls the reconciler to sync all the rules after watchers complete full sync.

@@ -2307,6 +2307,15 @@ func (m *PolicyRealizationRef) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	if len(m.AppliedToGroups) > 0 {
+		for iNdEx := len(m.AppliedToGroups) - 1; iNdEx >= 0; iNdEx-- {
+			i -= len(m.AppliedToGroups[iNdEx])
+			copy(dAtA[i:], m.AppliedToGroups[iNdEx])
+			i = encodeVarintGenerated(dAtA, i, uint64(len(m.AppliedToGroups[iNdEx])))
+			i--
+			dAtA[i] = 0x1a
+		}
+	}
 	i = encodeVarintGenerated(dAtA, i, uint64(m.Generation))
 	i--
 	dAtA[i] = 0x10
@@ -3542,6 +3551,12 @@ func (m *PolicyRealizationRef) Size() (n int) {
 	l = len(m.UID)
 	n += 1 + l + sovGenerated(uint64(l))
 	n += 1 + sovGenerated(uint64(m.Generation))
+	if len(m.AppliedToGroups) > 0 {
+		for _, s := range m.AppliedToGroups {
+			l = len(s)
+			n += 1 + l + sovGenerated(uint64(l))
+		}
+	}
 	return n
 }
 
@@ -4384,6 +4399,7 @@ func (this *PolicyRealizationRef) String() string {
 	s := strings.Join([]string{`&PolicyRealizationRef{`,
 		`UID:` + fmt.Sprintf("%v", this.UID) + `,`,
 		`Generation:` + fmt.Sprintf("%v", this.Generation) + `,`,
+		`AppliedToGroups:` + fmt.Sprintf("%v", this.AppliedToGroups) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -10767,6 +10783,38 @@ func (m *PolicyRealizationRef) Unmarshal(dAtA []byte) error {
 					break
 				}
 			}
+		case 3:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field AppliedToGroups", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.AppliedToGroups = append(m.AppliedToGroups, string(dAtA[iNdEx:postIndex]))
+			iNdEx = postIndex
 		default:
 			iNdEx = preIndex
 			skippy, err := skipGenerated(dAtA[iNdEx:])

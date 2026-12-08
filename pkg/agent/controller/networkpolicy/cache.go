@@ -507,12 +507,12 @@ func (c *ruleCache) processExternalEntityUpdate(e interface{}) {
 	}
 }
 
-// processGroupIDUpdates is an infinite loop that takes Service groupID
-// update events from the channel, finds out rules that refer this Service in
-// ToServices field and use dirtyRuleHandler to re-queue these rules.
+// processGroupIDUpdates is a loop that takes Service groupID update events
+// from the channel, finds out rules that refer this Service in ToServices
+// field and use dirtyRuleHandler to re-queue these rules. It returns when the
+// channel is closed.
 func (c *ruleCache) processGroupIDUpdates() {
-	for {
-		svcStr := <-c.groupIDUpdates
+	for svcStr := range c.groupIDUpdates {
 		c.processServiceGroupIDUpdate(svcStr)
 	}
 }
