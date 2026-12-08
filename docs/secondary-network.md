@@ -377,6 +377,8 @@ Successful bridge reconciliation does not schedule another reconciliation. Confi
 changes trigger reconciliation, and incomplete cleanup or failed operations are retried.
 `Ready` reports the latest reconciliation result; Agent heartbeats are not continuous OVS
 health checks and do not detect changes made directly to a reconciled bridge.
+If an external operation deletes a secondary OVS bridge, subsequent reconciliation recreates the
+bridge but does not restore existing Pod OVS ports. Recreate the affected Pods to restore connectivity.
 After restart, the Agent publishes its new reconciliation result rather than refreshing
 the previous Agent's readiness.
 

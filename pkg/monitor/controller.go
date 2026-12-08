@@ -354,16 +354,10 @@ func (c *controllerMonitor) syncNode(key string) error {
 	if !errors.IsNotFound(err) {
 		return err
 	}
-	if node, err := c.externalNodeForName(name); err != nil {
-		return err
-	} else if node != nil {
-		c.enqueueExternalNode(node)
-		return nil
-	}
 	if err := c.deleteAgentCRD(name); err != nil {
 		return err
 	}
-	// An ExternalNode can appear after the first check, and its worker can skip creation
+	// An ExternalNode can appear after the owner check, and its worker can skip creation
 	// because the old AgentInfo still exists. Requeue it after deletion so its worker
 	// checks whether the ExternalNode still exists before recreating the AgentInfo.
 	if node, err := c.externalNodeForName(name); err != nil {
@@ -400,7 +394,11 @@ func (c *controllerMonitor) syncExternalNode(key string) error {
 	_, err = c.externalNodeLister.ExternalNodes(namespace).Get(name)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			return c.deleteAgentCRD(name)
+			if err := c.deleteAgentCRD(name); err != nil {
+				return err
+			}
+			c.nodeQueue.Add(name)
+			return nil
 		} else {
 			return err
 		}
@@ -432,17 +430,12 @@ func (monitor *controllerMonitor) deleteAgentCRD(name string) error {
 	if err != nil {
 		return err
 	}
-	if agentCRD.SecondaryNetwork != nil || agentCRD.AntreaNodeConfig != nil {
-		// A stale informer cache must not erase ownership status for a live Node.
-		_, err := monitor.nodeClient.Get(context.TODO(), name, metav1.GetOptions{})
-		if err == nil {
-			return nil
-		}
-		if !errors.IsNotFound(err) {
-			return err
-		}
+	if exists, err := monitor.agentInfoOwnerExists(agentCRD); err != nil {
+		return err
+	} else if exists {
+		return nil
 	}
-	// Read the report before checking the Node, and preserve any report published since that read.
+	// Read the report before checking its owner, and preserve any report published since that read.
 	options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
 		UID:             &agentCRD.UID,
 		ResourceVersion: &agentCRD.ResourceVersion,
@@ -457,6 +450,24 @@ func (monitor *controllerMonitor) deleteAgentCRD(name string) error {
 		}
 	}
 	return nil
+}
+
+func (monitor *controllerMonitor) agentInfoOwnerExists(info *v1beta1.AntreaAgentInfo) (bool, error) {
+	node, err := monitor.nodeClient.Get(context.TODO(), info.Name, metav1.GetOptions{})
+	if err != nil && !errors.IsNotFound(err) {
+		return false, err
+	}
+	ref := info.NodeRef
+	if ref.Kind == "Node" && ref.Namespace == "" && ref.Name == info.Name && ref.UID != "" {
+		return err == nil && node.UID == ref.UID, nil
+	}
+	// Reports without a complete Kubernetes Node reference are preserved while
+	// a same-name Node or ExternalNode exists.
+	if err == nil {
+		return true, nil
+	}
+	externalNode, err := monitor.externalNodeForName(info.Name)
+	return externalNode != nil, err
 }
 
 func (monitor *controllerMonitor) antreaAgentInfoAPIAvailable(stopCh <-chan struct{}) bool {

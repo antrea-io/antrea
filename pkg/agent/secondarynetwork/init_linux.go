@@ -415,7 +415,11 @@ func (c *Controller) reconcileBridge(desired *agenttypes.OVSBridgeConfig) error 
 			}
 			// Pause new VLAN interfaces while preserving Pod cleanup. Rebuilding a
 			// lost bridge can proceed even when Pod interfaces remain in the store.
-			c.podController.DrainOVSBridge()
+			if !c.podController.DrainOVSBridge() {
+				klog.InfoS("Existing Pod interfaces detected while recreating missing secondary OVS bridge. "+
+					"Existing Pod OVS ports will not be restored. Recreate affected Pods",
+					"bridge", currentBrName)
+			}
 			// A startup-discovered bridge may have no successfully reconciled
 			// configuration, so its previous host uplink cannot be inferred here.
 			if previous := c.effectiveBridgeCfg; previous != nil && len(previous.PhysicalInterfaces) == 1 {

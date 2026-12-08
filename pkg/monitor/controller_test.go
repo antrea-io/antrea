@@ -379,7 +379,7 @@ func TestDeleteAgentCRDNodeConfigStatus(t *testing.T) {
 	}{
 		{name: "absent Node", withStatus: true},
 		{name: "Node API unavailable", withStatus: true, nodeError: errors.New("Node API unavailable")},
-		{name: "legacy report does not require Node API", nodeError: errors.New("Node API unavailable")},
+		{name: "legacy report retries when Node API is unavailable", nodeError: errors.New("Node API unavailable")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctx := context.Background()
@@ -403,7 +403,7 @@ func TestDeleteAgentCRDNodeConfigStatus(t *testing.T) {
 				return false, nil, nil
 			})
 			err := controller.controllerMonitor.deleteAgentCRD(report.Name)
-			if tt.nodeError != nil && tt.withStatus {
+			if tt.nodeError != nil {
 				require.ErrorIs(t, err, tt.nodeError)
 				actual, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, report.Name, metav1.GetOptions{})
 				require.NoError(t, err)
@@ -522,6 +522,7 @@ func TestStaleAgentRetryConvergesAfterExternalNodeCreation(t *testing.T) {
 		t.Run(fmt.Sprintf("removeOwner=%t", removeOwner), func(t *testing.T) {
 			report := &v1beta1.AntreaAgentInfo{
 				ObjectMeta:       metav1.ObjectMeta{Name: "external-node", UID: "report1", ResourceVersion: "10"},
+				NodeRef:          v1.ObjectReference{Kind: "Node", Name: "external-node", UID: "deleted-node-uid"},
 				SecondaryNetwork: &v1beta1.SecondaryNetworkStatus{},
 			}
 			controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
@@ -530,8 +531,7 @@ func TestStaleAgentRetryConvergesAfterExternalNodeCreation(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: report.Name, Namespace: "ns1"},
 			}
 			controller.client.PrependReactor("get", "nodes", func(cgtesting.Action) (bool, runtime.Object, error) {
-				// The stale retry has already observed no cached owner. The ExternalNode
-				// arrives and its worker sees the old report before deletion proceeds.
+				// The ExternalNode arrives while the owner lookup is in flight.
 				require.NoError(t, monitor.externalNodeInformer.Informer().GetIndexer().Add(externalNode))
 				require.NoError(t, monitor.syncExternalNode("ns1/"+report.Name))
 				return true, nil, errortesting.NewNotFound(v1.Resource("nodes"), report.Name)
@@ -906,4 +906,148 @@ func TestAntreaAgentInfoAPIAvailable(t *testing.T) {
 			assert.Equal(t, tc.expectResult, c.antreaAgentInfoAPIAvailable(stopCh))
 		})
 	}
+}
+
+func TestDeleteAgentCRDOwnerIdentity(t *testing.T) {
+	ctx := context.Background()
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: "shared-name", UID: "node-uid"}}
+	externalNode := &v1alpha1.ExternalNode{
+		ObjectMeta: metav1.ObjectMeta{Name: node.Name, Namespace: "vm-ns", UID: "external-uid"},
+	}
+	for _, tt := range []struct {
+		name         string
+		ref          v1.ObjectReference
+		node         *v1.Node
+		externalNode *v1alpha1.ExternalNode
+		apiError     bool
+		withStatus   bool
+		preserve     bool
+	}{
+		{
+			name:     "live Node owner without feature status",
+			ref:      v1.ObjectReference{Kind: "Node", Name: node.Name, UID: node.UID},
+			node:     node,
+			preserve: true,
+		},
+		{
+			name:         "deleted Node owner with same-name ExternalNode",
+			ref:          v1.ObjectReference{Kind: "Node", Name: node.Name, UID: node.UID},
+			externalNode: externalNode,
+		},
+		{
+			name:       "recreated Node owner",
+			ref:        v1.ObjectReference{Kind: "Node", Name: node.Name, UID: "old-node-uid"},
+			node:       node,
+			withStatus: true,
+		},
+		{
+			name:     "unknown legacy identity with live Node",
+			node:     node,
+			preserve: true,
+		},
+		{
+			name:         "legacy ExternalNode report without UID",
+			ref:          v1.ObjectReference{Kind: "Node", Name: node.Name},
+			externalNode: externalNode,
+			preserve:     true,
+		},
+		{
+			name:     "unknown kind with live Node",
+			ref:      v1.ObjectReference{Kind: "Other", Name: node.Name, UID: "unknown-uid"},
+			node:     node,
+			preserve: true,
+		},
+		{
+			name:     "Node API failure preserves known owner",
+			ref:      v1.ObjectReference{Kind: "Node", Name: node.Name, UID: node.UID},
+			apiError: true,
+			preserve: true,
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			report := &v1beta1.AntreaAgentInfo{
+				ObjectMeta: metav1.ObjectMeta{Name: node.Name, UID: "report-uid", ResourceVersion: "10"},
+				NodeRef:    tt.ref,
+			}
+			if tt.withStatus {
+				report.SecondaryNetwork = &v1beta1.SecondaryNetworkStatus{}
+			}
+			crdClient := fakeclientset.NewSimpleClientset(report)
+			controller := newControllerMonitor(crdClient)
+			t.Cleanup(controller.controllerMonitor.nodeQueue.ShutDown)
+			t.Cleanup(controller.controllerMonitor.externalNodeQueue.ShutDown)
+			if tt.externalNode != nil {
+				require.NoError(t, controller.controllerMonitor.externalNodeInformer.Informer().GetIndexer().Add(tt.externalNode))
+			}
+			if tt.node != nil {
+				_, err := controller.client.CoreV1().Nodes().Create(ctx, tt.node, metav1.CreateOptions{})
+				require.NoError(t, err)
+			}
+			unavailable := errors.New("owner API unavailable")
+			if tt.apiError {
+				controller.client.PrependReactor("get", "nodes", func(cgtesting.Action) (bool, runtime.Object, error) {
+					return true, nil, unavailable
+				})
+			}
+			err := controller.controllerMonitor.deleteAgentCRD(report.Name)
+			if tt.apiError {
+				require.ErrorIs(t, err, unavailable)
+			} else {
+				require.NoError(t, err)
+			}
+			actual, err := crdClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, report.Name, metav1.GetOptions{})
+			if tt.preserve {
+				require.NoError(t, err)
+				assert.Equal(t, report, actual)
+			} else {
+				assert.True(t, errortesting.IsNotFound(err), "stale original owner must not be protected by a same-name resource: %v", err)
+			}
+		})
+	}
+}
+
+func TestSyncNodeReplacesDeletedOwnerReport(t *testing.T) {
+	ctx := context.Background()
+	report := &v1beta1.AntreaAgentInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "reused-name", UID: "report-uid", ResourceVersion: "10"},
+		NodeRef:    v1.ObjectReference{Kind: "Node", Name: "reused-name", UID: "deleted-node-uid"},
+	}
+	externalNode := &v1alpha1.ExternalNode{
+		ObjectMeta: metav1.ObjectMeta{Name: report.Name, Namespace: "vm-ns", UID: "external-uid"},
+	}
+	controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report, externalNode))
+	t.Cleanup(controller.controllerMonitor.nodeQueue.ShutDown)
+	t.Cleanup(controller.controllerMonitor.externalNodeQueue.ShutDown)
+	require.NoError(t, controller.controllerMonitor.externalNodeInformer.Informer().GetIndexer().Add(externalNode))
+	require.NoError(t, controller.controllerMonitor.syncNode(report.Name))
+	for controller.controllerMonitor.externalNodeQueue.Len() > 0 {
+		require.True(t, controller.controllerMonitor.processNextExternalNodeWorkItem())
+	}
+	current, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, report.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, current.NodeRef.UID, "the deleted Node's identity must not survive ExternalNode recovery")
+}
+
+func TestExternalNodeDeletionRecoversNodeReport(t *testing.T) {
+	ctx := context.Background()
+	report := &v1beta1.AntreaAgentInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "reused-name", UID: "report-uid", ResourceVersion: "10"},
+		NodeRef:    v1.ObjectReference{Kind: "Node", Name: "reused-name", UID: "deleted-node-uid"},
+	}
+	node := &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: report.Name, UID: "node-uid"}}
+	controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+	monitor := controller.controllerMonitor
+	t.Cleanup(monitor.nodeQueue.ShutDown)
+	t.Cleanup(monitor.externalNodeQueue.ShutDown)
+	_, err := controller.client.CoreV1().Nodes().Create(ctx, node, metav1.CreateOptions{})
+	require.NoError(t, err)
+	require.NoError(t, monitor.nodeInformer.Informer().GetIndexer().Add(node))
+	require.NoError(t, monitor.syncNode(node.Name))
+	require.NoError(t, monitor.syncExternalNode("vm-ns/"+node.Name))
+	for monitor.nodeQueue.Len() > 0 {
+		require.True(t, monitor.processNextNodeWorkItem())
+	}
+	current, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, node.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Empty(t, current.NodeRef.UID, "the deleted Node's identity must not survive Node recovery")
 }
