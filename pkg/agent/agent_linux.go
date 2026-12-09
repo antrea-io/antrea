@@ -37,7 +37,7 @@ import (
 
 var (
 	prepareHostInterfaceConnectionFn = util.PrepareHostInterfaceConnection
-	clearHostInterfaceRenameAliasFn  = util.ClearHostInterfaceRenameAlias
+	clearHostInterfaceRenameMarkerFn = util.ClearHostInterfaceRenameMarker
 
 	// getInterfaceByName is meant to be overridden for testing.
 	getInterfaceByName = net.InterfaceByName
@@ -148,8 +148,8 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 		return err
 	}
 	if exists {
-		if err := clearHostInterfaceRenameAliasFn(bridgedUplinkName); err != nil {
-			return fmt.Errorf("failed to clear rename marker on existing uplink %s: %w", bridgedUplinkName, err)
+		if err := clearHostInterfaceRenameMarkerFn(bridgedUplinkName); err != nil {
+			klog.ErrorS(err, "Failed to clear rename marker on existing uplink", "interface", bridgedUplinkName)
 		}
 		return nil
 	}
@@ -159,18 +159,18 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 	if err != nil {
 		return fmt.Errorf("failed to add uplink port %s: err=%w", bridgedUplinkName, err)
 	}
-	if err := clearHostInterfaceRenameAliasFn(bridgedUplinkName); err != nil {
-		return fmt.Errorf("failed to clear rename marker on uplink %s: %w", bridgedUplinkName, err)
-	}
 	// Add newly created uplinkInterface to interface cache.
-	uplinkInterface := interfacestore.NewUplinkInterface(bridgedUplinkName)
 	uplinkOFPort, err := i.ovsBridgeClient.GetOFPort(bridgedUplinkName)
 	if err != nil {
 		return fmt.Errorf("failed to get uplink ofport %s: err=%w", bridgedUplinkName, err)
 	}
 	klog.InfoS("Allocated OpenFlow port for uplink interface", "port", bridgedUplinkName, "ofPort", uplinkOFPort)
+	uplinkInterface := interfacestore.NewUplinkInterface(bridgedUplinkName)
 	uplinkInterface.OVSPortConfig = &interfacestore.OVSPortConfig{uplinkPortUUID, uplinkOFPort} //nolint: govet
 	i.ifaceStore.AddInterface(uplinkInterface)
+	if err := clearHostInterfaceRenameMarkerFn(bridgedUplinkName); err != nil {
+		klog.ErrorS(err, "Failed to clear rename marker on uplink", "interface", bridgedUplinkName)
+	}
 	return nil
 }
 

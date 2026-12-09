@@ -233,15 +233,16 @@ func updatePhysicalInterfaces(client ovsconfig.OVSBridgeClient, desired *agentty
 	// does not yet exist, and calls SetPortTrunks when it does and AllowedVLANs is
 	// non-empty.
 	var toConnect []agenttypes.PhysicalInterfaceConfig
+	var toClearMarkers []string
+	var reconcileErrors []error
 	for _, pi := range bridgePhysInterfaces {
 		port, alreadyExists := existingPorts[pi.Name]
-		if !alreadyExists || len(pi.AllowedVLANs) > 0 {
+		if !alreadyExists {
 			toConnect = append(toConnect, pi)
 			continue
 		}
-		// Retry marker cleanup after an earlier reconciliation created the OVS
-		// uplink but failed to clear the Linux alias. Only an Antrea-managed
-		// uplink port proves that this kernel interface was attached as intended.
+		// Only an Antrea-managed uplink port proves that this kernel interface was
+		// attached as intended. Keep marker cleanup separate from connection work.
 		if port.IFType != "internal" &&
 			port.ExternalIDs[interfacestore.AntreaInterfaceTypeKey] == interfacestore.AntreaUplink {
 			marked, err := interfaceRenameMarkerFn(pi.Name)
@@ -250,33 +251,38 @@ func updatePhysicalInterfaces(client ovsconfig.OVSBridgeClient, desired *agentty
 					// The OVS port can outlive a hot-unplugged interface. It has no
 					// marker to clean up, so leave it alone and continue reconciling
 					// other interfaces.
-					continue
+				} else {
+					reconcileErrors = append(reconcileErrors,
+						fmt.Errorf("failed to get rename marker of existing uplink interface %s: %w", pi.Name, err))
 				}
-				return fmt.Errorf("failed to get alias of existing uplink interface %s: %w", pi.Name, err)
-			}
-			if marked {
-				toConnect = append(toConnect, pi)
+			} else if marked {
+				toClearMarkers = append(toClearMarkers, pi.Name)
 			}
 		}
+		if len(pi.AllowedVLANs) > 0 {
+			toConnect = append(toConnect, pi)
+		}
 	}
+	var connectErr error
 	if len(toConnect) > 0 {
 		if err := connectPhyInterfacesToOVSBridge(client, toConnect); err != nil {
-			return fmt.Errorf("failed to connect physical interfaces to secondary OVS bridge %s: %w",
+			connectErr = fmt.Errorf("failed to connect physical interfaces to secondary OVS bridge %s: %w",
 				desired.BridgeName, err)
-		}
-		klog.InfoS("Connected physical interfaces to secondary OVS bridge",
-			"bridge", desired.BridgeName, "interfaces", toConnect)
-		for _, pi := range toConnect {
-			port, existed := existingPorts[pi.Name]
-			if existed && port.IFType != "internal" &&
-				port.ExternalIDs[interfacestore.AntreaInterfaceTypeKey] == interfacestore.AntreaUplink {
-				if err := clearHostInterfaceRenameAliasFn(pi.Name); err != nil {
-					return fmt.Errorf("failed to clear rename marker on existing Antrea uplink %s: %w", pi.Name, err)
-				}
-			}
+		} else {
+			klog.InfoS("Connected physical interfaces to secondary OVS bridge",
+				"bridge", desired.BridgeName, "interfaces", toConnect)
 		}
 	}
-	return nil
+	if connectErr != nil {
+		reconcileErrors = append(reconcileErrors, connectErr)
+	}
+	for _, name := range toClearMarkers {
+		if err := clearHostInterfaceRenameMarkerFn(name); err != nil {
+			reconcileErrors = append(reconcileErrors,
+				fmt.Errorf("failed to clear rename marker on existing Antrea uplink %s: %w", name, err))
+		}
+	}
+	return errors.Join(reconcileErrors...)
 }
 
 // restoreStaleHostConnections restores Antrea-managed host-connection port pairs
@@ -361,7 +367,7 @@ func prepareBridgePhysicalInterfaces(
 				if candidateExists {
 					marked, err := interfaceRenameMarkerFn(bridgedName)
 					if err != nil {
-						return nil, fmt.Errorf("failed to get alias of candidate interface %s: %w", bridgedName, err)
+						return nil, fmt.Errorf("failed to get rename marker of candidate interface %s: %w", bridgedName, err)
 					}
 					if marked {
 						klog.InfoS("Recovering stale renamed host interface",
@@ -465,7 +471,7 @@ func connectPhyInterfacesToOVSBridge(ovsBridgeClient ovsconfig.OVSBridgeClient, 
 				if _, err := ovsBridgeClient.CreateTrunkPort(pi.Name, 0, pi.AllowedVLANs, externalIDs); err != nil {
 					return fmt.Errorf("failed to create OVS trunk port %s: %w", pi.Name, err)
 				}
-				if err := clearHostInterfaceRenameAliasFn(pi.Name); err != nil {
+				if err := clearHostInterfaceRenameMarkerFn(pi.Name); err != nil {
 					return fmt.Errorf("failed to clear rename marker on interface %s after creating OVS port: %w", pi.Name, err)
 				}
 				klog.InfoS("Physical interface added to secondary OVS bridge in trunk mode", "device", pi.Name, "vlanIDs", pi.AllowedVLANs)
@@ -483,7 +489,7 @@ func connectPhyInterfacesToOVSBridge(ovsBridgeClient ovsconfig.OVSBridgeClient, 
 			if _, err := ovsBridgeClient.CreateUplinkPort(pi.Name, 0, externalIDs); err != nil {
 				return fmt.Errorf("failed to create OVS uplink port %s: %w", pi.Name, err)
 			}
-			if err := clearHostInterfaceRenameAliasFn(pi.Name); err != nil {
+			if err := clearHostInterfaceRenameMarkerFn(pi.Name); err != nil {
 				return fmt.Errorf("failed to clear rename marker on interface %s after creating OVS port: %w", pi.Name, err)
 			}
 			klog.InfoS("Physical interface added to secondary OVS bridge", "device", pi.Name)

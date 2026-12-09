@@ -129,6 +129,7 @@ func TestConnectUplinkToOVSBridgeRetriesRenameMarkerCleanup(t *testing.T) {
 	bridge.EXPECT().CreateUplinkPort("eth0~", int32(0), map[string]string{
 		"antrea-type": interfacestore.AntreaUplink,
 	}).Return("uplink-uuid", nil)
+	bridge.EXPECT().GetOFPort("eth0~").Return(int32(5), nil)
 
 	origPrepare := prepareHostInterfaceConnectionFn
 	prepareCalls := 0
@@ -138,24 +139,87 @@ func TestConnectUplinkToOVSBridgeRetriesRenameMarkerCleanup(t *testing.T) {
 	}
 	t.Cleanup(func() { prepareHostInterfaceConnectionFn = origPrepare })
 
-	origClear := clearHostInterfaceRenameAliasFn
+	store := interfacestore.NewInterfaceStore()
+	origClear := clearHostInterfaceRenameMarkerFn
 	clearCalls := 0
-	clearHostInterfaceRenameAliasFn = func(name string) error {
+	clearHostInterfaceRenameMarkerFn = func(name string) error {
 		require.Equal(t, "eth0~", name)
+		_, exists := store.GetInterfaceByName(name)
+		require.True(t, exists, "uplink must be registered before marker cleanup")
 		clearCalls++
-		if clearCalls == 1 {
-			return errors.New("temporary marker cleanup failure")
-		}
-		return nil
+		return errors.New("temporary marker cleanup failure")
 	}
-	t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClear })
+	t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClear })
 
-	initializer := newAgentInitializer(bridge, interfacestore.NewInterfaceStore())
+	initializer := newAgentInitializer(bridge, store)
 	initializer.connectUplinkToBridge = true
 	initializer.nodeConfig = &config.NodeConfig{UplinkNetConfig: &config.AdapterNetConfig{Name: "eth0"}}
 
-	require.ErrorContains(t, initializer.ConnectUplinkToOVSBridge(), "temporary marker cleanup failure")
+	require.NoError(t, initializer.ConnectUplinkToOVSBridge())
+	uplinkInterface, exists := store.GetInterfaceByName("eth0~")
+	require.True(t, exists)
+	require.NotNil(t, uplinkInterface.OVSPortConfig)
+	require.Equal(t, int32(5), uplinkInterface.OVSPortConfig.OFPort)
+	// The second call takes the existing-uplink branch and retries cleanup
+	// without creating a duplicate OVS port or adding another store entry.
 	require.NoError(t, initializer.ConnectUplinkToOVSBridge())
 	assert.Equal(t, 2, prepareCalls)
 	assert.Equal(t, 2, clearCalls)
+}
+
+func TestConnectUplinkToOVSBridgePropagatesSetupErrors(t *testing.T) {
+	for _, test := range []struct {
+		name        string
+		setupBridge func(*ovsconfigtest.MockOVSBridgeClient)
+		wantErr     string
+	}{
+		{
+			name: "create uplink port",
+			setupBridge: func(bridge *ovsconfigtest.MockOVSBridgeClient) {
+				bridge.EXPECT().CreateUplinkPort("eth0~", int32(0), map[string]string{
+					"antrea-type": interfacestore.AntreaUplink,
+				}).Return("", errors.New("create failed"))
+			},
+			wantErr: "create failed",
+		},
+		{
+			name: "get uplink OFPort",
+			setupBridge: func(bridge *ovsconfigtest.MockOVSBridgeClient) {
+				bridge.EXPECT().CreateUplinkPort("eth0~", int32(0), map[string]string{
+					"antrea-type": interfacestore.AntreaUplink,
+				}).Return("uplink-uuid", nil)
+				bridge.EXPECT().GetOFPort("eth0~").Return(int32(0), errors.New("ofport unavailable"))
+			},
+			wantErr: "ofport unavailable",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			ctrl := mock.NewController(t)
+			bridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+			test.setupBridge(bridge)
+			store := interfacestore.NewInterfaceStore()
+			initializer := newAgentInitializer(bridge, store)
+			initializer.connectUplinkToBridge = true
+			initializer.nodeConfig = &config.NodeConfig{UplinkNetConfig: &config.AdapterNetConfig{Name: "eth0"}}
+
+			origPrepare := prepareHostInterfaceConnectionFn
+			prepareHostInterfaceConnectionFn = func(ovsconfig.OVSBridgeClient, string, int32, map[string]string, int) (string, bool, error) {
+				return "eth0~", false, nil
+			}
+			t.Cleanup(func() { prepareHostInterfaceConnectionFn = origPrepare })
+			clearCalls := 0
+			origClear := clearHostInterfaceRenameMarkerFn
+			clearHostInterfaceRenameMarkerFn = func(string) error {
+				clearCalls++
+				return nil
+			}
+			t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClear })
+
+			err := initializer.ConnectUplinkToOVSBridge()
+			require.ErrorContains(t, err, test.wantErr)
+			assert.Zero(t, clearCalls, "marker cleanup must not run before successful OVS setup")
+			_, exists := store.GetInterfaceByName("eth0~")
+			assert.False(t, exists)
+		})
+	}
 }

@@ -173,13 +173,13 @@ func TestConnectPhyInterfacesToOVSBridge(t *testing.T) {
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			origClearAlias := clearHostInterfaceRenameAliasFn
+			origClearMarker := clearHostInterfaceRenameMarkerFn
 			clearCount := 0
-			clearHostInterfaceRenameAliasFn = func(string) error {
+			clearHostInterfaceRenameMarkerFn = func(string) error {
 				clearCount++
 				return nil
 			}
-			t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClearAlias })
+			t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClearMarker })
 			ctrl := mock.NewController(t)
 			mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 
@@ -204,7 +204,13 @@ func TestConnectPhyInterfacesToOVSBridge(t *testing.T) {
 func TestUpdatePhysicalInterfacesRetriesRenameMarkerCleanup(t *testing.T) {
 	ctrl := mock.NewController(t)
 	bridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
-	mockInterfaceByName(t, []string{nonExistingInterface})
+	interfaceLookups := 0
+	origInterfaceByName := interfaceByNameFn
+	interfaceByNameFn = func(name string) (*net.Interface, error) {
+		interfaceLookups++
+		return &net.Interface{Name: name}, nil
+	}
+	t.Cleanup(func() { interfaceByNameFn = origInterfaceByName })
 	managedUplink := ovsconfig.OVSPortData{
 		UUID: "uplink-uuid", IFName: eth1, ExternalIDs: map[string]string{
 			interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink,
@@ -214,7 +220,6 @@ func TestUpdatePhysicalInterfacesRetriesRenameMarkerCleanup(t *testing.T) {
 		managedUplink,
 		{UUID: "other-port", IFName: eth2},
 	}, nil).Times(2)
-	bridge.EXPECT().GetOFPort(eth1).Return(int32(uplinkOFPort), nil).Times(2)
 	origMarkerFn := interfaceRenameMarkerFn
 	interfaceRenameMarkerFn = func(name string) (bool, error) {
 		if name == eth1 {
@@ -224,27 +229,103 @@ func TestUpdatePhysicalInterfacesRetriesRenameMarkerCleanup(t *testing.T) {
 	}
 	t.Cleanup(func() { interfaceRenameMarkerFn = origMarkerFn })
 
-	origClear := clearHostInterfaceRenameAliasFn
+	origClear := clearHostInterfaceRenameMarkerFn
 	markerPresent := true
 	clearCalls := 0
-	clearHostInterfaceRenameAliasFn = func(string) error {
+	clearHostInterfaceRenameMarkerFn = func(string) error {
 		clearCalls++
 		if clearCalls == 1 {
-			return errors.New("temporary alias cleanup failure")
+			return errors.New("temporary marker cleanup failure")
 		}
 		markerPresent = false
 		return nil
 	}
-	t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClear })
+	t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClear })
 
 	desired := &agenttypes.OVSBridgeConfig{BridgeName: brOld, PhysicalInterfaces: []agenttypes.PhysicalInterfaceConfig{{Name: eth1}, {Name: eth2}}}
 	err := updatePhysicalInterfaces(bridge, desired)
-	require.ErrorContains(t, err, "temporary alias cleanup failure")
+	require.ErrorContains(t, err, "temporary marker cleanup failure")
 	assert.True(t, markerPresent)
 
 	require.NoError(t, updatePhysicalInterfaces(bridge, desired))
 	assert.False(t, markerPresent)
 	assert.Equal(t, 2, clearCalls)
+	assert.Zero(t, interfaceLookups, "existing uplinks should not be sent through connection setup")
+}
+
+func TestUpdatePhysicalInterfacesCleansMarkedExistingTrunkAndUpdatesVLANs(t *testing.T) {
+	ctrl := mock.NewController(t)
+	bridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	markedUplink := ovsconfig.OVSPortData{
+		UUID: "uplink-uuid", IFName: eth1 + "~", IFType: "system",
+		ExternalIDs: map[string]string{interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink},
+	}
+	bridge.EXPECT().GetPortList().Return([]ovsconfig.OVSPortData{markedUplink}, nil)
+	bridge.EXPECT().GetOFPort(eth1+"~").Return(int32(uplinkOFPort), nil)
+	bridge.EXPECT().SetPortTrunks(eth1+"~", []string{"100"}).Return(nil)
+	mockInterfaceByName(t, []string{nonExistingInterface})
+
+	markerChecks, markerClears := 0, 0
+	origMarkerFn := interfaceRenameMarkerFn
+	interfaceRenameMarkerFn = func(name string) (bool, error) {
+		assert.Equal(t, eth1+"~", name)
+		markerChecks++
+		return true, nil
+	}
+	t.Cleanup(func() { interfaceRenameMarkerFn = origMarkerFn })
+	origClear := clearHostInterfaceRenameMarkerFn
+	clearHostInterfaceRenameMarkerFn = func(name string) error {
+		assert.Equal(t, eth1+"~", name)
+		markerClears++
+		return nil
+	}
+	t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClear })
+
+	err := updatePhysicalInterfaces(bridge, &agenttypes.OVSBridgeConfig{
+		BridgeName: brOld,
+		PhysicalInterfaces: []agenttypes.PhysicalInterfaceConfig{
+			{Name: eth1, AllowedVLANs: []string{"100"}},
+		},
+	})
+	require.NoError(t, err)
+	assert.Equal(t, 1, markerChecks)
+	assert.Equal(t, 1, markerClears)
+}
+
+func TestUpdatePhysicalInterfacesCleansExistingMarkerAfterOtherConnectionFails(t *testing.T) {
+	ctrl := mock.NewController(t)
+	bridge := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	bridge.EXPECT().GetPortList().Return([]ovsconfig.OVSPortData{{
+		UUID: "existing-uplink", IFName: eth1, IFType: "system",
+		ExternalIDs: map[string]string{interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink},
+	}}, nil)
+	bridge.EXPECT().GetOFPort(eth2).Return(int32(0), client.ErrNotFound)
+	connectionErr := errors.New("create failed")
+	bridge.EXPECT().CreateUplinkPort(eth2, int32(0), map[string]string{
+		interfacestore.AntreaInterfaceTypeKey: interfacestore.AntreaUplink,
+	}).Return("", connectionErr)
+	mockInterfaceByName(t, []string{nonExistingInterface})
+
+	markerCleanupErr := errors.New("marker cleanup failed")
+	markerClears := 0
+	origMarkerFn := interfaceRenameMarkerFn
+	interfaceRenameMarkerFn = func(name string) (bool, error) { return name == eth1, nil }
+	t.Cleanup(func() { interfaceRenameMarkerFn = origMarkerFn })
+	origClear := clearHostInterfaceRenameMarkerFn
+	clearHostInterfaceRenameMarkerFn = func(name string) error {
+		assert.Equal(t, eth1, name)
+		markerClears++
+		return markerCleanupErr
+	}
+	t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClear })
+
+	err := updatePhysicalInterfaces(bridge, &agenttypes.OVSBridgeConfig{
+		BridgeName:         brOld,
+		PhysicalInterfaces: []agenttypes.PhysicalInterfaceConfig{{Name: eth1}, {Name: eth2}},
+	})
+	require.ErrorIs(t, err, connectionErr)
+	require.ErrorIs(t, err, markerCleanupErr)
+	assert.Equal(t, 1, markerClears, "existing-uplink cleanup should run despite another connection failure")
 }
 
 func TestUpdatePhysicalInterfacesPropagatesUnexpectedMarkerLookupError(t *testing.T) {
@@ -294,9 +375,9 @@ func TestUpdatePhysicalInterfacesContinuesWhenExistingUplinkIsMissing(t *testing
 		return false, nil
 	}
 	t.Cleanup(func() { interfaceRenameMarkerFn = origMarkerFn })
-	origClear := clearHostInterfaceRenameAliasFn
-	clearHostInterfaceRenameAliasFn = func(string) error { return nil }
-	t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClear })
+	origClear := clearHostInterfaceRenameMarkerFn
+	clearHostInterfaceRenameMarkerFn = func(string) error { return nil }
+	t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClear })
 
 	err := updatePhysicalInterfaces(bridge, &agenttypes.OVSBridgeConfig{
 		BridgeName: brOld,
@@ -342,12 +423,12 @@ func TestUpdatePhysicalInterfacesDoesNotClearMarkerForUntrustedPorts(t *testing.
 			t.Cleanup(func() { interfaceRenameMarkerFn = origMarkerFn })
 
 			clearCalls := 0
-			origClear := clearHostInterfaceRenameAliasFn
-			clearHostInterfaceRenameAliasFn = func(string) error {
+			origClear := clearHostInterfaceRenameMarkerFn
+			clearHostInterfaceRenameMarkerFn = func(string) error {
 				clearCalls++
 				return nil
 			}
-			t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClear })
+			t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClear })
 
 			desired := &agenttypes.OVSBridgeConfig{
 				BridgeName: brOld,
@@ -949,7 +1030,7 @@ func TestReconcileBridge(t *testing.T) {
 			originalMissing: true,
 			candidateExists: true,
 			markerErr:       errors.New("permission denied"),
-			expectedErr:     "failed to get alias of candidate interface",
+			expectedErr:     "failed to get rename marker of candidate interface",
 			expectedCalls: func(old, new *ovsconfigtest.MockOVSBridgeClient) {
 				old.EXPECT().GetPortList().Return([]ovsconfig.OVSPortData{}, nil)
 			},
@@ -1216,9 +1297,9 @@ func TestReconcileBridge(t *testing.T) {
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			origClearAlias := clearHostInterfaceRenameAliasFn
-			clearHostInterfaceRenameAliasFn = func(string) error { return nil }
-			t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClearAlias })
+			origClearMarker := clearHostInterfaceRenameMarkerFn
+			clearHostInterfaceRenameMarkerFn = func(string) error { return nil }
+			t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClearMarker })
 			ctrl := mock.NewController(t)
 			oldMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 			newMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
@@ -1636,9 +1717,9 @@ func TestSyncBridgeCancelsDrainWhenDiscoveredBridgeBecomesDesired(t *testing.T) 
 }
 
 func TestSyncBridgeReconcilesDiscoveredManagedBridge(t *testing.T) {
-	origClearAlias := clearHostInterfaceRenameAliasFn
-	clearHostInterfaceRenameAliasFn = func(string) error { return nil }
-	t.Cleanup(func() { clearHostInterfaceRenameAliasFn = origClearAlias })
+	origClearMarker := clearHostInterfaceRenameMarkerFn
+	clearHostInterfaceRenameMarkerFn = func(string) error { return nil }
+	t.Cleanup(func() { clearHostInterfaceRenameMarkerFn = origClearMarker })
 	ctrl := mock.NewController(t)
 	oldMock := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 
