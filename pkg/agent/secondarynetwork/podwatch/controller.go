@@ -46,16 +46,18 @@ import (
 	"antrea.io/antrea/v2/pkg/agent/interfacestore"
 	"antrea.io/antrea/v2/pkg/agent/types"
 	crdv1b1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
+	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions/crd/v1beta1"
 	crdlisters "antrea.io/antrea/v2/pkg/client/listers/crd/v1beta1"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 	"antrea.io/antrea/v2/pkg/util/channel"
 )
 
 const (
-	controllerName = "SecondaryNetworkController"
-	minRetryDelay  = 2 * time.Second
-	maxRetryDelay  = 120 * time.Second
-	numWorkers     = 4
+	controllerName         = "SecondaryNetworkController"
+	minRetryDelay          = 2 * time.Second
+	maxRetryDelay          = 120 * time.Second
+	numWorkers             = 4
+	staleIPCleanupInterval = 5 * time.Minute
 	// Set resyncPeriod to 0 to disable resyncing.
 	resyncPeriod = 0 * time.Minute
 )
@@ -94,6 +96,7 @@ type PodController struct {
 	podInformer         cache.SharedIndexInformer
 	podLister           corelisters.PodLister
 	ipPoolLister        crdlisters.IPPoolLister
+	ipPoolListerSynced  cache.InformerSynced
 	podUpdateSubscriber channel.Subscriber
 	// bridgeMutex protects the OVS bridge lifecycle state, ovsBridgeClient, and
 	// interfaceConfigurator. VLAN interface configuration and interface deletion
@@ -119,7 +122,7 @@ func NewPodController(
 	podUpdateSubscriber channel.Subscriber,
 	primaryInterfaceStore interfacestore.InterfaceStore,
 	nodeConfig *config.NodeConfig,
-	ipPoolLister crdlisters.IPPoolLister,
+	ipPoolInformer crdinformers.IPPoolInformer,
 ) (*PodController, error) {
 	ifaceStore := interfacestore.NewInterfaceStore()
 	interfaceConfigurator, err := cniserver.NewSecondaryInterfaceConfigurator(ifaceStore)
@@ -127,6 +130,12 @@ func NewPodController(
 		return nil, fmt.Errorf("failed to create SecondaryInterfaceConfigurator: %v", err)
 	}
 	podLister := corelisters.NewPodLister(podInformer.GetIndexer())
+	var ipPoolLister crdlisters.IPPoolLister
+	var ipPoolListerSynced cache.InformerSynced
+	if ipPoolInformer != nil {
+		ipPoolLister = ipPoolInformer.Lister()
+		ipPoolListerSynced = ipPoolInformer.Informer().HasSynced
+	}
 	pc := PodController{
 		kubeClient:         kubeClient,
 		netAttachDefClient: netAttachDefClient,
@@ -139,6 +148,7 @@ func NewPodController(
 		podInformer:           podInformer,
 		podLister:             podLister,
 		ipPoolLister:          ipPoolLister,
+		ipPoolListerSynced:    ipPoolListerSynced,
 		podUpdateSubscriber:   podUpdateSubscriber,
 		interfaceStore:        ifaceStore,
 		primaryInterfaceStore: primaryInterfaceStore,
@@ -251,6 +261,9 @@ func (pc *PodController) handleAddUpdatePod(pod *corev1.Pod, podCNIInfo *podCNII
 
 	var netStatus []netdefv1.NetworkStatus
 	if len(networkList) > 0 {
+		if err := pc.cleanUpStaleIPAddressesForPod(pod.Namespace, pod.Name, podCNIInfo.containerID); err != nil {
+			return err
+		}
 		var err error
 		netStatus, err = pc.configurePodSecondaryNetwork(pod, networkList, podCNIInfo)
 		if err != nil {
@@ -688,7 +701,11 @@ func (pc *PodController) Run(stopCh <-chan struct{}) {
 		pc.queue.ShutDown()
 	}()
 	klog.InfoS("Starting ", "controller", controllerName)
-	if !cache.WaitForNamedCacheSync(controllerName, stopCh, pc.podInformer.HasSynced) {
+	cacheSyncs := []cache.InformerSynced{pc.podInformer.HasSynced}
+	if pc.ipPoolListerSynced != nil {
+		cacheSyncs = append(cacheSyncs, pc.ipPoolListerSynced)
+	}
+	if !cache.WaitForNamedCacheSync(controllerName, stopCh, cacheSyncs...) {
 		return
 	}
 
@@ -698,9 +715,23 @@ func (pc *PodController) Run(stopCh <-chan struct{}) {
 		return
 	}
 
-	go wait.NonSlidingUntil(pc.cleanUpStaleIPAddresses, 5*time.Minute, stopCh)
-
 	pc.reconcileSecondaryInterfaces()
+
+	// Clean up stale secondary IP allocations synchronously before starting workers, so
+	// that after a Node reboot (when OVSDB is lost and the interface store is empty)
+	// stale IPs from previous container IDs are released before workers allocate new IPs.
+	pc.cleanUpStaleIPAddresses()
+
+	go func() {
+		timer := time.NewTimer(staleIPCleanupInterval)
+		defer timer.Stop()
+		select {
+		case <-stopCh:
+			return
+		case <-timer.C:
+		}
+		wait.NonSlidingUntil(pc.cleanUpStaleIPAddresses, staleIPCleanupInterval, stopCh)
+	}()
 
 	for i := 0; i < numWorkers; i++ {
 		go wait.Until(pc.Worker, time.Second, stopCh)
@@ -731,29 +762,83 @@ func checkForPodSecondaryNetworkAttachment(pod *corev1.Pod) (string, bool) {
 // We run it periodically to cover the case where a Pod is recreated with
 // the same name on another Node and has any secondary IP as well.
 func (pc *PodController) cleanUpStaleIPAddresses() {
-	pools, _ := pc.ipPoolLister.List(labels.Everything())
+	if pc.ipPoolLister == nil {
+		return
+	}
+	pools, err := pc.ipPoolLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list IPPools for stale IP cleanup")
+		return
+	}
 	for _, ipPool := range pools {
 		for _, address := range ipPool.Status.IPAddresses {
 			if address.Owner.Pod == nil {
 				klog.InfoS("IPAM allocation found with no Pod owner", "IPPool", ipPool.Name)
 				continue
 			}
-			if _, err := pc.podLister.Pods(address.Owner.Pod.Namespace).Get(address.Owner.Pod.Name); err == nil {
-				if _, found := pc.interfaceStore.GetContainerInterface(address.Owner.Pod.ContainerID); !found {
-					stalePodOwner := address.Owner.Pod
-					// Only consider SecondaryNetwork interfaces
-					if stalePodOwner.IFName == "" {
-						continue
-					}
-					klog.V(2).InfoS("Releasing stale IPAM allocation", "Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "containerID", stalePodOwner.ContainerID, "interface", stalePodOwner.IFName)
-					if err := pc.ipamAllocator.SecondaryNetworkRelease(stalePodOwner); err != nil {
-						klog.ErrorS(err, "Error when releasing IPAM allocation",
-							"Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "interface", stalePodOwner.IFName)
-					}
+			podOwner := address.Owner.Pod
+			// Only consider SecondaryNetwork interfaces.
+			if podOwner.IFName == "" {
+				continue
+			}
+			pod, err := pc.podLister.Pods(podOwner.Namespace).Get(podOwner.Name)
+			if err != nil {
+				continue
+			}
+			if _, found := pc.interfaceStore.GetContainerInterface(podOwner.ContainerID); found {
+				continue
+			}
+			// Skip if this containerID matches the active container in cniCache and the
+			// Pod still requests secondary networks: its interface configuration may be
+			// in progress or pending retry.
+			if _, hasSecondaryNet := checkForPodSecondaryNetworkAttachment(pod); hasSecondaryNet {
+				podKey := podKeyGet(pod.Name, pod.Namespace)
+				if cniObj, ok := pc.cniCache.Load(podKey); ok && cniObj.(*podCNIInfo).containerID == podOwner.ContainerID {
+					continue
 				}
+			}
+			klog.V(2).InfoS("Releasing stale IPAM allocation", "Pod", klog.KRef(podOwner.Namespace, podOwner.Name), "containerID", podOwner.ContainerID, "interface", podOwner.IFName)
+			if err := pc.ipamAllocator.SecondaryNetworkRelease(podOwner); err != nil {
+				klog.ErrorS(err, "Error when releasing IPAM allocation",
+					"Pod", klog.KRef(podOwner.Namespace, podOwner.Name), "interface", podOwner.IFName)
 			}
 		}
 	}
+}
+
+// cleanUpStaleIPAddressesForPod releases stale secondary IPAM allocations in IPPools
+// for the given Pod belonging to previous container IDs (different from activeContainerID).
+// This covers both transient release failures during startup cleanup and Pods recreated
+// with the same name (e.g., StatefulSet Pods) before the next periodic cleanup runs.
+func (pc *PodController) cleanUpStaleIPAddressesForPod(podNamespace, podName, activeContainerID string) error {
+	if pc.ipPoolLister == nil {
+		return nil
+	}
+	pools, err := pc.ipPoolLister.List(labels.Everything())
+	if err != nil {
+		return fmt.Errorf("failed to list IPPools for Pod %s/%s: %w", podNamespace, podName, err)
+	}
+	var releaseErr error
+	for _, ipPool := range pools {
+		for _, address := range ipPool.Status.IPAddresses {
+			podOwner := address.Owner.Pod
+			if podOwner == nil || podOwner.IFName == "" {
+				continue
+			}
+			if podOwner.Namespace != podNamespace || podOwner.Name != podName || podOwner.ContainerID == activeContainerID {
+				continue
+			}
+			klog.V(2).InfoS("Releasing stale IPAM allocation for Pod before configuring new interfaces",
+				"Pod", klog.KRef(podOwner.Namespace, podOwner.Name), "staleContainerID", podOwner.ContainerID,
+				"activeContainerID", activeContainerID, "interface", podOwner.IFName)
+			if err := pc.ipamAllocator.SecondaryNetworkRelease(podOwner); err != nil {
+				klog.ErrorS(err, "Error when releasing stale IPAM allocation for Pod",
+					"Pod", klog.KRef(podOwner.Namespace, podOwner.Name), "containerID", podOwner.ContainerID, "interface", podOwner.IFName)
+				releaseErr = err
+			}
+		}
+	}
+	return releaseErr
 }
 
 func (pc *PodController) initializeCNICache() {

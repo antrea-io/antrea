@@ -37,7 +37,7 @@ import (
 	"antrea.io/antrea/v2/pkg/agent/secondarynetwork/podwatch"
 	agenttypes "antrea.io/antrea/v2/pkg/agent/types"
 	"antrea.io/antrea/v2/pkg/agent/util"
-	crdlisters "antrea.io/antrea/v2/pkg/client/listers/crd/v1beta1"
+	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions/crd/v1beta1"
 	agentconfig "antrea.io/antrea/v2/pkg/config/agent"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 	"antrea.io/antrea/v2/pkg/util/channel"
@@ -93,7 +93,7 @@ func NewController(
 	nodeConfig *config.NodeConfig,
 	secNetConfig *agentconfig.SecondaryNetworkConfig,
 	ovsdbClient client.Client,
-	ipPoolLister crdlisters.IPPoolLister,
+	ipPoolInformer crdinformers.IPPoolInformer,
 	ancUpdateSubscriber channel.Subscriber,
 ) (*Controller, error) {
 	c := &Controller{
@@ -119,7 +119,7 @@ func NewController(
 
 	podWatchController, err := podwatch.NewPodController(
 		k8sClient, netAttachDefClient, podInformer,
-		podUpdateSubscriber, primaryInterfaceStore, nodeConfig, ipPoolLister)
+		podUpdateSubscriber, primaryInterfaceStore, nodeConfig, ipPoolInformer)
 	if err != nil {
 		return nil, err
 	}
