@@ -301,6 +301,8 @@ type Client struct {
 	nodeNetworkPolicyIPSetsIPv6 sync.Map
 	// iptablesCache caches all existing iptables chains and rules for the features relying on it.
 	iptablesCache *iptablesCache
+	// iptablesMutex serializes syncs with direct iptables writes.
+	iptablesMutex sync.Mutex
 	// podCIDRNFTablesSetIPv4 caches all existing IPv4 Pod CIDRs stored in antreaNFTablesSetPeerPodCIDR.
 	podCIDRNFTablesSetIPv4 sync.Map
 	// podCIDRNFTablesSetIPv6 caches all existing IPv6 Pod CIDRs stored in antreaNFTablesSetPeerPodCIDR.
@@ -544,7 +546,7 @@ func (c *Client) Run(ctx context.Context) {
 
 // syncNetworkConfig is idempotent and can be safely called on every sync operation.
 func (c *Client) syncNetworkConfig(ctx context.Context) {
-	// Sync ipset before syncing iptables rules
+	// Sync the ipsets first. A rule pointing at a missing one makes iptables-restore roll its table back.
 	if err := c.syncIPSet(); err != nil {
 		klog.ErrorS(err, "Failed to sync ipset")
 		return
@@ -1071,9 +1073,65 @@ func (c *Client) removeUnexpectedAntreaJumpRule(protocol iptables.Protocol, jump
 	return nil
 }
 
+// cleanupOrphanNodeNetworkPolicyChains deletes the NodeNetworkPolicy chains which are in the datapath but
+// not in the caches any more, including chains left behind while the Agent was stopped.
+//
+// It also runs when the feature is disabled, to remove chains left behind when it was enabled.
+//
+// The chains are deleted with one iptables-restore per IP protocol, so a run clears as many as disabling the
+// feature leaves behind.
+// The caller must hold iptablesMutex.
+func (c *Client) cleanupOrphanNodeNetworkPolicyChains() {
+	chainsInDatapath, err := c.iptables.ListChains(c.getIPProtocol(), iptables.FilterTable)
+	if err != nil {
+		klog.ErrorS(err, "Failed to list the chains of the filter table")
+		return
+	}
+	for ipProtocol, chains := range chainsInDatapath {
+		cache := c.iptablesCache.ipv4[featureNodeNetworkPolicy]
+		if iptables.IsIPv6Protocol(ipProtocol) {
+			cache = c.iptablesCache.ipv6[featureNodeNetworkPolicy]
+		}
+		var orphanChains []string
+		for _, chain := range chains {
+			if !strings.HasPrefix(chain, config.NodeNetworkPolicyPrefix) {
+				continue
+			}
+			if _, exists := cache.Load(chain); exists {
+				continue
+			}
+			orphanChains = append(orphanChains, chain)
+		}
+		if len(orphanChains) == 0 {
+			continue
+		}
+		// An orphan chain keeps the rules it had, as syncIPTables does not touch the chains it does not know
+		// about, and a chain can only be deleted once it is empty. Every chain is flushed before any is
+		// deleted, so that a jump from one orphan to another does not stop the latter from being deleted.
+		iptablesData := bytes.NewBuffer(nil)
+		writeLine(iptablesData, "*filter")
+		for _, chain := range orphanChains {
+			writeLine(iptablesData, "-F", chain)
+		}
+		for _, chain := range orphanChains {
+			writeLine(iptablesData, "-X", chain)
+		}
+		writeLine(iptablesData, "COMMIT")
+		// A chain still referenced from outside the batch fails the whole restore; the next run retries it.
+		if err := c.iptables.Restore(iptablesData.String(), false, iptables.IsIPv6Protocol(ipProtocol)); err != nil {
+			klog.ErrorS(err, "Failed to delete orphan NodeNetworkPolicy chains, will retry", "chains", orphanChains)
+			continue
+		}
+		klog.InfoS("Deleted orphan NodeNetworkPolicy chains", "chains", orphanChains)
+	}
+}
+
 // syncIPTables ensure that the iptables infrastructure we use is set up.
 // It's idempotent and can safely be called on every startup.
 func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
+	c.iptablesMutex.Lock()
+	defer c.iptablesMutex.Unlock()
+
 	ipProtocol := c.getIPProtocol()
 	jumpRules := []jumpRule{
 		{iptables.RawTable, iptables.PreRoutingChain, antreaPreRoutingChain, "Antrea: jump to Antrea prerouting rules", false},
@@ -1204,6 +1262,7 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 		}
 	}
 
+	c.cleanupOrphanNodeNetworkPolicyChains()
 	return nil
 }
 
@@ -1870,9 +1929,8 @@ func (c *Client) updateControllerAPIServerHostNetworkFilterRules() {
 	// the Antrea Service Endpoint is resolved, so it flushes the Antrea chains without them, and the next
 	// periodic sync is up to SyncInterval later. Waiting for it would leave the Agent unable to open a
 	// connection to the Controller for that long whenever the default host network policy is to drop.
-	//
-	// This runs on the EndpointResolver's only worker, so it must not block: doing so would stop the
-	// queue from being drained, and no Endpoint change would be resolved for any listener.
+	// This runs on the EndpointResolver's only worker, so it must not wait for the initial sync,
+	// which retries indefinitely on failure.
 	select {
 	case <-c.iptablesInitialized:
 		if err := c.syncIPTables(false); err != nil {
@@ -2594,27 +2652,39 @@ func (c *Client) snatRuleSpec(snatIP net.IP, snatMark uint32) []string {
 }
 
 func (c *Client) AddSNATRule(snatIP net.IP, mark uint32) error {
+	c.iptablesMutex.Lock()
+	defer c.iptablesMutex.Unlock()
+
 	protocol := iptables.ProtocolIPv4
 	if snatIP.To4() == nil {
 		protocol = iptables.ProtocolIPv6
 	}
+	if err := c.iptables.InsertRule(protocol, iptables.NATTable, antreaPostRoutingChain, c.snatRuleSpec(snatIP, mark)); err != nil {
+		return err
+	}
 	c.markToSNATIP.Store(mark, snatIP)
-	return c.iptables.InsertRule(protocol, iptables.NATTable, antreaPostRoutingChain, c.snatRuleSpec(snatIP, mark))
+	return nil
 }
 
 func (c *Client) DeleteSNATRule(mark uint32) error {
+	c.iptablesMutex.Lock()
+	defer c.iptablesMutex.Unlock()
+
 	value, ok := c.markToSNATIP.Load(mark)
 	if !ok {
 		klog.InfoS("Didn't find SNAT rule with mark", "mark", fmt.Sprintf("%#x", mark))
 		return nil
 	}
-	c.markToSNATIP.Delete(mark)
 	snatIP := value.(net.IP)
 	protocol := iptables.ProtocolIPv4
 	if snatIP.To4() == nil {
 		protocol = iptables.ProtocolIPv6
 	}
-	return c.iptables.DeleteRule(protocol, iptables.NATTable, antreaPostRoutingChain, c.snatRuleSpec(snatIP, mark))
+	if err := c.iptables.DeleteRule(protocol, iptables.NATTable, antreaPostRoutingChain, c.snatRuleSpec(snatIP, mark)); err != nil {
+		return err
+	}
+	c.markToSNATIP.Delete(mark)
+	return nil
 }
 
 func (c *Client) AddEgressRoutes(tableID uint32, dev int, gateway net.IP, prefixLength int) error {
@@ -3233,7 +3303,14 @@ func (c *Client) DeleteNodeNetworkPolicyIPSet(ipsetName string, isIPv6 bool) err
 	return nil
 }
 
+// AddOrUpdateNodeNetworkPolicyIPTables writes the rules itself, as callers rely on them being enforced when
+// it returns. A rule dropping its reference to an ipset must be applied before that ipset is destroyed. The
+// caches are only updated once iptables has taken the rules, as nothing would remove a rejected one and
+// every later sync would send it again and fail with it.
 func (c *Client) AddOrUpdateNodeNetworkPolicyIPTables(iptablesChains []string, iptablesRules [][]string, isIPv6 bool) error {
+	c.iptablesMutex.Lock()
+	defer c.iptablesMutex.Unlock()
+
 	iptablesData := bytes.NewBuffer(nil)
 
 	writeLine(iptablesData, "*filter")
@@ -3262,6 +3339,9 @@ func (c *Client) AddOrUpdateNodeNetworkPolicyIPTables(iptablesChains []string, i
 }
 
 func (c *Client) DeleteNodeNetworkPolicyIPTables(iptablesChains []string, isIPv6 bool) error {
+	c.iptablesMutex.Lock()
+	defer c.iptablesMutex.Unlock()
+
 	ipProtocol := iptables.ProtocolIPv4
 	if isIPv6 {
 		ipProtocol = iptables.ProtocolIPv6
