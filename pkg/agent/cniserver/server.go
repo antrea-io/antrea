@@ -63,7 +63,8 @@ const (
 	// NetworkPolicies that apply to a Pod to be realized when processing CNI Add requests. If
 	// timeout occurs, an error is returned, the Pod network configuration is rolled back, and the
 	// runtime retries later. Like networkReadyTimeout, it is shorter than the runtime request
-	// timeout of kubelet, so that a clear message is returned to the runtime.
+	// timeout of kubelet, so that a clear message is returned to the runtime. On Windows, where
+	// CNI Add does not wait, it is how long a Pod waits before it is reported as stuck.
 	podPolicyRealizationTimeout = 30 * time.Second
 )
 
@@ -83,9 +84,9 @@ type PodPolicyRealizationWaiter interface {
 	WaitForPodPolicyRealization(ctx context.Context, podNamespace, podName string, podUID k8stypes.UID, containerID string) error
 	// CheckPodPolicyRealization is the non-blocking version of WaitForPodPolicyRealization. If
 	// the NetworkPolicies have not been realized, it returns an error describing what the Pod is
-	// waiting for, and calls onRealized once, from another goroutine, when they may have been
-	// realized.
-	CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) error
+	// waiting for, along with how long the Pod has been waiting, and calls onRealized once, from
+	// another goroutine, when they may have been realized.
+	CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) (time.Duration, error)
 	// ForgetPodPolicyWait stops tracking the Pod interface owned by the given container, for
 	// which WaitForPodPoliciesReceived has succeeded, when it is not going to be created.
 	ForgetPodPolicyWait(containerID string)
@@ -534,7 +535,10 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 				return errResp, nil
 			}
 		}
-		if err == nil {
+		// interceptAdd can fail with an error response and no error, e.g. if prevResult is
+		// missing. The deferred function must then run, so that the waiter forgets the
+		// interface. Its rollback does nothing then, as no interface has been connected.
+		if err == nil && resp.GetError() == nil {
 			success = true
 		}
 		return resp, err

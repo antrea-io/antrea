@@ -22,7 +22,6 @@ import (
 	"sync"
 	"time"
 
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
@@ -209,20 +208,21 @@ func (w *podPolicyWaiter) wait(ctx context.Context, iface *waitingInterface, cre
 
 // Check is the non-blocking version of Wait, for an interface that has been created. It returns nil
 // if the NetworkPolicies that apply to the Pod interface owned by containerID have been realized, or
-// an error describing what the Pod is waiting for otherwise. In the latter case, onRealized is called
-// once, from another goroutine, when they may have been realized, so that the caller can call Check
-// again. onRealized is not called if the interface is deleted first.
-func (w *podPolicyWaiter) Check(podNamespace, podName string, podUID types.UID, containerID string, onRealized func()) error {
+// an error describing what the Pod is waiting for otherwise, along with how long the Pod has been
+// waiting. In the latter case, onRealized is called once, from another goroutine, when they may have
+// been realized, so that the caller can call Check again. onRealized is not called if the interface
+// is deleted first.
+func (w *podPolicyWaiter) Check(podNamespace, podName string, podUID types.UID, containerID string, onRealized func()) (time.Duration, error) {
 	iface := w.register(podNamespace, podName, podUID, containerID, true)
 	if iface == nil {
-		return nil
+		return 0, nil
 	}
 	if err := w.check(iface, true); err != nil {
 		w.watch(iface, onRealized)
-		return err
+		return time.Since(iface.since), err
 	}
 	w.unregister(iface, true)
-	return nil
+	return 0, nil
 }
 
 // watch starts a goroutine which calls onRealized once the NetworkPolicies of the given interface
@@ -473,19 +473,13 @@ func (w *podPolicyWaiter) getPodPolicyRealization(ctx context.Context, iface *wa
 	}
 	// antrea-controller may not have received the deletion of a previous Pod with the same name
 	// yet, as is the case for a StatefulSet Pod that has just been recreated. Its NetworkPolicies
-	// are not necessarily the same as this Pod's, as the labels can differ.
-	if podUID != "" && required.UID != podUID && !isMirrorPodOf(required, podUID) {
+	// are not necessarily the same as this Pod's, as the labels can differ. The container runtime
+	// reports the UID of a static Pod, which kubelet derives from its manifest, while
+	// antrea-controller computes the requirement for its mirror Pod, which has another UID.
+	if podUID != "" && required.UID != podUID && required.StaticPodUID != podUID {
 		return nil, errPodNotProcessed
 	}
 	return required, nil
-}
-
-// isMirrorPodOf returns whether the Pod that the given requirement was computed for is the mirror Pod
-// of the static Pod with the given UID. The container runtime reports the UID of a static Pod, which
-// kubelet derives from its manifest, while antrea-controller only knows its mirror Pod.
-func isMirrorPodOf(required *v1beta2.PodPolicyRealization, staticPodUID types.UID) bool {
-	mirrorOf, ok := required.Annotations[corev1.MirrorPodAnnotationKey]
-	return ok && types.UID(mirrorOf) == staticPodUID
 }
 
 // check returns nil if the NetworkPolicies that apply to the given Pod interface have been realized,

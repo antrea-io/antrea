@@ -442,7 +442,10 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 		realizationErr error
 		// configErr is the error of the configuration of the Pod's interface.
 		configErr error
-		expPodUID k8stypes.UID
+		// noPrevResult indicates that the request has no prevResult, which is invalid in
+		// chaining mode.
+		noPrevResult bool
+		expPodUID    k8stypes.UID
 	}{
 		{
 			name:      "NetworkPolicies realized",
@@ -486,6 +489,15 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 			realizationErr: notRealizedErr,
 			expPodUID:      podUIDFromRuntime,
 		},
+		{
+			// The request fails before the interface is connected: the waiter must
+			// forget it.
+			name:         "chaining without prevResult",
+			isChaining:   true,
+			podUIDArg:    podUIDFromRuntime,
+			noPrevResult: true,
+			expPodUID:    podUIDFromRuntime,
+		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			defer mockGetNSPath(nil)()
@@ -505,7 +517,7 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 				ObjectMeta: metav1.ObjectMeta{Name: testPodNameA, Namespace: testPodNamespace, UID: podUIDFromLister},
 			})
 			testIfaceConfigurator := newTestInterfaceConfigurator()
-			requestMsg, hostInterfaceName := createCNIRequestAndInterfaceName(t, testPodNameA, "", ipamResult, ipamType, true)
+			requestMsg, hostInterfaceName := createCNIRequestAndInterfaceName(t, testPodNameA, "", ipamResult, ipamType, !tc.noPrevResult)
 			if tc.podUIDArg != "" {
 				requestMsg.CniArgs.Args += ";K8S_POD_UID=" + string(tc.podUIDArg)
 			}
@@ -513,7 +525,7 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 			cniserver.podConfigurator.ifConfigurator = testIfaceConfigurator
 
 			ovsPortID := generateUUID()
-			if tc.receivedErr == nil {
+			if tc.receivedErr == nil && !tc.noPrevResult {
 				mockOVSBridgeClient.EXPECT().CreatePort(hostInterfaceName, gomock.Any(), gomock.Any()).Return(ovsPortID, nil).Times(1)
 				mockOVSBridgeClient.EXPECT().GetOFPort(hostInterfaceName).Return(int32(100), nil).Times(1)
 				mockOFClient.EXPECT().InstallPodFlows(hostInterfaceName, gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
@@ -558,7 +570,7 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 				// The waiter forgets the interface by itself when the wait fails.
 				expCalls = []podPolicyWaitCall{waitCall(waitForPoliciesReceived)}
 				waitErr = tc.receivedErr
-			case tc.configErr != nil:
+			case tc.configErr != nil || tc.noPrevResult:
 				expCalls = []podPolicyWaitCall{waitCall(waitForPoliciesReceived), forgetCall}
 			case tc.realizationErr != nil:
 				expCalls = []podPolicyWaitCall{waitCall(waitForPoliciesReceived), waitCall(waitForRealization), forgetCall}
@@ -583,6 +595,12 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 				return
 			}
 			assert.Empty(t, gotEvent)
+			if tc.noPrevResult {
+				require.NotNil(t, resp.Error)
+				assert.Equal(t, cnipb.ErrorCode_UNSUPPORTED_FIELD, resp.Error.Code)
+				assert.False(t, exists)
+				return
+			}
 			if tc.configErr != nil {
 				require.NotNil(t, resp.Error)
 				assert.Equal(t, cnipb.ErrorCode_CONFIG_INTERFACE_FAILURE, resp.Error.Code)

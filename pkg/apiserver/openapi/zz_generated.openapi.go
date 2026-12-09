@@ -2428,7 +2428,7 @@ func schema_pkg_apis_controlplane_v1beta2_PodPolicyRealization(ref common.Refere
 	return common.OpenAPIDefinition{
 		Schema: spec.Schema{
 			SchemaProps: spec.SchemaProps{
-				Description: "PodPolicyRealization tells an antrea-agent which NetworkPolicies must be realized for a Pod before the Pod's network is set up, so that the Pod cannot bypass them while it starts. It only covers policies that select the Pod through their appliedTo. Policies that reference the Pod as a rule peer are not included, as their members are computed from the Pod IPs, which are not known until the Pod's network has been set up. The UID in its metadata is the UID of the Pod, which lets the agent tell the Pod apart from a previous Pod with the same name. For a mirror Pod, its annotations include the kubernetes.io/config.mirror annotation of the Pod, which holds the UID of the static Pod that kubelet and the container runtime know the Pod by.",
+				Description: "PodPolicyRealization tells an antrea-agent which NetworkPolicies must be realized for a Pod before the Pod's network is set up, so that the Pod cannot bypass them while it starts. It only covers policies that select the Pod through their appliedTo. Policies that reference the Pod as a rule peer are not included, as their members are computed from the Pod IPs, which are not known until the Pod's network has been set up. The UID in its metadata is the UID of the Pod, which lets the agent tell the Pod apart from a previous Pod with the same name.",
 				Type:        []string{"object"},
 				Properties: map[string]spec.Schema{
 					"kind": {
@@ -2478,6 +2478,13 @@ func schema_pkg_apis_controlplane_v1beta2_PodPolicyRealization(ref common.Refere
 									},
 								},
 							},
+						},
+					},
+					"staticPodUID": {
+						SchemaProps: spec.SchemaProps{
+							Description: "StaticPodUID is the UID that kubelet and the container runtime know the Pod by. It is only set for a mirror Pod, i.e. the Pod that the API server has for a static Pod, whose UID differs.",
+							Type:        []string{"string"},
+							Format:      "",
 						},
 					},
 				},

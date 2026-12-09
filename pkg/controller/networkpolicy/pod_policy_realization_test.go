@@ -222,6 +222,7 @@ func TestGetPodPolicyRealizationWithK8sNetworkPolicy(t *testing.T) {
 		realization, processed := c.GetPodPolicyRealization("nsA", "podA")
 		require.True(t, processed)
 		assert.Equal(t, metav1.ObjectMeta{Namespace: "nsA", Name: "podA", UID: selectedPod.UID}, realization.ObjectMeta)
+		assert.Empty(t, realization.StaticPodUID)
 
 		// A Pod that no policy selects is processed with an empty result. That result is
 		// authoritative: it is what lets the agent enable the Pod's network immediately.
@@ -233,7 +234,8 @@ func TestGetPodPolicyRealizationWithK8sNetworkPolicy(t *testing.T) {
 		// container runtime reports to the agent.
 		realization, processed = c.GetPodPolicyRealization("nsA", "podB")
 		require.True(t, processed)
-		assert.Equal(t, map[string]string{corev1.MirrorPodAnnotationKey: "uidStaticPodB"}, realization.Annotations)
+		assert.Equal(t, types.UID("uidStaticPodB"), realization.StaticPodUID)
+		assert.Equal(t, metav1.ObjectMeta{Namespace: "nsA", Name: "podB", UID: otherPod.UID}, realization.ObjectMeta)
 
 		// A hostNetwork Pod can never be an AppliedToGroup member, so it must be reported as
 		// processed with nothing to wait for, not as unprocessed.

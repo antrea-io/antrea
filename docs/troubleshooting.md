@@ -285,9 +285,9 @@ regardless. See
 [Policy enforcement during the Pod lifecycle](antrea-network-policy.md#policy-enforcement-during-the-pod-lifecycle).
 
 A Pod waiting for its NetworkPolicies stays in the `ContainerCreating` state on
-Linux Nodes, and has no network connectivity on Windows Nodes. `antrea-agent`
-records `NetworkPolicyNotRealized` events for the Pod, which say what the Pod is
-waiting for:
+Linux Nodes, and has no network connectivity on Windows Nodes. Once the Pod has
+waited for 30 seconds, `antrea-agent` records `NetworkPolicyNotRealized` events
+for the Pod, which say what the Pod is waiting for:
 
 ```bash
 kubectl get events -n <Pod Namespace> --field-selector involvedObject.name=<Pod name>,reason=NetworkPolicyNotRealized

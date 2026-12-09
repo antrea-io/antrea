@@ -1646,6 +1646,7 @@ func autoConvert_v1beta2_PodPolicyRealization_To_controlplane_PodPolicyRealizati
 	out.ObjectMeta = in.ObjectMeta
 	out.AppliedToGroups = *(*[]string)(unsafe.Pointer(&in.AppliedToGroups))
 	out.NetworkPolicies = *(*[]controlplane.PolicyRealizationRef)(unsafe.Pointer(&in.NetworkPolicies))
+	out.StaticPodUID = types.UID(in.StaticPodUID)
 	return nil
 }
 
@@ -1658,6 +1659,7 @@ func autoConvert_controlplane_PodPolicyRealization_To_v1beta2_PodPolicyRealizati
 	out.ObjectMeta = in.ObjectMeta
 	out.AppliedToGroups = *(*[]string)(unsafe.Pointer(&in.AppliedToGroups))
 	out.NetworkPolicies = *(*[]PolicyRealizationRef)(unsafe.Pointer(&in.NetworkPolicies))
+	out.StaticPodUID = types.UID(in.StaticPodUID)
 	return nil
 }
 

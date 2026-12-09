@@ -25,7 +25,6 @@ import (
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
-	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	v1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -688,7 +687,7 @@ func TestWaitForPodPolicyRealization(t *testing.T) {
 			podUID:            "uidStaticPodA",
 			controllerResponse: func() (*v1beta2.PodPolicyRealization, error) {
 				ppr := newTestPodPolicyRealization("uidMirrorPodA", nil)
-				ppr.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "uidStaticPodA"}
+				ppr.StaticPodUID = "uidStaticPodA"
 				return ppr, nil
 			},
 		},
@@ -698,7 +697,7 @@ func TestWaitForPodPolicyRealization(t *testing.T) {
 			podUID:            "uidStaticPodA",
 			controllerResponse: func() (*v1beta2.PodPolicyRealization, error) {
 				ppr := newTestPodPolicyRealization("uidMirrorPodA", nil)
-				ppr.Annotations = map[string]string{corev1.MirrorPodAnnotationKey: "uidPreviousStaticPodA"}
+				ppr.StaticPodUID = "uidPreviousStaticPodA"
 				return ppr, nil
 			},
 			expectedErr: "antrea-controller has not processed the Pod yet",
@@ -868,13 +867,19 @@ func TestCheckPodPolicyRealization(t *testing.T) {
 
 		var notified atomic.Int32
 		onRealized := func() { notified.Add(1) }
-		check := func() error {
+		check := func() (time.Duration, error) {
 			return tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, onRealized)
 		}
 
 		// The rule cannot be realized until the AddressGroup it references is received.
-		require.ErrorContains(t, check(), "waiting for rule")
-		require.ErrorContains(t, check(), "waiting for rule")
+		waited, err := check()
+		require.ErrorContains(t, err, "waiting for rule")
+		assert.Equal(t, time.Duration(0), waited)
+		// The check reports how long the Pod has been waiting since the first check.
+		time.Sleep(5 * time.Second)
+		waited, err = check()
+		require.ErrorContains(t, err, "waiting for rule")
+		assert.Equal(t, 5*time.Second, waited)
 		synctest.Wait()
 		assert.Equal(t, int32(0), notified.Load())
 
@@ -882,10 +887,13 @@ func TestCheckPodPolicyRealization(t *testing.T) {
 		synctest.Wait()
 		// The caller is notified once, even though it checked twice.
 		assert.Equal(t, int32(1), notified.Load())
-		require.NoError(t, check())
+		waited, err = check()
+		require.NoError(t, err)
+		assert.Equal(t, time.Duration(0), waited)
 		assert.False(t, tc.isWaiting(testContainerID))
 		// The NetworkPolicies are not checked again for the interface.
-		require.NoError(t, check())
+		_, err = check()
+		require.NoError(t, err)
 	})
 }
 
@@ -924,7 +932,7 @@ func TestCheckPodPolicyRealizationPodUIDChange(t *testing.T) {
 		required, fetchErr := getRequired(iface)
 		assert.Nil(t, required)
 		assert.ErrorIs(t, fetchErr, errPodNotProcessed)
-		err := tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, func() {})
+		_, err := tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, func() {})
 		require.ErrorContains(t, err, "waiting for antrea-controller to report the NetworkPolicies of the Pod")
 
 		// antrea-controller processes the new Pod.
@@ -934,7 +942,8 @@ func TestCheckPodPolicyRealizationPodUIDChange(t *testing.T) {
 		required, _ = getRequired(iface)
 		require.NotNil(t, required)
 		assert.Equal(t, testPodUID, required.UID)
-		require.NoError(t, tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, func() {}))
+		_, err = tc.controller.CheckPodPolicyRealization(testPodNamespace, testPodName, testPodUID, testContainerID, func() {})
+		require.NoError(t, err)
 	})
 }
 

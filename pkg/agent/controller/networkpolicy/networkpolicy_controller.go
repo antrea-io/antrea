@@ -909,11 +909,11 @@ func (c *Controller) WaitForPodPolicyRealization(ctx context.Context, podNamespa
 
 // CheckPodPolicyRealization is the non-blocking version of WaitForPodPolicyRealization. If the
 // NetworkPolicies of the Pod interface have not been realized, it returns an error describing what
-// the Pod is waiting for, and calls onRealized once, from another goroutine, when they may have been
-// realized.
-func (c *Controller) CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) error {
+// the Pod is waiting for, along with how long the Pod has been waiting, and calls onRealized once,
+// from another goroutine, when they may have been realized.
+func (c *Controller) CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) (time.Duration, error) {
 	if c.podPolicyWaiter == nil {
-		return nil
+		return 0, nil
 	}
 	return c.podPolicyWaiter.Check(podNamespace, podName, podUID, containerID, onRealized)
 }

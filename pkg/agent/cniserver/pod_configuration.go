@@ -742,13 +742,24 @@ func (pc *podConfigurator) updateUnreadyPod(ovsPort string) error {
 	// the other Pods: the port is processed again once they may have been realized, and the
 	// state of the wait is kept in between.
 	if ifConfig.NetworkPending && pc.podPolicyWaiter != nil {
-		err := pc.podPolicyWaiter.CheckPodPolicyRealization(ifConfig.PodNamespace, ifConfig.PodName,
+		waited, err := pc.podPolicyWaiter.CheckPodPolicyRealization(ifConfig.PodNamespace, ifConfig.PodName,
 			pc.getPodUID(ifConfig.PodNamespace, ifConfig.PodName), ifConfig.ContainerID, func() {
 				pc.unreadyPortQueue.Add(ovsPort)
 			})
 		if err != nil {
+			// The first check for a new Pod normally fails, as it only starts fetching and
+			// realizing the NetworkPolicies of the Pod. As on Linux, where CNI ADD waits for
+			// podPolicyRealizationTimeout, the Pod is only reported as stuck after that. Until
+			// then, the port is processed again when the NetworkPolicies may have been realized,
+			// or when the timeout expires, whichever comes first.
+			if waited < podPolicyRealizationTimeout {
+				klog.V(2).InfoS("NetworkPolicies of the Pod are not realized yet", "Pod", klog.KRef(ifConfig.PodNamespace, ifConfig.PodName),
+					"port", ovsPort, "reason", err)
+				pc.unreadyPortQueue.AddAfter(ovsPort, podPolicyRealizationTimeout-waited)
+				return nil
+			}
 			pc.recordPodPolicyNotRealizedEvent(ifConfig.PodNamespace, ifConfig.PodName, err)
-			return fmt.Errorf("NetworkPolicies of the Pod are not realized: %w", err)
+			return fmt.Errorf("NetworkPolicies of the Pod are not realized after %v: %w", waited.Truncate(time.Second), err)
 		}
 	}
 

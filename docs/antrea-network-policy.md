@@ -1967,10 +1967,11 @@ user:
   set up yet if the Pod was waiting for `antrea-controller`. kubelet reports the
   error in a `FailedCreatePodSandBox` event of the Pod and retries creating the
   Pod sandbox.
-- On all Nodes, `antrea-agent` records a `NetworkPolicyNotRealized` Warning
-  event for the Pod, which says what the Pod is waiting for, e.g. `waiting for
-  antrea-controller to report the NetworkPolicies of the Pod` or `waiting for
-  rule <rule> of NetworkPolicy <policy> to be realized`.
+- On all Nodes, once the Pod has waited for 30 seconds, `antrea-agent` records
+  a `NetworkPolicyNotRealized` Warning event for the Pod, which says what the
+  Pod is waiting for, e.g. `waiting for antrea-controller to report the
+  NetworkPolicies of the Pod` or `waiting for rule <rule> of NetworkPolicy
+  <policy> to be realized`.
 
 Remediation is then left to the user, for example restoring the connectivity
 between `antrea-agent` and `antrea-controller`, or deleting the NetworkPolicy
@@ -2036,8 +2037,12 @@ as it does for all other NetworkPolicy state. On Windows Nodes, a Pod whose
 network was not enabled yet when `antrea-agent` stopped still waits for its
 NetworkPolicies to be realized after the restart. When `antrea-controller`
 restarts, it does not report the NetworkPolicies of any Pod until it has
-processed all the NetworkPolicies that exist when it starts, so new Pods may
-wait longer than usual while it does.
+processed all the K8s NetworkPolicies and Antrea-native policies that exist when
+it starts, so new Pods may wait longer than usual while it does. This is not
+guaranteed for the policies of the `AdminNetworkPolicy` and
+`ClusterNetworkPolicy` features: if `antrea-controller` receives them after the
+other policies, it may report the NetworkPolicies of a new Pod without them in
+the meantime.
 
 ## Notes and constraints
 

@@ -2218,6 +2218,11 @@ func (m *PodPolicyRealization) MarshalToSizedBuffer(dAtA []byte) (int, error) {
 	_ = i
 	var l int
 	_ = l
+	i -= len(m.StaticPodUID)
+	copy(dAtA[i:], m.StaticPodUID)
+	i = encodeVarintGenerated(dAtA, i, uint64(len(m.StaticPodUID)))
+	i--
+	dAtA[i] = 0x22
 	if len(m.NetworkPolicies) > 0 {
 		for iNdEx := len(m.NetworkPolicies) - 1; iNdEx >= 0; iNdEx-- {
 			{
@@ -3526,6 +3531,8 @@ func (m *PodPolicyRealization) Size() (n int) {
 			n += 1 + l + sovGenerated(uint64(l))
 		}
 	}
+	l = len(m.StaticPodUID)
+	n += 1 + l + sovGenerated(uint64(l))
 	return n
 }
 
@@ -4377,6 +4384,7 @@ func (this *PodPolicyRealization) String() string {
 		`ObjectMeta:` + strings.Replace(strings.Replace(fmt.Sprintf("%v", this.ObjectMeta), "ObjectMeta", "v1.ObjectMeta", 1), `&`, ``, 1) + `,`,
 		`AppliedToGroups:` + fmt.Sprintf("%v", this.AppliedToGroups) + `,`,
 		`NetworkPolicies:` + repeatedStringForNetworkPolicies + `,`,
+		`StaticPodUID:` + fmt.Sprintf("%v", this.StaticPodUID) + `,`,
 		`}`,
 	}, "")
 	return s
@@ -10567,6 +10575,38 @@ func (m *PodPolicyRealization) Unmarshal(dAtA []byte) error {
 			if err := m.NetworkPolicies[len(m.NetworkPolicies)-1].Unmarshal(dAtA[iNdEx:postIndex]); err != nil {
 				return err
 			}
+			iNdEx = postIndex
+		case 4:
+			if wireType != 2 {
+				return fmt.Errorf("proto: wrong wireType = %d for field StaticPodUID", wireType)
+			}
+			var stringLen uint64
+			for shift := uint(0); ; shift += 7 {
+				if shift >= 64 {
+					return ErrIntOverflowGenerated
+				}
+				if iNdEx >= l {
+					return io.ErrUnexpectedEOF
+				}
+				b := dAtA[iNdEx]
+				iNdEx++
+				stringLen |= uint64(b&0x7F) << shift
+				if b < 0x80 {
+					break
+				}
+			}
+			intStringLen := int(stringLen)
+			if intStringLen < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			postIndex := iNdEx + intStringLen
+			if postIndex < 0 {
+				return ErrInvalidLengthGenerated
+			}
+			if postIndex > l {
+				return io.ErrUnexpectedEOF
+			}
+			m.StaticPodUID = k8s_io_apimachinery_pkg_types.UID(dAtA[iNdEx:postIndex])
 			iNdEx = postIndex
 		default:
 			iNdEx = preIndex

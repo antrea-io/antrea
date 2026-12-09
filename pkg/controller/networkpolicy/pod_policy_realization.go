@@ -71,15 +71,13 @@ func (n *NetworkPolicyController) GetPodPolicyRealization(namespace, name string
 	// this Pod", and would let the agent enable the Pod's network before its policies are known.
 	podScheduled := false
 	var podUID types.UID
-	var annotations map[string]string
+	var staticPodUID types.UID
 	excludePod := func(pod *v1.Pod) bool {
 		podUID = pod.UID
 		podScheduled = isPodScheduled(pod)
 		// kubelet and the container runtime know a static Pod by its own UID, not by the UID
 		// of its mirror Pod, which the API server assigns. The agent may only have the former.
-		if staticPodUID, ok := pod.Annotations[v1.MirrorPodAnnotationKey]; ok {
-			annotations = map[string]string{v1.MirrorPodAnnotationKey: staticPodUID}
-		}
+		staticPodUID = types.UID(pod.Annotations[v1.MirrorPodAnnotationKey])
 		return AppliedToGroupExcludedPodFilter(pod)
 	}
 	groups, exists := n.groupingInterface.GetGroupsForPod(namespace, name, excludePod)
@@ -136,13 +134,13 @@ func (n *NetworkPolicyController) GetPodPolicyRealization(namespace, name string
 	}
 	return &controlplane.PodPolicyRealization{
 		ObjectMeta: metav1.ObjectMeta{
-			Namespace:   namespace,
-			Name:        name,
-			UID:         podUID,
-			Annotations: annotations,
+			Namespace: namespace,
+			Name:      name,
+			UID:       podUID,
 		},
 		AppliedToGroups: sets.List(appliedToGroups),
 		NetworkPolicies: policies,
+		StaticPodUID:    staticPodUID,
 	}, true
 }
 

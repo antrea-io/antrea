@@ -180,6 +180,9 @@ type podPolicyWaitCall struct {
 type fakePodPolicyWaiter struct {
 	errs  map[string]error
 	calls []podPolicyWaitCall
+	// waited is what CheckPodPolicyRealization returns, with its error, as the time the Pod has
+	// been waiting.
+	waited time.Duration
 	// onRealized is the function passed to the last call to CheckPodPolicyRealization.
 	onRealized func()
 }
@@ -206,10 +209,13 @@ func (w *fakePodPolicyWaiter) WaitForPodPolicyRealization(ctx context.Context, p
 	return w.errs[waitForRealization]
 }
 
-func (w *fakePodPolicyWaiter) CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) error {
+func (w *fakePodPolicyWaiter) CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) (time.Duration, error) {
 	w.onRealized = onRealized
 	w.record(context.Background(), checkRealization, podNamespace, podName, podUID, containerID)
-	return w.errs[checkRealization]
+	if err := w.errs[checkRealization]; err != nil {
+		return w.waited, err
+	}
+	return 0, nil
 }
 
 func (w *fakePodPolicyWaiter) ForgetPodPolicyWait(containerID string) {
@@ -294,9 +300,12 @@ func TestUpdateUnreadyPod(t *testing.T) {
 		ofPortAssigned   bool
 		podIfaceIsCached bool
 		// networkPending indicates that the network of the Pod has not been enabled yet.
-		networkPending     bool
-		noPodPolicyWaiter  bool
-		checkErr           error
+		networkPending    bool
+		noPodPolicyWaiter bool
+		checkErr          error
+		// waited is how long the Pod has been waiting for its NetworkPolicies when checkErr is
+		// returned.
+		waited             time.Duration
 		expCheck           bool
 		installFlow        bool
 		installOpenFlowErr error
@@ -308,6 +317,8 @@ func TestUpdateUnreadyPod(t *testing.T) {
 		expNotify           bool
 		expEvent            string
 		expPolicyEvent      string
+		// expRequeueAfter is when the port is expected to be processed again, if it is.
+		expRequeueAfter time.Duration
 	}{
 		{
 			name:             "updated Port is not in interface store",
@@ -332,14 +343,27 @@ func TestUpdateUnreadyPod(t *testing.T) {
 			expErr:             "failed to add Openflow entries for OVS port test: failure to install flow",
 			expEvent:           "Warning NetworkNotReady Pod network forwarding rules not installed",
 		}, {
-			name:             "NetworkPolicies of the Pod not realized",
+			// The Pod is not reported as stuck before it has waited for
+			// podPolicyRealizationTimeout, which is the normal case on the first checks.
+			name:             "NetworkPolicies of the Pod not realized yet",
 			podIfaceIsCached: true,
 			ofPortAssigned:   true,
 			networkPending:   true,
 			checkErr:         podPolicyNotRealizedErr,
+			waited:           10 * time.Second,
 			expCheck:         true,
 			installFlow:      false,
-			expErr:           "NetworkPolicies of the Pod are not realized: " + podPolicyNotRealizedErr.Error(),
+			expRequeueAfter:  20 * time.Second,
+		}, {
+			name:             "NetworkPolicies of the Pod not realized after the timeout",
+			podIfaceIsCached: true,
+			ofPortAssigned:   true,
+			networkPending:   true,
+			checkErr:         podPolicyNotRealizedErr,
+			waited:           podPolicyRealizationTimeout + 500*time.Millisecond,
+			expCheck:         true,
+			installFlow:      false,
+			expErr:           "NetworkPolicies of the Pod are not realized after 30s: " + podPolicyNotRealizedErr.Error(),
 			expPolicyEvent:   "Warning NetworkPolicyNotRealized Pod network not enabled because the NetworkPolicies of the Pod are not realized: " + podPolicyNotRealizedErr.Error(),
 		}, {
 			name:                "succeeded",
@@ -394,7 +418,7 @@ func TestUpdateUnreadyPod(t *testing.T) {
 				fakeOFClient := testClients.ofClient
 				ovsBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(controller)
 				configurator.ovsBridgeClient = ovsBridgeClient
-				podPolicyWaiter := &fakePodPolicyWaiter{errs: map[string]error{checkRealization: tc.checkErr}}
+				podPolicyWaiter := &fakePodPolicyWaiter{errs: map[string]error{checkRealization: tc.checkErr}, waited: tc.waited}
 				if !tc.noPodPolicyWaiter {
 					configurator.podPolicyWaiter = podPolicyWaiter
 				}
@@ -443,6 +467,18 @@ func TestUpdateUnreadyPod(t *testing.T) {
 				} else {
 					require.EqualError(t, err, tc.expErr)
 				}
+				if tc.expRequeueAfter > 0 {
+					// The port is processed again when the timeout expires, so that the Pod is
+					// reported as stuck if its NetworkPolicies are still not realized.
+					time.Sleep(tc.expRequeueAfter - time.Millisecond)
+					synctest.Wait()
+					assert.Equal(t, 0, configurator.unreadyPortQueue.Len())
+					time.Sleep(time.Millisecond)
+					synctest.Wait()
+					require.Equal(t, 1, configurator.unreadyPortQueue.Len())
+					key, _ := configurator.unreadyPortQueue.Get()
+					configurator.unreadyPortQueue.Done(key)
+				}
 
 				// The time limit does not slow down the test: the time in a synctest bubble
 				// only advances once every goroutine of the bubble is blocked.
@@ -471,7 +507,7 @@ func TestUpdateUnreadyPod(t *testing.T) {
 					require.True(t, found)
 					// The network of the Pod is recorded as enabled once its OpenFlow
 					// entries are installed.
-					assert.Equal(t, tc.networkPending && tc.expErr != "", storedIfConfig.NetworkPending)
+					assert.Equal(t, tc.networkPending && !tc.expNotify, storedIfConfig.NetworkPending)
 				}
 
 				var gotEvent string

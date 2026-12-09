@@ -629,9 +629,7 @@ type SupportBundleCollectionNodeStatus struct {
 // the Pod as a rule peer are not included, as their members are computed from the Pod IPs, which
 // are not known until the Pod's network has been set up.
 // The UID in its metadata is the UID of the Pod, which lets the agent tell the Pod apart from a
-// previous Pod with the same name. For a mirror Pod, its annotations include the
-// kubernetes.io/config.mirror annotation of the Pod, which holds the UID of the static Pod that
-// kubelet and the container runtime know the Pod by.
+// previous Pod with the same name.
 type PodPolicyRealization struct {
 	metav1.TypeMeta
 	metav1.ObjectMeta
@@ -643,6 +641,9 @@ type PodPolicyRealization struct {
 	// Pod's network. Without this, the agent could not tell "no policy applies to this Pod" apart
 	// from "this Pod's policies have not been received yet".
 	NetworkPolicies []PolicyRealizationRef
+	// StaticPodUID is the UID that kubelet and the container runtime know the Pod by. It is only
+	// set for a mirror Pod, i.e. the Pod that the API server has for a static Pod, whose UID differs.
+	StaticPodUID types.UID
 }
 
 // PolicyRealizationRef identifies a specific generation of a NetworkPolicy, and the rules of the
