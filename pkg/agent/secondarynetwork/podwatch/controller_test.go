@@ -548,7 +548,10 @@ func TestPodControllerRun(t *testing.T) {
 	crdInformerFactory.Start(stopCh)
 	crdInformerFactory.WaitForCacheSync(stopCh)
 
-	mockIPAM.EXPECT().SecondaryNetworkRelease(stalePodOwner).Return(nil)
+	staleAllocationReleased := make(chan struct{})
+	mockIPAM.EXPECT().SecondaryNetworkRelease(stalePodOwner).Do(func(*crdv1beta1.PodOwner) {
+		close(staleAllocationReleased)
+	}).Return(nil)
 
 	// Run delays the first cleanup pass by a random interval in production.
 	// Disable the delay so that the cleanup below is deterministic.
@@ -565,6 +568,16 @@ func TestPodControllerRun(t *testing.T) {
 		defer wg.Done()
 		podController.Run(stopCh)
 	}()
+	t.Cleanup(func() {
+		close(stopCh)
+		wg.Wait()
+	})
+	// Wait for cleanup before configuration can acquire secondaryNetworkMutex.
+	select {
+	case <-staleAllocationReleased:
+	case <-time.After(5 * time.Second):
+		t.Fatal("timed out waiting for stale IPAM allocation cleanup")
+	}
 	pod, cniInfo := testPod(podName, containerID, podIP, netdefv1.NetworkSelectionElement{
 		Name:             networkName,
 		InterfaceRequest: interfaceName,
@@ -671,9 +684,6 @@ func TestPodControllerRun(t *testing.T) {
 	podController.processCNIUpdate(event)
 	_, exists = cniCache.Load(podKey)
 	assert.False(t, exists)
-
-	close(stopCh)
-	wg.Wait()
 }
 
 func TestConfigurePodSecondaryNetwork(t *testing.T) {

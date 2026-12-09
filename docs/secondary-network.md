@@ -579,7 +579,7 @@ section for more details.
   definitions or SR-IOV resource annotations cause configuration to be retried
   before any interfaces are created. Runtime failures roll back interfaces
   configured during the attempt and retry; persistent failures can cause repeated
-  interface creation and deletion. Retryable validation failures and rollbacks
+  interface creation and deletion. Retryable validation and configuration failures
   are reported through Pod events.
 * Antrea does not support K8s Nodes with multi-path routes.
   > A multi-path route is a route with multiple possible next hops. When listing the

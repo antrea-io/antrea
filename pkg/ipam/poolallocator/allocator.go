@@ -368,8 +368,8 @@ func (a *IPPoolAllocator) AllocateNext(state v1beta1.IPAddressPhase, owner v1bet
 			return err
 		}
 
-		// An earlier CNI ADD may have committed this interface's allocation before the informer cache caught up.
-		// The cached precheck can miss it, so recheck this snapshot to avoid allocating another IP after a conflict.
+		// Reuse this interface's allocation from the selected snapshot, including live
+		// snapshots fetched for stale-state validation or after a conflict.
 		if entry := findPodAllocation(ipPool, podOwner.ContainerID, podOwner.IFName); entry != nil {
 			ip = net.ParseIP(entry.IPAddress)
 			subnetInfo = &ipPool.Spec.SubnetInfo

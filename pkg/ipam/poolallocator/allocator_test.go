@@ -368,10 +368,12 @@ func TestReleaseWithStaleListerMissingAllocation(t *testing.T) {
 
 type changingIPPoolLister struct {
 	crdlisters.IPPoolLister
-	pools []*crdv1b1.IPPool
+	pools    []*crdv1b1.IPPool
+	getCalls int
 }
 
 func (l *changingIPPoolLister) Get(string) (*crdv1b1.IPPool, error) {
+	l.getCalls++
 	pool := l.pools[0]
 	if len(l.pools) > 1 {
 		l.pools = l.pools[1:]
@@ -413,27 +415,29 @@ func TestIPPoolOperationsWithChangingLister(t *testing.T) {
 			pool.Status.IPAddresses = reservation
 			pool, err = client.CrdV1beta1().IPPools().UpdateStatus(ctx, pool, metav1.UpdateOptions{})
 			require.NoError(t, err)
-			released := pool.DeepCopy()
 			if strings.HasPrefix(operation, "release") {
 				pool.Status.IPAddresses = allocated.Status.IPAddresses
 				pool, err = client.CrdV1beta1().IPPools().UpdateStatus(ctx, pool, metav1.UpdateOptions{})
 				require.NoError(t, err)
 			}
 
-			// Advance the lister between the precheck and the operation. Returning
-			// the last snapshot repeatedly models an informer which then falls behind.
+			// Only reserved allocation advances the lister between reservation lookup
+			// and validation. Other operations reuse their single cached snapshot.
 			var snapshots []*crdv1b1.IPPool
+			wantGetCalls := 1
 			switch operation {
 			case "allocate next":
-				snapshots = []*crdv1b1.IPPool{empty, allocated}
+				snapshots = []*crdv1b1.IPPool{empty}
 			case "allocate reserved":
-				snapshots = []*crdv1b1.IPPool{empty, empty, allocated}
+				snapshots = []*crdv1b1.IPPool{empty, allocated}
+				wantGetCalls = 2
 			default:
-				snapshots = []*crdv1b1.IPPool{allocated, released}
+				snapshots = []*crdv1b1.IPPool{allocated}
 			}
+			lister := &changingIPPoolLister{pools: snapshots}
 			allocator := &IPPoolAllocator{
 				ipPoolName: pool.Name, crdClient: client,
-				ipPoolLister: &changingIPPoolLister{pools: snapshots},
+				ipPoolLister: lister,
 			}
 			switch operation {
 			case "allocate next", "allocate reserved":
@@ -460,6 +464,7 @@ func TestIPPoolOperationsWithChangingLister(t *testing.T) {
 				require.NoError(t, err)
 				assert.Empty(t, updated.Status.IPAddresses, "release must remove the live allocation")
 			}
+			assert.Equal(t, wantGetCalls, lister.getCalls, "unexpected number of cached IPPool reads")
 		})
 	}
 }

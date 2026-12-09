@@ -757,8 +757,7 @@ func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkLi
 		if interfacesConfigured == 0 {
 			pc.recorder.Eventf(pod, nil, corev1.EventTypeWarning, "SecondaryNetworkNotReady", "SecondaryNetworkConfiguration",
 				"Failed to configure secondary interface, will retry: %v", savedErr)
-		}
-		if interfacesConfigured > 0 {
+		} else {
 			// Roll back any partially configured secondary interfaces so that the Pod
 			// does not end up running with missing interfaces and can be cleanly reconciled
 			// on retry.
@@ -937,7 +936,6 @@ func (pc *PodController) cleanUpStaleIPAddresses() {
 				// pass to confirm.
 				continue
 			}
-			klog.V(2).InfoS("Releasing stale IPAM allocation", "Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "containerID", stalePodOwner.ContainerID, "interface", stalePodOwner.IFName)
 			if err := pc.releaseStaleIPAllocation(stalePodOwner); err != nil {
 				klog.ErrorS(err, "Error when releasing IPAM allocation",
 					"Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "interface", stalePodOwner.IFName)
@@ -959,6 +957,8 @@ func (pc *PodController) releaseStaleIPAllocation(owner *crdv1b1.PodOwner) error
 	if _, found := pc.interfaceStore.GetInterface(key); found {
 		return nil
 	}
+	klog.V(2).InfoS("Releasing stale IPAM allocation", "Pod", klog.KRef(owner.Namespace, owner.Name),
+		"containerID", owner.ContainerID, "interface", owner.IFName)
 	return pc.ipamAllocator.SecondaryNetworkRelease(owner)
 }
 
