@@ -6069,6 +6069,7 @@ rules:
     resources:
       - antreaagentinfos
     verbs:
+      - get
       - list
       - create
       - delete
