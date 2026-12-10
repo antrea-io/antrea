@@ -69,8 +69,7 @@ func joinEgressIPGroupKey(canonicalIPs []string) string {
 }
 
 // referenceEgressIPs reserves a whole group under the same lock as mark allocation.
-// Admission uses an eventually consistent cache, so it cannot prevent concurrent partially
-// overlapping groups from reaching the Agent. Such groups would install conflicting tunnel flows.
+// A previously accepted overlapping group may still be installed while workers apply new scheduling results.
 func (c *EgressController) referenceEgressIPs(egressName string, ips []string) error {
 	parsedIPs := make([]net.IP, len(ips))
 	canonicalIPs := make([]string, len(ips))
@@ -138,25 +137,24 @@ func (c *EgressController) egressSubnetInfos(egress *crdv1b2.Egress, ips []strin
 	return subnets, nil
 }
 
-// assignEgressIPs rolls back newly assigned addresses when a later assignment fails.
-// The Egress state already records the complete group so a failed rollback is retried on cleanup.
+// assignEgressIPs updates the addresses independently. If a later assignment fails, keeping
+// the earlier addresses avoids repeated add and delete events that bypass the retry backoff.
+// The Egress state tracks all addresses for cleanup, and datapath realization requires the whole group.
 func (c *EgressController) assignEgressIPs(egress *crdv1b2.Egress, ips []string, subnets []*crdv1b2.SubnetInfo, node string) error {
 	group := c.getEgressIPGroup(ips)
 	group.mutex.Lock()
 	defer group.mutex.Unlock()
 	var assignedIPs []string
 	var unassignedIPs []string
-	defer func() { c.recordIPAssignmentEvent(egress, unassignedIPs, false) }()
+	defer func() {
+		c.recordIPAssignmentEvent(egress, assignedIPs, true)
+		c.recordIPAssignmentEvent(egress, unassignedIPs, false)
+	}()
 	for i, value := range ips {
 		ip := net.ParseIP(value).String()
 		if node == c.nodeName {
 			assigned, err := c.ipAssigner.AssignIP(ip, subnets[i], egress.Status.EgressNode != c.nodeName)
 			if err != nil {
-				for _, assignedIP := range assignedIPs {
-					if _, rollbackErr := c.ipAssigner.UnassignIP(assignedIP); rollbackErr != nil {
-						err = errors.Join(err, fmt.Errorf("error rolling back assignment of IP %s: %w", assignedIP, rollbackErr))
-					}
-				}
 				return err
 			}
 			if assigned {
@@ -172,7 +170,6 @@ func (c *EgressController) assignEgressIPs(egress *crdv1b2.Egress, ips []string,
 			}
 		}
 	}
-	c.recordIPAssignmentEvent(egress, assignedIPs, true)
 	return nil
 }
 

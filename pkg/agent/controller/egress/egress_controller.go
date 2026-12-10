@@ -555,6 +555,14 @@ func (c *EgressController) replaceEgressIPs() error {
 		if !isEgressSchedulable(egress) || egress.Status.EgressNode != c.nodeName || len(egress.Status.EgressIPs) == 0 {
 			continue
 		}
+		result := c.egressIPScheduler.getScheduleResult(egress.Name)
+		if !result.matches(egress) {
+			continue
+		}
+		if _, rejected := result.err.(egressIPClaimError); rejected ||
+			egressIPGroupKey(egress.Spec.EgressIPs) != egressIPGroupKey(egress.Status.EgressIPs) {
+			continue
+		}
 		subnets, err := c.egressSubnetInfos(egress, egress.Status.EgressIPs, true)
 		if err != nil {
 			klog.ErrorS(err, "Failed to get subnet information for Egress IPs, skipping initialization of this Egress", "egress", klog.KObj(egress))
@@ -1032,18 +1040,13 @@ func (c *EgressController) syncEgress(egressName string) error {
 	var desiredEgressIPs []string
 	var desiredNode string
 	var scheduleErr error
-	// Only check whether the Egress IP should be assigned to this Node when the Egress is schedulable.
-	// Otherwise, users are responsible for assigning the Egress IP to Nodes.
-	if isEgressSchedulable(egress) {
-		egressIPs, egressNode, err, scheduled := c.egressIPScheduler.GetEgressIPsAndNode(egressName)
-		if scheduled {
-			desiredEgressIPs = egressIPs
-			desiredNode = egressNode
-		} else {
-			scheduleErr = err
+	if len(egress.Spec.EgressIPs) > 0 {
+		result := c.egressIPScheduler.getScheduleResult(egressName)
+		if !result.matches(egress) {
+			// The next scheduling round will notify us when the current spec is evaluated.
+			return nil
 		}
-	} else {
-		desiredEgressIPs = egress.Spec.EgressIPs
+		desiredEgressIPs, desiredNode, scheduleErr = result.ips, result.node, result.err
 	}
 
 	eState, exist := c.getEgressState(egressName)
@@ -1061,12 +1064,8 @@ func (c *EgressController) syncEgress(egressName string) error {
 		}
 		return nil
 	}
-	// Reserve the complete IP group before assigning addresses. This prevents concurrent Egresses
-	// with partially overlapping IPs from installing conflicting tunnel mark flows.
+	// Retry if an overlapping local group still needs to be removed.
 	if err := c.referenceEgressIPs(egressName, desiredEgressIPs); err != nil {
-		if statusErr := c.updateEgressStatus(egress, nil, desiredNode, err); statusErr != nil {
-			return errors.Join(err, statusErr)
-		}
 		return err
 	}
 	if !exist {

@@ -17,6 +17,7 @@ package route
 import (
 	"bytes"
 	"context"
+	"errors"
 	"fmt"
 	"maps"
 	"net"
@@ -28,7 +29,6 @@ import (
 	"strconv"
 	"strings"
 	"sync"
-	"sync/atomic"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ip"
@@ -258,7 +258,6 @@ type Client struct {
 	iptablesWaiters   []chan error
 	// iptablesStopped releases synchronous callers when the sync worker stops.
 	iptablesStopped chan struct{}
-	runStarted      atomic.Bool
 	// iptablesInitialized is used to notify when iptables initialization is done. It is closed instead
 	// of being written to, so that every goroutine waiting on it is released, and waiting on it more
 	// than once is fine.
@@ -549,14 +548,9 @@ func (c *Client) Initialize(nodeConfig *config.NodeConfig, done func()) error {
 
 // Run waits for iptables initialization, then periodically syncs ipsets, iptables/nftables, routes, neighbors, and
 // policy rules. Start Run before calling AddSNATRules or DeleteSNATRules, which wait for the
-// worker to apply their changes. The first Run owns the worker until cancellation.
+// worker to apply their changes. Call Run exactly once per Client.
 func (c *Client) Run(ctx context.Context) {
-	if !c.runStarted.CompareAndSwap(false, true) {
-		return
-	}
-	if c.iptablesStopped != nil {
-		defer close(c.iptablesStopped)
-	}
+	defer close(c.iptablesStopped)
 	select {
 	case <-c.iptablesInitialized:
 	case <-ctx.Done():
@@ -595,7 +589,9 @@ func (c *Client) Run(ctx context.Context) {
 			}
 		}
 		c.iptablesSyncMutex.Unlock()
-		err := c.syncIPTables(false)
+		c.iptablesMutex.Lock()
+		err := c.restoreIPTables()
+		c.iptablesMutex.Unlock()
 		for _, done := range completions {
 			done <- err
 		}
@@ -1292,6 +1288,15 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 		}
 	}
 
+	if err := c.restoreIPTables(); err != nil {
+		return err
+	}
+	c.cleanupOrphanNodeNetworkPolicyChains()
+	return nil
+}
+
+// restoreIPTables applies the cached rules. The caller must hold iptablesMutex.
+func (c *Client) restoreIPTables() error {
 	snatMarkToIPv4 := map[uint32]net.IP{}
 	snatMarkToIPv6 := map[uint32]net.IP{}
 	c.markToSNATIPs.Range(func(key, value interface{}) bool {
@@ -1362,7 +1367,6 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 		}
 	}
 
-	c.cleanupOrphanNodeNetworkPolicyChains()
 	return nil
 }
 
@@ -2817,10 +2821,8 @@ func (c *Client) DeleteEgressRule(tableID uint32, mark uint32, isIPv6 bool) erro
 	}
 
 	rule := generateRule(int(tableID), mark, ptr.To(types.SNATIPMarkMask), family)
-	if err := c.netlink.RuleDel(rule); err != nil {
-		if err.Error() != "no such process" {
-			return fmt.Errorf("error deleting ip rule %v: %w", rule, err)
-		}
+	if err := c.netlink.RuleDel(rule); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+		return fmt.Errorf("error deleting ip rule %v: %w", rule, err)
 	}
 	c.egressRules.Delete(generateRuleKey(rule))
 	return nil

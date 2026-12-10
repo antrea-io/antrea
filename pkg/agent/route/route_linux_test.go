@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -2454,11 +2455,10 @@ func startSNATRuleTestClient(t *testing.T, c *Client) {
 	t.Cleanup(func() { cancel(); <-runDone })
 }
 
-func TestRunAfterShutdown(t *testing.T) {
+func TestSNATUpdateAfterShutdown(t *testing.T) {
 	c := &Client{iptablesStopped: make(chan struct{})}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	c.Run(ctx)
 	c.Run(ctx)
 	require.ErrorIs(t, c.DeleteSNATRules(1), context.Canceled)
 	assert.Empty(t, c.iptablesWaiters)
@@ -2493,55 +2493,54 @@ func TestSNATRuleDesiredState(t *testing.T) {
 func TestSNATRuleWaitsForRestore(t *testing.T) {
 	for _, deleteRule := range []bool{false, true} {
 		t.Run(fmt.Sprintf("delete=%t", deleteRule), func(t *testing.T) {
-			c, mockIPTables := newSNATRuleTestClient(t)
-			c.networkConfig.IPv6Enabled = false
-			ip := net.ParseIP("192.0.2.10")
-			if deleteRule {
-				c.markToSNATIPs.Store(uint32(10), []net.IP{ip})
-			}
-			initial, restoring, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
-			gomock.InOrder(
-				mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(string, bool, bool) error { close(initial); return nil }),
-				mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(data string, _, _ bool) error {
-					if deleteRule {
-						assert.NotContains(t, data, "--to 192.0.2.10")
-					} else {
-						assert.Contains(t, data, "--to 192.0.2.10")
-					}
-					close(restoring)
-					<-release
-					return nil
-				}),
-			)
-			startSNATRuleTestClient(t, c)
-			t.Cleanup(func() {
-				select {
-				case <-release:
-				default:
-					close(release)
-				}
-			})
-			<-initial
-			result := make(chan error, 1)
-			go func() {
+			synctest.Test(t, func(t *testing.T) {
+				c, mockIPTables := newSNATRuleTestClient(t)
+				c.networkConfig.IPv6Enabled = false
+				ip := net.ParseIP("192.0.2.10")
 				if deleteRule {
-					result <- c.DeleteSNATRules(10)
-				} else {
-					result <- c.AddSNATRules([]net.IP{ip}, 10)
+					c.markToSNATIPs.Store(uint32(10), []net.IP{ip})
 				}
-			}()
-			select {
-			case <-restoring:
-			case <-time.After(time.Second):
-				t.Fatal("restore did not start")
-			}
-			select {
-			case err := <-result:
-				t.Fatalf("SNAT mutation returned before restore completed: %v", err)
-			default:
-			}
-			close(release)
-			require.NoError(t, <-result)
+				initial, restoring, release := make(chan struct{}), make(chan struct{}), make(chan struct{})
+				gomock.InOrder(
+					mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(string, bool, bool) error { close(initial); return nil }),
+					mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(data string, _, _ bool) error {
+						if deleteRule {
+							assert.NotContains(t, data, "--to 192.0.2.10")
+						} else {
+							assert.Contains(t, data, "--to 192.0.2.10")
+						}
+						close(restoring)
+						<-release
+						return nil
+					}),
+				)
+				startSNATRuleTestClient(t, c)
+				t.Cleanup(func() {
+					select {
+					case <-release:
+					default:
+						close(release)
+					}
+				})
+				<-initial
+				result := make(chan error, 1)
+				go func() {
+					if deleteRule {
+						result <- c.DeleteSNATRules(10)
+					} else {
+						result <- c.AddSNATRules([]net.IP{ip}, 10)
+					}
+				}()
+				synctest.Wait()
+				select {
+				case <-restoring:
+				default:
+					t.Fatal("restore did not start")
+				}
+				require.Empty(t, result, "SNAT mutation returned before restore completed")
+				close(release)
+				require.NoError(t, <-result)
+			})
 		})
 	}
 }
@@ -2577,27 +2576,28 @@ func TestSyncIPTablesSharedSNATMark(t *testing.T) {
 }
 
 func TestRunRetriesSNATUpdate(t *testing.T) {
-	c, mockIPTables := newSNATRuleTestClient(t)
-	c.networkConfig.IPv6Enabled = false
-	initial, reconciled := make(chan struct{}), make(chan struct{})
-	restoreErr := fmt.Errorf("restore failed")
-	gomock.InOrder(
-		mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(string, bool, bool) error { close(initial); return nil }),
-		mockIPTables.EXPECT().Restore(gomock.Any(), false, false).Return(restoreErr),
-		mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(data string, _, _ bool) error {
-			assert.Contains(t, data, "--to 192.0.2.10")
-			close(reconciled)
-			return nil
-		}),
-	)
-	startSNATRuleTestClient(t, c)
-	<-initial
-	require.ErrorIs(t, c.AddSNATRules([]net.IP{net.ParseIP("192.0.2.10")}, 10), restoreErr)
-	select {
-	case <-reconciled:
-	case <-time.After(5 * time.Second):
-		t.Fatal("SNAT update was not retried before the periodic sync")
-	}
+	synctest.Test(t, func(t *testing.T) {
+		c, mockIPTables := newSNATRuleTestClient(t)
+		c.networkConfig.IPv6Enabled = false
+		initial, reconciled := make(chan struct{}), make(chan struct{})
+		restoreErr := fmt.Errorf("restore failed")
+		gomock.InOrder(
+			mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(string, bool, bool) error { close(initial); return nil }),
+			mockIPTables.EXPECT().Restore(gomock.Any(), false, false).Return(restoreErr),
+			mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(data string, _, _ bool) error {
+				assertIPTablesMutexHeld(t, c)
+				assert.Contains(t, data, "--to 192.0.2.10")
+				close(reconciled)
+				return nil
+			}),
+		)
+		startSNATRuleTestClient(t, c)
+		<-initial
+		start := time.Now()
+		require.ErrorIs(t, c.AddSNATRules([]net.IP{net.ParseIP("192.0.2.10")}, 10), restoreErr)
+		<-reconciled
+		require.Less(t, time.Since(start), SyncInterval)
+	})
 }
 
 func TestAddNodePortConfigs(t *testing.T) {
@@ -3704,53 +3704,30 @@ func TestEgressRoutesPartialFailure(t *testing.T) {
 }
 
 func TestEgressRule(t *testing.T) {
-	tests := []struct {
-		name          string
-		tableID       uint32
-		mark          uint32
-		expectedCalls func(mockNetlink *netlinktest.MockInterfaceMockRecorder)
+	for _, tc := range []struct {
+		name      string
+		deleteErr error
 	}{
-		{
-			name:    "normal",
-			tableID: 101,
-			mark:    1,
-			expectedCalls: func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
-				rule := netlink.NewRule()
-				rule.Table = 101
-				rule.Mark = 1
-				rule.Mask = ptr.To(types.SNATIPMarkMask)
-				rule.Family = netlink.FAMILY_V4
-				mockNetlink.RuleAdd(rule)
-				mockNetlink.RuleDel(rule)
-			},
-		},
-		{
-			name:    "not found",
-			tableID: 101,
-			mark:    1,
-			expectedCalls: func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
-				rule := netlink.NewRule()
-				rule.Table = 101
-				rule.Mark = 1
-				rule.Mask = ptr.To(types.SNATIPMarkMask)
-				rule.Family = netlink.FAMILY_V4
-				mockNetlink.RuleAdd(rule)
-				mockNetlink.RuleDel(rule).Return(fmt.Errorf("no such process"))
-			},
-		},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
+		{"normal", nil},
+		{"missing rule", unix.ENOENT},
+		{"no such process", unix.ESRCH},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const tableID, mark = 101, 1
 			ctrl := gomock.NewController(t)
 			mockNetlink := netlinktest.NewMockInterface(ctrl)
-			c := &Client{
-				netlink:    mockNetlink,
-				nodeConfig: nodeConfig,
-			}
-			tt.expectedCalls(mockNetlink.EXPECT())
-
-			assert.NoError(t, c.AddEgressRule(tt.tableID, tt.mark, false))
-			assert.NoError(t, c.DeleteEgressRule(tt.tableID, tt.mark, false))
+			c := &Client{netlink: mockNetlink, nodeConfig: nodeConfig}
+			rule := netlink.NewRule()
+			rule.Table = tableID
+			rule.Mark = mark
+			rule.Mask = ptr.To(types.SNATIPMarkMask)
+			rule.Family = netlink.FAMILY_V4
+			mockNetlink.EXPECT().RuleAdd(rule)
+			mockNetlink.EXPECT().RuleDel(rule).Return(tc.deleteErr)
+			require.NoError(t, c.AddEgressRule(tableID, mark, false))
+			require.NoError(t, c.DeleteEgressRule(tableID, mark, false))
+			_, exists := c.egressRules.Load(generateRuleKey(rule))
+			assert.False(t, exists)
 		})
 	}
 }
@@ -4391,45 +4368,44 @@ func TestDualStackSNATBatch(t *testing.T) {
 }
 
 func TestSNATUpdatesCoalesceDuringRestore(t *testing.T) {
-	const groups = 32
-	c, mockIPTables := newSNATRuleTestClient(t)
-	entered, release := make(chan struct{}), make(chan struct{})
-	var once sync.Once
-	var workers sync.WaitGroup
-	unblock := func() { once.Do(func() { close(release) }) }
-	defer func() { unblock(); workers.Wait() }()
-	gomock.InOrder(
-		mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(string, bool, bool) error { close(entered); <-release; return nil }),
-		mockIPTables.EXPECT().Restore(gomock.Any(), false, true),
-		mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(data string, _, _ bool) error {
-			assert.Equal(t, groups, strings.Count(data, "--to 192.0.2."))
-			return nil
-		}),
-		mockIPTables.EXPECT().Restore(gomock.Any(), false, true).DoAndReturn(func(data string, _, _ bool) error {
-			assert.Equal(t, groups, strings.Count(data, "--to 2001:db8::"))
-			return nil
-		}),
-	)
-	startSNATRuleTestClient(t, c)
-	<-entered
-	results := make(chan error, groups)
-	for mark := uint32(1); mark <= groups; mark++ {
-		workers.Add(1)
-		go func() {
-			defer workers.Done()
-			ips := []net.IP{net.ParseIP(fmt.Sprintf("192.0.2.%d", mark)), net.ParseIP(fmt.Sprintf("2001:db8::%x", mark))}
-			results <- c.AddSNATRules(ips, mark)
-		}()
-	}
-	require.Eventually(t, func() bool {
-		c.iptablesSyncMutex.Lock()
-		defer c.iptablesSyncMutex.Unlock()
-		return len(c.iptablesWaiters) == groups
-	}, time.Second, time.Millisecond, "updates must register without waiting for the previous restore")
-	unblock()
-	for range groups {
-		require.NoError(t, <-results)
-	}
+	synctest.Test(t, func(t *testing.T) {
+		const groups = 32
+		c, mockIPTables := newSNATRuleTestClient(t)
+		entered, release := make(chan struct{}), make(chan struct{})
+		var once sync.Once
+		var workers sync.WaitGroup
+		unblock := func() { once.Do(func() { close(release) }) }
+		defer func() { unblock(); workers.Wait() }()
+		gomock.InOrder(
+			mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(string, bool, bool) error { close(entered); <-release; return nil }),
+			mockIPTables.EXPECT().Restore(gomock.Any(), false, true),
+			mockIPTables.EXPECT().Restore(gomock.Any(), false, false).DoAndReturn(func(data string, _, _ bool) error {
+				assert.Equal(t, groups, strings.Count(data, "--to 192.0.2."))
+				return nil
+			}),
+			mockIPTables.EXPECT().Restore(gomock.Any(), false, true).DoAndReturn(func(data string, _, _ bool) error {
+				assert.Equal(t, groups, strings.Count(data, "--to 2001:db8::"))
+				return nil
+			}),
+		)
+		startSNATRuleTestClient(t, c)
+		<-entered
+		results := make(chan error, groups)
+		for mark := uint32(1); mark <= groups; mark++ {
+			workers.Add(1)
+			go func() {
+				defer workers.Done()
+				ips := []net.IP{net.ParseIP(fmt.Sprintf("192.0.2.%d", mark)), net.ParseIP(fmt.Sprintf("2001:db8::%x", mark))}
+				results <- c.AddSNATRules(ips, mark)
+			}()
+		}
+		synctest.Wait()
+		require.Len(t, c.iptablesWaiters, groups)
+		unblock()
+		for range groups {
+			require.NoError(t, <-results)
+		}
+	})
 }
 
 func assertIPTablesMutexHeld(t *testing.T, c *Client) {

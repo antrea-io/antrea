@@ -1570,6 +1570,6 @@ func testEgressIPOverlap(t *testing.T, data *TestData) {
 		}, defaultTimeout, 100*time.Millisecond)
 		manual := create(duplicate.Spec.EgressIPs...)
 		_, err = client.Create(ctx, manual, metav1.CreateOptions{DryRun: []string{metav1.DryRunAll}})
-		require.ErrorContains(t, err, "managed by an ExternalIPPool cannot be shared")
+		require.ErrorContains(t, err, "overlap involves an ExternalIPPool")
 	})
 }

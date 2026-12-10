@@ -1305,9 +1305,9 @@ func TestPoolOnlyUpdateWithExistingPartialOverlap(t *testing.T) {
 			assert.True(t, legacyAllowed, legacyReason)
 		} else {
 			assert.False(t, allowed)
-			assert.Contains(t, reason, "managed by an ExternalIPPool cannot be shared")
+			assert.Contains(t, reason, "overlap involves an ExternalIPPool")
 			assert.False(t, legacyAllowed)
-			assert.Contains(t, legacyReason, "managed by an ExternalIPPool cannot be shared")
+			assert.Contains(t, legacyReason, "overlap involves an ExternalIPPool")
 		}
 	}
 }
@@ -1330,7 +1330,7 @@ func TestValidateEgressIPOverlapWithPoolManagedIPs(t *testing.T) {
 			request := newDualStackEgress("request", tt.newPool, []string{"2001:0db8:10::1", ips[0]})
 			allowed, reason := c.validateV1beta2EgressRequest(admv1.Create, &crdv1beta2.Egress{}, request)
 			assert.False(t, allowed)
-			assert.Contains(t, reason, "managed by an ExternalIPPool cannot be shared")
+			assert.Contains(t, reason, "overlap involves an ExternalIPPool")
 		})
 	}
 }

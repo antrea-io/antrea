@@ -72,6 +72,13 @@ type ipAllocation struct {
 	ipPool       string
 }
 
+func (a *ipAllocation) matches(egress *egressv1beta2.Egress) bool {
+	return a.ipPool == egress.Spec.ExternalIPPool &&
+		slices.EqualFunc(a.requestedIPs, egress.Spec.EgressIPs, func(ip net.IP, value string) bool {
+			return ip.Equal(net.ParseIP(value))
+		})
+}
+
 // EgressController is responsible for synchronizing the EgressGroups selected by Egresses.
 type EgressController struct {
 	crdClient clientset.Interface
@@ -268,14 +275,24 @@ func (c *EgressController) setIPAllocation(egressName string, allocation *ipAllo
 }
 
 // syncEgressIP releases obsolete allocations and allocates all requested Egress IPs together.
+// It returns a nil Egress if the current spec could not be confirmed for a status update.
 func (c *EgressController) syncEgressIP(egress *egressv1beta2.Egress) ([]net.IP, *egressv1beta2.Egress, error) {
-	var ips []net.IP
-	for _, value := range egress.Spec.EgressIPs {
-		ips = append(ips, net.ParseIP(value))
+	previous, exists := c.getIPAllocation(egress.Name)
+	sameRequest := exists && previous.matches(egress)
+	if exists && !sameRequest && len(previous.ips) > 0 {
+		// The informer may not have observed our allocation patch yet. Confirm the change
+		// before making an address still in the stored spec available to other Egresses.
+		current, err := c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{})
+		if err != nil {
+			return nil, nil, err
+		}
+		egress = current
+		sameRequest = previous.matches(egress)
 	}
 	poolName := egress.Spec.ExternalIPPool
-	if previous, exists := c.getIPAllocation(egress.Name); exists {
-		if previous.ipPool == poolName && slices.EqualFunc(previous.requestedIPs, ips, net.IP.Equal) {
+	if exists {
+		if sameRequest {
+			ips := previous.requestedIPs
 			valid := true
 			for _, ip := range ips {
 				if !c.externalIPAllocator.IPPoolHasIP(poolName, ip) {
@@ -292,11 +309,15 @@ func (c *EgressController) syncEgressIP(egress *egressv1beta2.Egress) ([]net.IP,
 				if err != nil {
 					return nil, egress, err
 				}
-				egress, ips = updated, nil
+				egress = updated
 			}
 		}
 		c.releaseEgressIPs(egress.Name, previous.ips, previous.ipPool)
 		c.deleteIPAllocation(egress.Name)
+	}
+	var ips []net.IP
+	for _, value := range egress.Spec.EgressIPs {
+		ips = append(ips, net.ParseIP(value))
 	}
 	if poolName == "" {
 		return ips, egress, nil
@@ -473,7 +494,7 @@ func (c *EgressController) syncEgress(key string) error {
 	}
 
 	_, egress, err = c.syncEgressIP(egress)
-	if !errors.IsConflict(err) {
+	if egress != nil && !errors.IsConflict(err) {
 		c.updateEgressAllocatedCondition(egress, err)
 	}
 	if err != nil {

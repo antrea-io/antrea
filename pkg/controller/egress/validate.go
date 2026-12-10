@@ -342,8 +342,7 @@ func (c *EgressController) validateV1beta1EgressRequest(operation admv1.Operatio
 			return allowed, msg
 		}
 	}
-	// Preserve the historical v1beta1 behavior: unrelated updates are allowed, and a Pool is checked only when both
-	// the singular Egress IP and Pool fields are set and changed.
+	// Check overlap when either field changes. Pool membership requires both fields to be set.
 	if newEgress.Spec.EgressIP == oldEgress.Spec.EgressIP && newEgress.Spec.ExternalIPPool == oldEgress.Spec.ExternalIPPool {
 		return true, ""
 	}
@@ -387,7 +386,7 @@ func (c *EgressController) validateV1beta2EgressRequest(operation admv1.Operatio
 	return true, ""
 }
 
-// validateEgressIPOverlap allows only manually managed Egresses to share an identical IP group.
+// validateEgressIPOverlap checks for conflicts already observed by the informer.
 func (c *EgressController) validateEgressIPOverlap(name, pool string, ips []string, ipsChanged bool) error {
 	if !ipsChanged && pool == "" {
 		return nil
@@ -409,7 +408,7 @@ func (c *EgressController) validateEgressIPOverlap(name, pool string, ips []stri
 			return fmt.Errorf("Egress IPs overlap with Egress %s in ExternalIPPool %s; pool reservations cannot be shared", conflict.Name, pool)
 		}
 		if pool != "" || conflict.Spec.ExternalIPPool != "" {
-			return fmt.Errorf("Egress IPs overlap with Egress %s; IPs managed by an ExternalIPPool cannot be shared", conflict.Name)
+			return fmt.Errorf("Egress IPs overlap with Egress %s; overlap involves an ExternalIPPool", conflict.Name)
 		}
 		return fmt.Errorf("Egress IPs partially overlap with Egress %s; only identical IP groups may be shared", conflict.Name)
 	}
@@ -439,7 +438,7 @@ func (c *EgressController) findEgressIPConflict(name string, requested sets.Set[
 				continue
 			}
 			// Recheck only a potential conflict so stale deletions and edits do not block reuse.
-			// Concurrent creates can be absent from the index. Agent reservations reject partial overlaps.
+			// Concurrent creates can be absent from the index. Agent scheduling resolves conflicting IP claims.
 			current, err := c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), existing.Name, metav1.GetOptions{})
 			if apierrors.IsNotFound(err) {
 				continue
