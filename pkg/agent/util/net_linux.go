@@ -76,6 +76,7 @@ func setHostInterfaceRenameMarker(name string) error {
 	if err != nil {
 		return err
 	}
+	// LinkByName can resolve an altname, so only modify the link if name is its primary name.
 	if link.Attrs().Name != name {
 		return fmt.Errorf("interface lookup for %s resolved to alternate name of %s", name, link.Attrs().Name)
 	}
@@ -370,7 +371,7 @@ func RenameInterface(from, to string) error {
 	// interface name to another value, the altname of the interface would be set to the original interface name by the
 	// system.
 	// This altname must be removed as we need to reserve the name for an OVS internal port.
-	if err := removeInterfaceAltName(to, from); err != nil {
+	if err := RemoveInterfaceAltName(to, from); err != nil {
 		return fmt.Errorf("failed to remove AltName %s on interface %s: %w", from, to, err)
 	}
 	return nil
@@ -379,7 +380,19 @@ func RenameInterface(from, to string) error {
 // RemoveInterfaceAltName removes altName from the interface with the provided
 // primary name. A missing altName is treated as success.
 func RemoveInterfaceAltName(name, altName string) error {
-	return removeInterfaceAltName(name, altName)
+	link, err := netlinkUtil.LinkByName(name)
+	if err != nil {
+		return err
+	}
+	if link.Attrs().Name != name {
+		return fmt.Errorf("interface lookup for %s resolved to alternate name of %s", name, link.Attrs().Name)
+	}
+	for _, existAltName := range link.Attrs().AltNames {
+		if existAltName == altName {
+			return netlinkUtil.LinkDelAltName(link, altName)
+		}
+	}
+	return nil
 }
 
 func RemoveLinkIPs(link netlink.Link) error {
@@ -473,23 +486,6 @@ func renameHostInterface(oriName string, newName string) error {
 	}
 	if err := netlinkUtil.LinkSetUp(link); err != nil {
 		return err
-	}
-	return nil
-}
-
-// removeInterfaceAltName removes altName on interface with provided name. altName not found will return nil.
-func removeInterfaceAltName(name string, altName string) error {
-	link, err := netlinkUtil.LinkByName(name)
-	if err != nil {
-		return err
-	}
-	if link.Attrs().Name != name {
-		return fmt.Errorf("interface lookup for %s resolved to alternate name of %s", name, link.Attrs().Name)
-	}
-	for _, existAltName := range link.Attrs().AltNames {
-		if existAltName == altName {
-			return netlinkUtil.LinkDelAltName(link, altName)
-		}
 	}
 	return nil
 }
