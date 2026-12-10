@@ -215,6 +215,10 @@ func TestSchedule(t *testing.T) {
 			informerFactory.WaitForCacheSync(stopCh)
 
 			s.schedule()
+			for _, obj := range egresses {
+				egress := obj.(*crdv1b2.Egress)
+				tt.expectedResults[egress.Name].egress = egress
+			}
 			assert.Equal(t, tt.expectedResults, s.scheduleResults)
 		})
 	}
@@ -268,7 +272,9 @@ func TestScheduleDualStack(t *testing.T) {
 
 			s.schedule()
 			for i, egress := range egresses {
-				ips, node, err, assigned := s.GetEgressIPsAndNode(egress.Name)
+				result := s.getScheduleResult(egress.Name)
+				ips, node, err := result.ips, result.node, result.err
+				assigned := err == nil
 				assert.Equal(t, tt.expectedAssigned[i], assigned, "Egress %s", egress.Name)
 				if assigned {
 					assert.NoError(t, err)
@@ -511,7 +517,8 @@ func TestRunDualStack(t *testing.T) {
 		}, metav1.CreateOptions{})
 		assert.NoError(t, err)
 		assertReceivedItems(t, egressUpdates, sets.New("egressA"))
-		ips, node, err, assigned := s.GetEgressIPsAndNode("egressA")
+		result := s.getScheduleResult("egressA")
+		ips, node, err, assigned := result.ips, result.node, result.err, result.err == nil
 		assert.NoError(t, err)
 		assert.True(t, assigned)
 		assert.Equal(t, egress.Spec.EgressIPs, ips)
@@ -530,7 +537,8 @@ func TestRunDualStack(t *testing.T) {
 		egress, err = crdClient.CrdV1beta2().Egresses().Update(ctx, egress, metav1.UpdateOptions{})
 		assert.NoError(t, err)
 		assertReceivedItems(t, egressUpdates, sets.New("egressA"))
-		ips, node, err, assigned = s.GetEgressIPsAndNode("egressA")
+		result = s.getScheduleResult("egressA")
+		ips, node, err, assigned = result.ips, result.node, result.err, result.err == nil
 		assert.NoError(t, err)
 		assert.True(t, assigned)
 		assert.Equal(t, egress.Spec.EgressIPs, ips)
@@ -541,7 +549,10 @@ func TestRunDualStack(t *testing.T) {
 		_, err = crdClient.CrdV1beta2().Egresses().Update(ctx, egress, metav1.UpdateOptions{})
 		assert.NoError(t, err)
 		assertReceivedItems(t, egressUpdates, sets.New("egressA", "egressB"))
-		assertScheduleResult(t, s, "egressA", "", "", false)
+		result = s.getScheduleResult("egressA")
+		require.NoError(t, result.err)
+		assert.Equal(t, egress.Spec.EgressIPs, result.ips)
+		assert.Empty(t, result.node)
 		assertScheduleResult(t, s, "egressB", "1.1.1.11", "node1", true)
 
 		// Restoring the pool schedules the pair again, and deleting it releases capacity.
@@ -577,7 +588,13 @@ func assertReceivedItems(t *testing.T, ch <-chan string, expectedItems sets.Set[
 
 func assertScheduleResult(t *testing.T, s *egressIPScheduler, egress, egressIP, egressNode string, scheduled bool) {
 	t.Helper()
-	gotEgressIPs, gotEgressNode, _, gotScheduled := s.GetEgressIPsAndNode(egress)
+	result := s.getScheduleResult(egress)
+	var gotEgressIPs []string
+	var gotEgressNode string
+	gotScheduled := result != nil && result.err == nil
+	if gotScheduled {
+		gotEgressIPs, gotEgressNode = result.ips, result.node
+	}
 	var expectedIPs []string
 	if egressIP != "" {
 		expectedIPs = []string{egressIP}

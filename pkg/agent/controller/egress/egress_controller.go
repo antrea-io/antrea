@@ -183,8 +183,9 @@ type EgressController struct {
 	egressBindingsMutex sync.RWMutex
 
 	egressStates map[string]*egressState
-	// The mutex is to protect the map, not the egressState items. The workqueue guarantees an Egress will only be
-	// processed by a single worker at any time. So the returned EgressState has no race condition.
+	// egressStatesMutex protects the map. The workqueue serializes reconciliation of each Egress.
+	// Mark release reads peer Egresses' mark and ofPorts under the IP group's mutex.
+	// Hold that mutex when updating either field after publishing the state.
 	egressStatesMutex sync.RWMutex
 
 	// Protect reservations, references and mark publication; never hold this lock for datapath I/O.
@@ -314,8 +315,8 @@ func NewEgressController(
 				}
 				var egressIPs []string
 				for _, egressIP := range egress.Spec.EgressIPs {
-					if egressIP != "" {
-						egressIPs = append(egressIPs, net.ParseIP(egressIP).String())
+					if ip := net.ParseIP(egressIP); ip != nil {
+						egressIPs = append(egressIPs, ip.String())
 					}
 				}
 				return egressIPs, nil
@@ -553,6 +554,14 @@ func (c *EgressController) replaceEgressIPs() error {
 	egresses, _ := c.egressLister.List(labels.Everything())
 	for _, egress := range egresses {
 		if !isEgressSchedulable(egress) || egress.Status.EgressNode != c.nodeName || len(egress.Status.EgressIPs) == 0 {
+			continue
+		}
+		result := c.egressIPScheduler.getScheduleResult(egress.Name)
+		if !result.matches(egress) {
+			continue
+		}
+		if _, rejected := result.err.(egressIPClaimError); rejected ||
+			egressIPGroupKey(egress.Spec.EgressIPs) != egressIPGroupKey(egress.Status.EgressIPs) {
 			continue
 		}
 		subnets, err := c.egressSubnetInfos(egress, egress.Status.EgressIPs, true)
@@ -935,14 +944,41 @@ func (c *EgressController) updateEgressStatus(egress *crdv1b2.Egress, egressIPs 
 		backoff.Steps = 1
 	}
 	toUpdate := egress.DeepCopy()
-	var updateErr, getErr error
+	var updateErr error
+	var useV1beta2 bool
 	if err := retry.RetryOnConflict(backoff, func() error {
+		// Refresh only when another attempt follows a conflicting status write.
+		if apierrors.IsConflict(updateErr) {
+			if useV1beta2 {
+				current, err := c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				toUpdate = current
+			} else {
+				legacy, err := c.crdClient.CrdV1beta1().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{})
+				if err != nil {
+					return err
+				}
+				toUpdate = &crdv1b2.Egress{}
+				if err := convertEgressVersion(legacy, crdv1b1.SchemeGroupVersion.String(), crdv1b2.SchemeGroupVersion.String(), toUpdate); err != nil {
+					return err
+				}
+			}
+			if toUpdate.UID != egress.UID || toUpdate.Spec.ExternalIPPool != egress.Spec.ExternalIPPool ||
+				!slices.Equal(toUpdate.Spec.EgressIPs, egress.Spec.EgressIPs) ||
+				!slices.Equal(toUpdate.Spec.IPFamilies, egress.Spec.IPFamilies) {
+				// End this retry loop and return the original conflict to the worker.
+				return nil
+			}
+			updateErr = nil
+		}
 		if compareEgressStatus(&toUpdate.Status, desiredStatus) {
 			return nil
 		}
 		// Check the current object's status before replacing it, including after a conflict refresh.
 		// A v1beta1 status write cannot add a second IP because it retains the stored conversion annotation.
-		useV1beta2 := len(desiredStatus.EgressIPs) > 1 || len(toUpdate.Spec.EgressIPs) > 1 ||
+		useV1beta2 = len(desiredStatus.EgressIPs) > 1 || len(toUpdate.Spec.EgressIPs) > 1 ||
 			len(toUpdate.Spec.IPFamilies) > 1 || len(toUpdate.Status.EgressIPs) > 1
 		// Must make a copy here as we will append more conditions. If it's appended to desiredStatus directly, there
 		// would be duplicate conditions when the function retries.
@@ -958,11 +994,6 @@ func (c *EgressController) updateEgressStatus(egress *crdv1b2.Egress, egressIPs 
 
 		if useV1beta2 {
 			_, updateErr = c.crdClient.CrdV1beta2().Egresses().UpdateStatus(context.TODO(), toUpdate, metav1.UpdateOptions{})
-			if apierrors.IsConflict(updateErr) {
-				if toUpdate, getErr = c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{}); getErr != nil {
-					return getErr
-				}
-			}
 			return updateErr
 		}
 
@@ -973,18 +1004,12 @@ func (c *EgressController) updateEgressStatus(egress *crdv1b2.Egress, egressIPs 
 			return err
 		}
 		_, updateErr = c.crdClient.CrdV1beta1().Egresses().UpdateStatus(context.TODO(), legacy, metav1.UpdateOptions{})
-		if updateErr != nil && apierrors.IsConflict(updateErr) {
-			if legacy, getErr = c.crdClient.CrdV1beta1().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{}); getErr != nil {
-				return getErr
-			}
-			if err := convertEgressVersion(legacy, crdv1b1.SchemeGroupVersion.String(), crdv1b2.SchemeGroupVersion.String(), toUpdate); err != nil {
-				return err
-			}
-		}
-		// Return the error from UPDATE.
 		return updateErr
 	}); err != nil {
 		return err
+	}
+	if updateErr != nil {
+		return updateErr
 	}
 	klog.V(2).InfoS("Updated Egress status", "Egress", egress.Name)
 	metrics.AntreaEgressStatusUpdates.Inc()
@@ -1032,18 +1057,13 @@ func (c *EgressController) syncEgress(egressName string) error {
 	var desiredEgressIPs []string
 	var desiredNode string
 	var scheduleErr error
-	// Only check whether the Egress IP should be assigned to this Node when the Egress is schedulable.
-	// Otherwise, users are responsible for assigning the Egress IP to Nodes.
-	if isEgressSchedulable(egress) {
-		egressIPs, egressNode, err, scheduled := c.egressIPScheduler.GetEgressIPsAndNode(egressName)
-		if scheduled {
-			desiredEgressIPs = egressIPs
-			desiredNode = egressNode
-		} else {
-			scheduleErr = err
+	if len(egress.Spec.EgressIPs) > 0 {
+		result := c.egressIPScheduler.getScheduleResult(egressName)
+		if !result.matches(egress) {
+			// The next scheduling round will notify us when the current spec is evaluated.
+			return nil
 		}
-	} else {
-		desiredEgressIPs = egress.Spec.EgressIPs
+		desiredEgressIPs, desiredNode, scheduleErr = result.ips, result.node, result.err
 	}
 
 	eState, exist := c.getEgressState(egressName)
@@ -1061,12 +1081,8 @@ func (c *EgressController) syncEgress(egressName string) error {
 		}
 		return nil
 	}
-	// Reserve the complete IP group before assigning addresses. This prevents concurrent Egresses
-	// with partially overlapping IPs from installing conflicting tunnel mark flows.
+	// Retry if an overlapping local group still needs to be removed.
 	if err := c.referenceEgressIPs(egressName, desiredEgressIPs); err != nil {
-		if statusErr := c.updateEgressStatus(egress, nil, desiredNode, err); statusErr != nil {
-			return errors.Join(err, statusErr)
-		}
 		return err
 	}
 	if !exist {
