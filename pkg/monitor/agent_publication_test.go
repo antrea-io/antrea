@@ -15,7 +15,9 @@
 package monitor
 
 import (
+	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -23,7 +25,9 @@ import (
 
 	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/rest"
+	cgtesting "k8s.io/client-go/testing"
 
 	"antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 	clientset "antrea.io/antrea/v2/pkg/client/clientset/versioned"
@@ -92,4 +96,22 @@ func TestAgentPublicationCancel(t *testing.T) {
 	case <-time.After(5 * time.Second):
 		t.Fatal("monitor did not return after stopping")
 	}
+}
+
+func TestAgentPublicationRefreshesStaleResourceVersion(t *testing.T) {
+	info := &v1beta1.AntreaAgentInfo{ObjectMeta: metav1.ObjectMeta{Name: "testAgentCRD", ResourceVersion: "2"}}
+	client := fakeclientset.NewSimpleClientset(info)
+	client.PrependReactor("update", "antreaagentinfos", func(action cgtesting.Action) (bool, runtime.Object, error) {
+		report := action.(cgtesting.UpdateAction).GetObject().(*v1beta1.AntreaAgentInfo)
+		if report.ResourceVersion != info.ResourceVersion {
+			return true, nil, errors.New("stale resource version")
+		}
+		return false, nil, nil
+	})
+	monitor := newAgentMonitor(client, t)
+	monitor.agentCRD = info.DeepCopy()
+	monitor.agentCRD.ResourceVersion = "1"
+	require.True(t, monitor.syncAgentCRD(context.Background()))
+	require.Equal(t, info.ResourceVersion, monitor.agentCRD.ResourceVersion)
+	require.NotEmpty(t, monitor.agentCRD.AgentConditions)
 }

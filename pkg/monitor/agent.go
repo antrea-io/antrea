@@ -21,6 +21,7 @@ import (
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
 
 	"antrea.io/antrea/v2/pkg/agent/antreanodeconfig"
@@ -86,39 +87,40 @@ func (monitor *agentMonitor) Run(stopCh <-chan struct{}) {
 	if monitor.antreaNodeConfigSnapshotProvider != nil {
 		ancSnapshotUpdates = monitor.antreaNodeConfigSnapshotProvider.AntreaNodeConfigSnapshotUpdates()
 	}
-	ticker := time.NewTicker(time.Minute)
-	defer ticker.Stop()
-	retryDelay := time.Second
-	retryTimer := time.NewTimer(time.Hour)
-	retryTimer.Stop()
-	defer retryTimer.Stop()
-	var retry <-chan time.Time
-	syncAndScheduleRetry := func() {
-		retryTimer.Stop()
-		if monitor.syncAgentCRD(ctx) {
-			retryDelay = time.Second
-			retry = nil
-			return
+	const syncKey = "agentInfo"
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Second, time.Minute),
+		workqueue.TypedRateLimitingQueueConfig[string]{Name: "agentInfo"},
+	)
+	queue.Add(syncKey)
+	go func() {
+		defer queue.ShutDown()
+		ticker := time.NewTicker(time.Minute)
+		defer ticker.Stop()
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-secNetStatusUpdates:
+			case <-ancSnapshotUpdates:
+			case <-ticker.C:
+			}
+			queue.Add(syncKey)
 		}
-		retryTimer.Reset(retryDelay)
-		retry = retryTimer.C
-		retryDelay = min(retryDelay*2, time.Minute)
-	}
-	syncAndScheduleRetry()
+	}()
 	for {
-		select {
-		case <-secNetStatusUpdates:
-		case <-ancSnapshotUpdates:
-		case <-ticker.C:
-		case <-retry:
-			retry = nil
-		case <-stopCh:
+		key, shutdown := queue.Get()
+		if shutdown {
 			return
 		}
-		if ctx.Err() != nil {
-			return
+		if ctx.Err() == nil {
+			if monitor.syncAgentCRD(ctx) {
+				queue.Forget(key)
+			} else {
+				queue.AddRateLimited(key)
+			}
 		}
-		syncAndScheduleRetry()
+		queue.Done(key)
 	}
 }
 
