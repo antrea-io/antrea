@@ -159,7 +159,6 @@ rules:
     resources:
       - antreaagentinfos
     verbs:
-      - get
       - watch
       - list
       - create
