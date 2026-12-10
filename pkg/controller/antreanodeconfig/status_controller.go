@@ -184,7 +184,7 @@ func (c *StatusController) enqueueNode(node *corev1.Node) {
 		klog.ErrorS(err, "Failed to list AntreaNodeConfigs for Node status update")
 		return
 	}
-	for _, cfg := range nodeconfigutil.MatchingConfigs(node, configs) {
+	if cfg := nodeconfigutil.SelectConfig(node, configs); cfg != nil {
 		c.queue.Add(cfg.Name)
 	}
 }

@@ -201,8 +201,8 @@ func (c *Controller) syncSnapshot() error {
 	var effective *crdv1alpha1.AntreaNodeConfig
 	if listErr != nil {
 		klog.ErrorS(listErr, "Failed to list AntreaNodeConfigs")
-	} else if matched := nodeconfigutil.MatchingConfigs(node, all); len(matched) > 0 {
-		effective = matched[0]
+	} else {
+		effective = nodeconfigutil.SelectConfig(node, all)
 	}
 	next := NewSnapshot(effective, listErr == nil)
 

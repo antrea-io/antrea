@@ -28,20 +28,23 @@ import (
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 )
 
-// MatchingConfigs returns non-terminating configurations selecting the Node,
-// ordered by creation time and then name, with the effective configuration first.
-func MatchingConfigs(node *corev1.Node, configs []*crdv1alpha1.AntreaNodeConfig) []*crdv1alpha1.AntreaNodeConfig {
+// SelectConfig returns the oldest non-terminating configuration matching the Node,
+// using the name to break ties. It returns nil when no configuration matches.
+func SelectConfig(node *corev1.Node, configs []*crdv1alpha1.AntreaNodeConfig) *crdv1alpha1.AntreaNodeConfig {
 	if node == nil {
 		return nil
 	}
+	return selectConfig(node, parseConfigs(configs))
+}
+
+func selectConfig(node *corev1.Node, parsed []parsedConfig) *crdv1alpha1.AntreaNodeConfig {
 	nodeLabels := labels.Set(node.Labels)
-	var matching []*crdv1alpha1.AntreaNodeConfig
-	for _, parsed := range parseConfigs(configs) {
-		if parsed.selector.Matches(nodeLabels) {
-			matching = append(matching, parsed.config)
+	for _, cfg := range parsed {
+		if cfg.selector.Matches(nodeLabels) {
+			return cfg.config
 		}
 	}
-	return matching
+	return nil
 }
 
 // SelectConfigs returns the effective configuration for each Node UID.
@@ -51,14 +54,7 @@ func SelectConfigs(nodes []*corev1.Node, configs []*crdv1alpha1.AntreaNodeConfig
 	parsed := parseConfigs(configs)
 	selected := make(map[types.UID]*crdv1alpha1.AntreaNodeConfig, len(nodes))
 	for _, node := range nodes {
-		nodeLabels := labels.Set(node.Labels)
-		selected[node.UID] = nil
-		for _, cfg := range parsed {
-			if cfg.selector.Matches(nodeLabels) {
-				selected[node.UID] = cfg.config
-				break
-			}
-		}
+		selected[node.UID] = selectConfig(node, parsed)
 	}
 	return selected
 }

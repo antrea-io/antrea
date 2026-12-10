@@ -512,13 +512,13 @@ func TestAgentInfoEventsRouteCurrentMembership(t *testing.T) {
 				}
 				_, err := client.CrdV1beta1().AntreaAgentInfos().Create(context.Background(), info, metav1.CreateOptions{})
 				require.NoError(t, err)
-				want := []string{cfg.Name, shadowed.Name}
+				want := []string{cfg.Name}
 				if !tt.nilBefore {
 					want = append(want, "previous")
 				}
 				assertQueued(t, c, want)
 			}
-			want := []string{cfg.Name, shadowed.Name}
+			want := []string{cfg.Name}
 			if tt.remove {
 				require.NoError(t, client.CrdV1beta1().AntreaAgentInfos().Delete(context.Background(), info.Name, metav1.DeleteOptions{}))
 				if !tt.nilBefore {
