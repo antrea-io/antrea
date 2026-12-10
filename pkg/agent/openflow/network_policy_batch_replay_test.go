@@ -42,25 +42,35 @@ func TestBatchInstallPolicyRuleFlowsFailureRestoresCache(t *testing.T) {
 	// conjunctive actions.
 	sharedAddr := parseAddresses([]string{"192.168.1.41"})[0]
 	fullAddr := parseAddresses([]string{"192.168.1.43"})[0]
+	// ruleAddrs holds the From and To addresses of an egress rule. A rule without To has a single clause, so it is
+	// added to the DENY-ALL rules of its From contexts instead of their actions.
+	type ruleAddrs struct {
+		from, to []string
+	}
+	anyAddr := []string{"0.0.0.0/0"}
 	for _, tc := range []struct {
 		name string
-		// ruleFroms holds the From addresses of each egress rule of the batch.
-		ruleFroms [][]string
+		// rules holds the addresses of each egress rule of the batch.
+		rules     []ruleAddrs
 		addAllErr error
 		expectErr string
 	}{
 		{
-			name:      "OpenFlow bundle fails",
-			ruleFroms: [][]string{{"192.168.1.41", "192.168.1.42"}},
+			name: "OpenFlow bundle fails",
+			rules: []ruleAddrs{
+				{from: []string{"192.168.1.41", "192.168.1.42"}, to: anyAddr},
+				{from: []string{"192.168.1.41"}},
+			},
 			addAllErr: errors.New("fake error"),
 			expectErr: "fake error",
 		},
 		{
-			// The second rule adds itself to the shared context before failing on the full one.
+			// The last rule adds itself to the shared context before failing on the full one.
 			name: "conjunctive action limit exceeded",
-			ruleFroms: [][]string{
-				{"192.168.1.41", "192.168.1.42"},
-				{"192.168.1.41", "192.168.1.43"},
+			rules: []ruleAddrs{
+				{from: []string{"192.168.1.41", "192.168.1.42"}, to: anyAddr},
+				{from: []string{"192.168.1.41"}},
+				{from: []string{"192.168.1.41", "192.168.1.43"}, to: anyAddr},
 			},
 			expectErr: "exceeds the limit",
 		},
@@ -78,12 +88,16 @@ func TestBatchInstallPolicyRuleFlowsFailureRestoresCache(t *testing.T) {
 			f.policyCache = cache.NewIndexer(policyConjKeyFunc, cache.Indexers{priorityIndex: priorityIndexFunc})
 
 			m.EXPECT().AddAll(gomock.Any()).Return(nil).Times(1)
-			bridge.EXPECT().AddFlowsInBundle(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(1)
+			bridge.EXPECT().AddFlowsInBundle(gomock.Any(), gomock.Any(), gomock.Any()).Return(nil).Times(2)
 			require.NoError(t, c.NewDNSPacketInConjunction(1))
+			// The podReconciler adds the Pods selected by FQDN rules to the DNS conjunction before it batch-installs
+			// the rules. As these Pods are then known to the fqdnController, a retry of the rules does not add them
+			// again.
+			require.NoError(t, c.AddAddressToDNSConjunction(1, parseAddresses([]string{"10"})))
 			dnsContexts := maps.Clone(f.globalConjMatchFlowCache)
-			require.Len(t, dnsContexts, 2)
+			require.Len(t, dnsContexts, 3)
 
-			addContext := func(addr types.Address, firstConjID uint32, nActions int) {
+			addContext := func(addr types.Address, firstConjID uint32, nActions int) *conjMatchFlowContext {
 				match := generateAddressConjMatch(EgressRuleTable.GetID(), addr, types.SrcAddress, nil)
 				ctx := &conjMatchFlowContext{
 					conjunctiveMatch:     match,
@@ -98,8 +112,11 @@ func TestBatchInstallPolicyRuleFlowsFailureRestoresCache(t *testing.T) {
 				}
 				ctx.flow = getFlowModMessage(f.conjunctiveMatchFlow(match.tableID, match.matchPairs, match.priority, actions), binding.AddMessage)
 				f.globalConjMatchFlowCache[match.generateGlobalMapKey()] = ctx
+				return ctx
 			}
-			addContext(sharedAddr, 1000, 1)
+			// The shared context already has a DENY-ALL rule, so that the batch adds to existing actions and DENY-ALL
+			// rules.
+			addContext(sharedAddr, 1000, 1).addDenyAllRule(1500)
 			addContext(fullAddr, 2000, maxActionsPerConjMatchFlow)
 
 			// Record the state of every pre-existing context, as the restored cache holds the same context pointers.
@@ -124,15 +141,18 @@ func TestBatchInstallPolicyRuleFlowsFailureRestoresCache(t *testing.T) {
 			before := snapshot()
 
 			var rules []*types.PolicyRule
-			for i, from := range tc.ruleFroms {
-				rules = append(rules, &types.PolicyRule{
+			for i, addrs := range tc.rules {
+				rule := &types.PolicyRule{
 					Direction: v1beta2.DirectionOut,
-					From:      parseAddresses(from),
-					To:        parseAddresses([]string{"0.0.0.0/0"}),
+					From:      parseAddresses(addrs.from),
 					FlowID:    1001 + uint32(i),
 					TableID:   EgressRuleTable.GetID(),
 					PolicyRef: &v1beta2.NetworkPolicyReference{Type: v1beta2.K8sNetworkPolicy, Namespace: "ns1", Name: "np1", UID: "id1"},
-				})
+				}
+				if addrs.to != nil {
+					rule.To = parseAddresses(addrs.to)
+				}
+				rules = append(rules, rule)
 			}
 			if tc.addAllErr != nil {
 				m.EXPECT().AddAll(gomock.Any()).Return(tc.addAllErr).Times(1)

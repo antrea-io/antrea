@@ -17,6 +17,7 @@ package openflow
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -1389,14 +1390,14 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 	var conjunctions []*policyRuleConjunction
 
 	// Contexts already in the cache (e.g. those of the DNS interception conjunction) are realized on OVS and must
-	// survive a rejected bundle, as nothing else would recreate them.
+	// survive a failed batch, as nothing else would recreate them.
 	restoreCache := c.featureNetworkPolicy.snapshotConjMatchFlowCache()
 	for _, rule := range ofPolicyRules {
 		conj := c.featureNetworkPolicy.calculateActionFlowChangesForRule(rule)
 		if err := c.featureNetworkPolicy.addRuleToConjunctiveMatch(conj, rule); err != nil {
 			// Restore the global conjunctive match flow cache since it may have been partially updated, including
 			// by the failed rule.
-			restoreCache(append(conjunctions, conj))
+			restoreCache()
 			return fmt.Errorf("error calculating conjunctive match flows for %s: %w", conj.policyRuleString(), err)
 		}
 		allFlowMessages = append(allFlowMessages, append(conj.actionFlows, conj.metricFlows...)...)
@@ -1424,7 +1425,7 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 	if err := c.ofEntryOperations.AddAll(allFlowMessages); err != nil {
 		// Restore the global conjunctive match flow cache since the OpenFlow bundle, which contains
 		// all the match flows to be installed, was not applied successfully.
-		restoreCache(conjunctions)
+		restoreCache()
 		return err
 	}
 	// Update conjMatchFlowContexts as the expected status.
@@ -1435,38 +1436,31 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 	return nil
 }
 
-// snapshotConjMatchFlowCache records the current globalConjMatchFlowCache and returns a function which restores it,
-// undoing the changes made to it by addRuleToConjunctiveMatch for the provided conjunctions and the match flows
-// recomputed in BatchInstallPolicyRuleFlows.
+// snapshotConjMatchFlowCache records the current globalConjMatchFlowCache, with a copy of each of its contexts, and
+// returns a function which restores it. The restored cache holds the same context pointers, which the clauses of
+// installed policyRuleConjunctions (e.g. the DNS interception conjunction) reference, and each context gets back its
+// saved state. Contexts created after the snapshot are dropped.
 // Neither this method nor the returned function acquires locks. The caller must exclude flow replay and concurrent
 // cache updates throughout the snapshot, batch changes, and restoration. BatchInstallPolicyRuleFlows holds
 // replayMutex.RLock, which excludes ReplayFlows (taking the write lock), and runs before policy workers start.
-func (f *featureNetworkPolicy) snapshotConjMatchFlowCache() func(conjunctions []*policyRuleConjunction) {
-	cache := make(map[string]*conjMatchFlowContext, len(f.globalConjMatchFlowCache))
-	flows := make(map[string]*openflow15.FlowMod, len(f.globalConjMatchFlowCache))
-	for key, ctx := range f.globalConjMatchFlowCache {
-		cache[key] = ctx
-		flows[key] = ctx.flow
+func (f *featureNetworkPolicy) snapshotConjMatchFlowCache() func() {
+	type ctxSnapshot struct {
+		ctx   *conjMatchFlowContext
+		saved conjMatchFlowContext
 	}
-	return func(conjunctions []*policyRuleConjunction) {
-		for _, conj := range conjunctions {
-			if conj == nil {
-				continue
-			}
-			for _, clause := range []*clause{conj.fromClause, conj.toClause, conj.serviceClause} {
-				if clause == nil {
-					continue
-				}
-				for key := range clause.matches {
-					if ctx, found := cache[key]; found {
-						delete(ctx.actions, conj.id)
-						ctx.delDenyAllRule(conj.id)
-					}
-				}
-			}
-		}
-		for key, ctx := range cache {
-			ctx.flow = flows[key]
+	snapshots := make(map[string]ctxSnapshot, len(f.globalConjMatchFlowCache))
+	for key, ctx := range f.globalConjMatchFlowCache {
+		saved := *ctx
+		// The maps are updated in place, so they are copied too.
+		saved.actions = maps.Clone(ctx.actions)
+		saved.denyAllRules = maps.Clone(ctx.denyAllRules)
+		snapshots[key] = ctxSnapshot{ctx: ctx, saved: saved}
+	}
+	return func() {
+		cache := make(map[string]*conjMatchFlowContext, len(snapshots))
+		for key, s := range snapshots {
+			*s.ctx = s.saved
+			cache[key] = s.ctx
 		}
 		f.globalConjMatchFlowCache = cache
 	}
