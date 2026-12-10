@@ -375,7 +375,7 @@ func TestAntreaNodeConfigDisabledStatus(t *testing.T) {
 			return false, err
 		}
 		ready := meta.FindStatusCondition(current.Status.Conditions, "Ready")
-		if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "FeaturesNotReady" ||
+		if ready == nil || ready.Status != metav1.ConditionFalse || ready.Reason != "SecondaryNetworkDisabled" ||
 			ready.ObservedGeneration != current.Generation || current.Status.ObservedGeneration != current.Generation ||
 			current.Status.DesiredNodes == 0 || current.Status.RealizedNodes != 0 || len(current.Finalizers) != 0 {
 			return false, nil
@@ -391,13 +391,8 @@ func TestAntreaNodeConfigDisabledStatus(t *testing.T) {
 				continue
 			}
 			commonReady := meta.FindStatusCondition(common.Conditions, "Ready")
-			if commonReady == nil || commonReady.Status != metav1.ConditionFalse || commonReady.Reason != "FeaturesNotReady" ||
-				commonReady.ObservedGeneration != current.Generation || commonReady.Message != "" || info.SecondaryNetwork == nil {
-				return false, nil
-			}
-			featureReady := meta.FindStatusCondition(info.SecondaryNetwork.Conditions, "Ready")
-			if featureReady == nil || featureReady.Status != metav1.ConditionFalse || featureReady.Reason != "FeatureDisabled" ||
-				featureReady.ObservedGeneration != 0 {
+			if commonReady == nil || commonReady.Status != metav1.ConditionFalse || commonReady.Reason != "SecondaryNetworkDisabled" ||
+				commonReady.ObservedGeneration != current.Generation || commonReady.Message != "" || info.SecondaryNetwork != nil {
 				return false, nil
 			}
 			disabledNodes++

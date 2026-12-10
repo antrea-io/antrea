@@ -62,32 +62,6 @@ func currentANCSnapshot() *antreanodeconfig.Snapshot {
 	return antreanodeconfig.NewSnapshot(&crdv1alpha1.AntreaNodeConfig{ObjectMeta: metav1.ObjectMeta{Name: "current-config", UID: "current-uid", Generation: 2}}, true)
 }
 
-func TestAggregateFeatureConditions(t *testing.T) {
-	for _, tt := range []struct {
-		name     string
-		features []metav1.Condition
-		status   metav1.ConditionStatus
-		reason   string
-	}{
-		{name: "no results", status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults"},
-		{name: "all ready", features: []metav1.Condition{{ObservedGeneration: 4, Status: metav1.ConditionTrue}, {ObservedGeneration: 4, Status: metav1.ConditionTrue}}, status: metav1.ConditionTrue, reason: "Reconciled"},
-		{name: "current unknown", features: []metav1.Condition{{ObservedGeneration: 4, Status: metav1.ConditionUnknown}}, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults"},
-		{name: "older success", features: []metav1.Condition{{ObservedGeneration: 4, Status: metav1.ConditionTrue}, {ObservedGeneration: 3, Status: metav1.ConditionTrue}}, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults"},
-		{name: "older failure", features: []metav1.Condition{{ObservedGeneration: 4, Status: metav1.ConditionTrue}, {ObservedGeneration: 3, Status: metav1.ConditionFalse}}, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults"},
-		{name: "failure beats unknown", features: []metav1.Condition{{ObservedGeneration: 4, Status: metav1.ConditionUnknown}, {ObservedGeneration: 4, Status: metav1.ConditionFalse, Message: "feature error"}}, status: metav1.ConditionFalse, reason: "FeaturesNotReady"},
-		{name: "unknown does not hide failure", features: []metav1.Condition{{ObservedGeneration: 4, Status: metav1.ConditionFalse}, {ObservedGeneration: 4, Status: metav1.ConditionUnknown}}, status: metav1.ConditionFalse, reason: "FeaturesNotReady"},
-		{name: "static override", features: []metav1.Condition{{ObservedGeneration: 4, Status: metav1.ConditionFalse, Reason: "OverriddenByStaticConfig"}, {ObservedGeneration: 4, Status: metav1.ConditionFalse}}, status: metav1.ConditionFalse, reason: "OverriddenByStaticConfig"},
-	} {
-		t.Run(tt.name, func(t *testing.T) {
-			condition := aggregateFeatureConditions(4, tt.features...)
-			assert.Equal(t, tt.status, condition.Status)
-			assert.Equal(t, tt.reason, condition.Reason)
-			assert.Equal(t, int64(4), condition.ObservedGeneration)
-			assert.Empty(t, condition.Message)
-		})
-	}
-}
-
 func TestAntreaNodeConfigPublication(t *testing.T) {
 	for _, tt := range []struct {
 		name          string
@@ -135,7 +109,7 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 			p.report.Conditions[0].ObservedGeneration = 0
 			p.report.Conditions[0].Status = metav1.ConditionFalse
 		}, status: metav1.ConditionFalse, reason: "OverriddenByStaticConfig", featureStatus: metav1.ConditionFalse},
-		{name: "disabled", disabled: true, status: metav1.ConditionFalse, reason: "FeaturesNotReady", featureStatus: metav1.ConditionFalse},
+		{name: "disabled", disabled: true, status: metav1.ConditionFalse, reason: "SecondaryNetworkDisabled"},
 		{name: "ANC deleted", change: func(p *testANCProvider, _ *testSecondaryNetworkProvider) {
 			p.snapshot = antreanodeconfig.NewSnapshot(nil, true)
 		}, noTarget: true, featureStatus: metav1.ConditionUnknown},
@@ -161,16 +135,20 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 			published, err := client.CrdV1beta1().AntreaAgentInfos().Get(context.Background(), info.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.Equal(t, original, secNetProvider.report, "Publication must not mutate feature results")
-			require.NotNil(t, published.SecondaryNetwork)
-			assert.Equal(t, tt.featureStatus, published.SecondaryNetwork.Conditions[0].Status)
-			if tt.featureStatus == metav1.ConditionUnknown {
-				assert.Empty(t, published.SecondaryNetwork.ConfigSource)
-				assert.Zero(t, published.SecondaryNetwork.Conditions[0].ObservedGeneration)
-				assert.Empty(t, published.SecondaryNetwork.CurrentBridge)
-				assert.Empty(t, published.SecondaryNetwork.DesiredBridge)
-			}
-			if tt.featureReason != "" {
-				assert.Equal(t, tt.featureReason, published.SecondaryNetwork.Conditions[0].Reason)
+			if tt.disabled {
+				assert.Nil(t, published.SecondaryNetwork)
+			} else {
+				require.NotNil(t, published.SecondaryNetwork)
+				assert.Equal(t, tt.featureStatus, published.SecondaryNetwork.Conditions[0].Status)
+				if tt.featureStatus == metav1.ConditionUnknown {
+					assert.Empty(t, published.SecondaryNetwork.ConfigSource)
+					assert.Zero(t, published.SecondaryNetwork.Conditions[0].ObservedGeneration)
+					assert.Empty(t, published.SecondaryNetwork.CurrentBridge)
+					assert.Empty(t, published.SecondaryNetwork.DesiredBridge)
+				}
+				if tt.featureReason != "" {
+					assert.Equal(t, tt.featureReason, published.SecondaryNetwork.Conditions[0].Reason)
+				}
 			}
 			if tt.noTarget {
 				assert.Nil(t, published.AntreaNodeConfig)
@@ -192,6 +170,26 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 			assert.Empty(t, published.AntreaNodeConfig.Conditions[0].Message)
 		})
 	}
+}
+
+func TestReplacementANCGetsNewTransitionTime(t *testing.T) {
+	oldTime := metav1.NewTime(time.Now().Add(-time.Hour))
+	info := &v1beta1.AntreaAgentInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: "testAgentCRD"},
+		AntreaNodeConfig: &v1beta1.AntreaNodeConfigStatus{
+			Name: "current-config", UID: "deleted-uid", Conditions: []metav1.Condition{{
+				Type: "Ready", Status: metav1.ConditionTrue, Reason: "Reconciled", LastTransitionTime: oldTime,
+			}},
+		},
+	}
+	monitor := newAgentMonitor(fakeclientset.NewSimpleClientset(info), t)
+	monitor.antreaNodeConfigSnapshotProvider = &testANCProvider{snapshot: currentANCSnapshot()}
+	monitor.secondaryNetworkStatusProvider = &testSecondaryNetworkProvider{report: readySecondaryNetworkReport()}
+	require.True(t, monitor.syncAgentCRD(context.Background()))
+	ready := meta.FindStatusCondition(monitor.agentCRD.AntreaNodeConfig.Conditions, "Ready")
+	require.NotNil(t, ready)
+	assert.Equal(t, metav1.ConditionTrue, ready.Status)
+	assert.True(t, ready.LastTransitionTime.After(oldTime.Time))
 }
 
 func TestSelectionUpdatePublishesBeforeFeatureCompletion(t *testing.T) {

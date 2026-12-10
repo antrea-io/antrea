@@ -385,11 +385,10 @@ the previous Agent's readiness.
 Feature readiness is explicit. AntreaNodeConfig and SecondaryNetwork are unsupported on Windows:
 enabling either feature causes Agent startup to fail, and Windows Agents omit `antreaNodeConfig`
 and `secondaryNetwork` from `AntreaAgentInfo`. If an ANC selects a Windows Node, the Controller
-reports `Ready=False` with reason `UnsupportedNode`. On Linux, disabled SecondaryNetwork reports
-`Ready=False` with reason `FeatureDisabled`. An initializing feature reports `Ready=Unknown`
-with reason `ConfigurationUnavailable`. A missing `secondaryNetwork` object or missing
-`Ready` Condition is also unavailable, not disabled.
-No separate `configurationEnabled` flag is needed.
+reports `Ready=False` with reason `UnsupportedNode`. On Linux, when SecondaryNetwork is disabled, the Agent
+omits `secondaryNetwork`. Any selected ANC reports `Ready=False` with reason
+`SecondaryNetworkDisabled`, including an ANC with an empty bridge spec. An initializing feature reports `Ready=Unknown`
+with reason `ConfigurationUnavailable` until it has a reconciliation result.
 
 If static configuration creates `br-secondary` while the ANC requests `br1`, the
 `secondaryNetwork` feature still reports the static configuration's own readiness with
