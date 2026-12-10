@@ -217,7 +217,7 @@ func run(o *Options) error {
 	controllerQuerier := querier.NewControllerQuerier(networkPolicyController, o.config.APIPort)
 
 	externalNodeEnabled := features.DefaultFeatureGate.Enabled(features.ExternalNode)
-	controllerMonitor := monitor.NewControllerMonitor(crdClient, client.CoreV1().Nodes(), nodeInformer, externalNodeInformer, controllerQuerier, externalNodeEnabled)
+	controllerMonitor := monitor.NewControllerMonitor(crdClient, nodeInformer, externalNodeInformer, controllerQuerier, externalNodeEnabled)
 	var nodeConfigStatusController *antreanodeconfig.StatusController
 	if features.DefaultFeatureGate.Enabled(features.AntreaNodeConfig) {
 		antreaNodeConfigInformer := crdInformerFactory.Crd().V1alpha1().AntreaNodeConfigs()
