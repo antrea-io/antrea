@@ -237,7 +237,7 @@ func (aq agentQuerier) GetAgentInfo(agentInfo *v1beta1.AntreaAgentInfo, partial 
 	if !partial {
 		agentInfo.Version = querier.GetVersion()
 		agentInfo.PodRef = querier.GetSelfPod()
-		agentInfo.NodeRef = querier.GetSelfNode(true, aq.nodeConfig.Name)
+		agentInfo.NodeRef = aq.getNodeRef()
 		// Make a new string slice instead of appending agentInfo.NodeSubnets directly to avoid duplicate CIDRs.
 		nodeSubnets := make([]string, 0)
 		if aq.nodeConfig.PodIPv4CIDR != nil {
@@ -251,6 +251,22 @@ func (aq agentQuerier) GetAgentInfo(agentInfo *v1beta1.AntreaAgentInfo, partial 
 		agentInfo.APIPort = aq.apiPort
 		agentInfo.NodePortLocalPortRange = aq.nplRange
 		agentInfo.NetworkInfo = aq.getNetworkInfo()
+	}
+}
+
+func (aq agentQuerier) getNodeRef() v1.ObjectReference {
+	if aq.nodeConfig.Type == config.ExternalNode {
+		return v1.ObjectReference{
+			Kind:      "ExternalNode",
+			Namespace: aq.nodeConfig.Namespace,
+			Name:      aq.nodeConfig.Name,
+			UID:       aq.nodeConfig.UID,
+		}
+	}
+	return v1.ObjectReference{
+		Kind: "Node",
+		Name: aq.nodeConfig.Name,
+		UID:  aq.nodeConfig.UID,
 	}
 }
 
