@@ -274,6 +274,20 @@ Starting with Antrea v2.7, the following restrictions apply when using `ipam.ant
 **Note:** these two restrictions were introduced in Antrea v2.7. Previous versions
 of Antrea silently ignore the extra IP addresses and pools of the same family.
 
+##### Multiple IPPools on a Pod (primary network)
+
+The `ipam.antrea.io/ippools` annotation (on the Pod, Namespace, or PodTemplate)
+may list several IPPools separated by commas. For **primary** Pod networking,
+Antrea allocates **at most one IPv4 and one IPv6 address** per Pod. Pools are
+consulted in list order:
+
+- For dual-stack, list one IPv4 pool and one IPv6 pool to obtain one address per
+  family.
+- Multiple pools of the **same** IP family act as **ordered fallbacks**: Antrea
+  allocates from the first pool in that family that has free addresses, then
+  stops for that family. Additional pools of the same family are used only when
+  earlier pools are exhausted.
+
 #### Persistent IP for StatefulSet Pod (available since Antrea 1.5)
 
 A StatefulSet Pod's IP will be kept after Pod restarts, when the IP is allocated from the
@@ -391,10 +405,26 @@ To allocate an IPv6 address from an IPv6 IPPool:
 }
 ```
 
-Multiple IPPools can be specified to allocate multiple IPs from each IPPool for
-the secondary network. For example, you can specify one IPPool to allocate an
-IPv4 address and another IPPool to allocate an IPv6 address in the dual-stack
-case.
+Multiple IPPools can be listed in the `ippools` field. **Secondary** network IPAM
+behavior differs from **primary** Pod IPAM when several pools are listed:
+
+| | Primary Pod (`ipam.antrea.io/ippools`) | Secondary network CNI (`ippools`) |
+| --- | --- | --- |
+| Same IP family | At most **one** address; extra pools are **ordered fallbacks** when earlier pools are exhausted | **One address per listed pool** (when allocation succeeds) |
+| Dual-stack | One IPv4 + one IPv6 when one pool per family is listed | One IPv4 + one IPv6 when one pool per family is listed |
+| Exhausted pool | Try the next pool of that family | Skip that pool and try the next in the list |
+
+For example, you can specify one IPPool to allocate an IPv4 address and another
+IPPool to allocate an IPv6 address in the dual-stack case. You can also list
+multiple IPv4 (or IPv6) pools on a **single** secondary attachment to obtain
+multiple addresses of the same family on one interface (for example, addresses
+from different subnets). That multi-pool, same-family pattern is **not** how
+primary Pod IPAM uses multiple pools; see [Multiple IPPools on a Pod (primary
+network)](#multiple-ippools-on-a-pod-primary-network) above.
+
+If you need several subnets on secondary interfaces but only one address per
+subnet, prefer multiple secondary network attachments (typically one IPPool per
+attachment) instead of relying on primary-style fallback semantics.
 
 ```json
 {
