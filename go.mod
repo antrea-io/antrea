@@ -41,7 +41,7 @@ require (
 	github.com/onsi/ginkgo/v2 v2.28.3
 	github.com/onsi/gomega v1.40.0
 	github.com/osrg/gobgp/v3 v3.37.0
-	github.com/pkg/sftp v1.13.10
+	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/client_golang v1.23.2
 	github.com/prometheus/common v0.67.5
 	github.com/sirupsen/logrus v1.9.4
