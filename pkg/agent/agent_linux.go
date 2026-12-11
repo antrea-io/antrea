@@ -36,6 +36,9 @@ import (
 )
 
 var (
+	prepareHostInterfaceConnectionFn = util.PrepareHostInterfaceConnection
+	clearHostInterfaceRenameMarkerFn = util.ClearHostInterfaceRenameMarker
+
 	// getInterfaceByName is meant to be overridden for testing.
 	getInterfaceByName = net.InterfaceByName
 
@@ -134,7 +137,7 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 	// OVS will default to the lowest MTU among all existing bridge ports, including container
 	// ports. There may be some existing workloads with a lower MTU, and using that lower value
 	// may impact host connectivity.
-	bridgedUplinkName, exists, err := util.PrepareHostInterfaceConnection(
+	bridgedUplinkName, exists, err := prepareHostInterfaceConnectionFn(
 		i.ovsBridgeClient,
 		uplinkNetConfig.Name,
 		int32(i.nodeConfig.HostInterfaceOFPort),
@@ -145,6 +148,9 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 		return err
 	}
 	if exists {
+		if err := clearHostInterfaceRenameMarkerFn(bridgedUplinkName); err != nil {
+			klog.ErrorS(err, "Failed to clear rename marker on existing uplink", "interface", bridgedUplinkName)
+		}
 		return nil
 	}
 
@@ -154,14 +160,17 @@ func (i *Initializer) ConnectUplinkToOVSBridge() error {
 		return fmt.Errorf("failed to add uplink port %s: err=%w", bridgedUplinkName, err)
 	}
 	// Add newly created uplinkInterface to interface cache.
-	uplinkInterface := interfacestore.NewUplinkInterface(bridgedUplinkName)
 	uplinkOFPort, err := i.ovsBridgeClient.GetOFPort(bridgedUplinkName)
 	if err != nil {
 		return fmt.Errorf("failed to get uplink ofport %s: err=%w", bridgedUplinkName, err)
 	}
 	klog.InfoS("Allocated OpenFlow port for uplink interface", "port", bridgedUplinkName, "ofPort", uplinkOFPort)
+	uplinkInterface := interfacestore.NewUplinkInterface(bridgedUplinkName)
 	uplinkInterface.OVSPortConfig = &interfacestore.OVSPortConfig{uplinkPortUUID, uplinkOFPort} //nolint: govet
 	i.ifaceStore.AddInterface(uplinkInterface)
+	if err := clearHostInterfaceRenameMarkerFn(bridgedUplinkName); err != nil {
+		klog.ErrorS(err, "Failed to clear rename marker on uplink", "interface", bridgedUplinkName)
+	}
 	return nil
 }
 
