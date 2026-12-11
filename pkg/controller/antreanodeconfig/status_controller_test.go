@@ -134,12 +134,12 @@ func TestCalculateStatus(t *testing.T) {
 		}, wantStatus: metav1.ConditionUnknown, wantReason: "ConfigurationUnavailable"},
 		{name: "feature failure", change: func(_ *crdv1alpha1.AntreaNodeConfig, _ *corev1.Node, info *crdv1beta1.AntreaAgentInfo) {
 			info.AntreaNodeConfig.Conditions[0].Status = metav1.ConditionFalse
-			info.AntreaNodeConfig.Conditions[0].Reason = "FeaturesNotReady"
-		}, wantStatus: metav1.ConditionFalse, wantReason: "FeaturesNotReady", wantMessage: "Some features are not ready; check feature conditions in the selected Nodes' AntreaAgentInfo resources"},
+			info.AntreaNodeConfig.Conditions[0].Reason = "SecondaryNetworkNotReady"
+		}, wantStatus: metav1.ConditionFalse, wantReason: "SecondaryNetworkNotReady", wantMessage: "Secondary network configuration is not ready; check secondaryNetwork conditions in the selected Nodes' AntreaAgentInfo resources"},
 		{name: "waiting for feature", change: func(_ *crdv1alpha1.AntreaNodeConfig, _ *corev1.Node, info *crdv1beta1.AntreaAgentInfo) {
 			info.AntreaNodeConfig.Conditions[0].Status = metav1.ConditionUnknown
-			info.AntreaNodeConfig.Conditions[0].Reason = "WaitingForFeatureResults"
-		}, wantStatus: metav1.ConditionUnknown, wantReason: "WaitingForFeatureResults"},
+			info.AntreaNodeConfig.Conditions[0].Reason = "WaitingForSecondaryNetworkStatus"
+		}, wantStatus: metav1.ConditionUnknown, wantReason: "WaitingForSecondaryNetworkStatus"},
 		{name: "static override", change: func(_ *crdv1alpha1.AntreaNodeConfig, _ *corev1.Node, info *crdv1beta1.AntreaAgentInfo) {
 			info.AntreaNodeConfig.Conditions[0].Status = metav1.ConditionFalse
 			info.AntreaNodeConfig.Conditions[0].Reason = "OverriddenByStaticConfig"

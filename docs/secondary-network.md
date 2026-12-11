@@ -240,10 +240,10 @@ Agent, including evaluations that produce `False` or `Unknown`. Each ANC-backed 
 for static configuration or when a stale ANC result is discarded. A discarded result also
 has its `configSource` and bridge names omitted. The Agent accepts a feature result only
 for the selected ANC UID and generation; a late result from another incarnation or an older
-generation cannot realize the current target. While a feature has no current result, the
-common Condition is `Unknown` with reason `WaitingForFeatureResults`, even if an earlier
-version was ready.
-A current feature failure produces common `Ready=False` with reason `FeaturesNotReady`.
+generation cannot realize the current target. While secondary network has no current result,
+the common Condition is `Unknown` with reason `WaitingForSecondaryNetworkStatus`, even if an
+earlier version was ready. A current secondary network failure produces common `Ready=False`
+with reason `SecondaryNetworkNotReady`.
 The Agent updates the target and its feature results together in one AgentInfo report.
 No matching ANC means the common `antreaNodeConfig` field is omitted, while feature
 status can still report static configuration or bridge cleanup. When no secondary
@@ -264,8 +264,10 @@ Reports for a different ANC UID or generation produce `Ready=Unknown` with reaso
 
 Static bridge readiness and ANC readiness are independent. A successfully reconciled
 static bridge reports secondary network `Ready=True` with `configSource: AgentConfig`. If a
-matching ANC is overridden by that static configuration, the Controller reports ANC
-`Ready=False` with reason `OverriddenByStaticConfig` instead of counting the Node as realized.
+matching ANC configures a secondary network bridge and is overridden by that static configuration,
+the Controller reports ANC `Ready=False` with reason `OverriddenByStaticConfig` instead of
+counting the Node as realized. If the ANC does not configure a secondary network bridge, static
+secondary network configuration does not prevent the ANC from reporting `Ready=True`.
 ANC `Ready` covers the Nodes for which this ANC takes precedence. Overlapping node selectors
 are valid and resolved by precedence. Matching Nodes which select an older ANC are excluded
 from `desiredNodes` and do not affect `Ready`. An ANC with no selected Nodes reports
@@ -284,7 +286,7 @@ interfaces are released, host networking is restored, and bridge cleanup succeed
 Agent reports feature `Ready=True`. Operational errors produce feature `Ready=False` with
 reason `ReconcileFailed`; the feature Condition message contains the error. Both pending
 cleanup and operational failures produce common and aggregate ANC `Ready=False` with reason
-`FeaturesNotReady`.
+`SecondaryNetworkNotReady`.
 Keep the AntreaNodeConfig and SecondaryNetwork features enabled until cleanup completes.
 
 The common ANC Condition in each Agent report always leaves `message` empty. The aggregate
@@ -386,8 +388,9 @@ Feature readiness is explicit. AntreaNodeConfig and SecondaryNetwork are unsuppo
 enabling either feature causes Agent startup to fail, and Windows Agents omit `antreaNodeConfig`
 and `secondaryNetwork` from `AntreaAgentInfo`. If an ANC selects a Windows Node, the Controller
 reports `Ready=False` with reason `UnsupportedNode`. On Linux, when SecondaryNetwork is disabled, the Agent
-omits `secondaryNetwork`. Any selected ANC reports `Ready=False` with reason
-`SecondaryNetworkDisabled`, including an ANC with an empty bridge spec. An initializing feature reports `Ready=Unknown`
+omits `secondaryNetwork`. A selected ANC that configures a secondary network bridge reports
+`Ready=False` with reason `SecondaryNetworkDisabled`, while a selected ANC without secondary
+network bridge configuration reports `Ready=True`. An initializing feature reports `Ready=Unknown`
 with reason `ConfigurationUnavailable` until it has a reconciliation result.
 
 If static configuration creates `br-secondary` while the ANC requests `br1`, the
@@ -420,8 +423,8 @@ status:
     status: "False"
     observedGeneration: 2
     lastTransitionTime: "2026-10-29T09:05:05Z"
-    reason: FeaturesNotReady
-    message: Some features are not ready; check feature conditions in the selected Nodes' AntreaAgentInfo resources
+    reason: SecondaryNetworkNotReady
+    message: Secondary network configuration is not ready; check secondaryNetwork conditions in the selected Nodes' AntreaAgentInfo resources
 ```
 
 The AgentInfo for `node-a` identifies the same configuration UID. Its `secondaryNetwork`

@@ -184,7 +184,7 @@ func (p *testSecondaryNetworkProvider) GetSecondaryNetworkStatus() *agenttypes.S
 	if uid == "" {
 		uid = "current-uid"
 	}
-	return &agenttypes.SecondaryNetworkStatus{SecondaryNetworkStatus: p.report.DeepCopy(), ConfigUID: uid}
+	return &agenttypes.SecondaryNetworkStatus{SecondaryNetworkStatus: *p.report.DeepCopy(), ConfigUID: uid}
 }
 func (p *testSecondaryNetworkProvider) SecondaryNetworkStatusUpdates() <-chan struct{} { return nil }
 

@@ -349,8 +349,8 @@ func calculateStatus(cfg *crdv1alpha1.AntreaNodeConfig, selectedConfigs map[type
 	}
 	if aggregate.Status == metav1.ConditionTrue {
 		aggregate.Message = "Configuration has been realized on all selected Nodes"
-	} else if aggregate.Reason == "FeaturesNotReady" {
-		aggregate.Message = "Some features are not ready; check feature conditions in the selected Nodes' AntreaAgentInfo resources"
+	} else if aggregate.Reason == "SecondaryNetworkNotReady" {
+		aggregate.Message = "Secondary network configuration is not ready; check secondaryNetwork conditions in the selected Nodes' AntreaAgentInfo resources"
 	} else if aggregate.Reason == "UnsupportedNode" {
 		aggregate.Message = "AntreaNodeConfig is not supported on Windows Nodes"
 	}

@@ -59,7 +59,14 @@ func (p *testANCProvider) set(snapshot *antreanodeconfig.Snapshot) {
 }
 
 func currentANCSnapshot() *antreanodeconfig.Snapshot {
-	return antreanodeconfig.NewSnapshot(&crdv1alpha1.AntreaNodeConfig{ObjectMeta: metav1.ObjectMeta{Name: "current-config", UID: "current-uid", Generation: 2}}, true)
+	return antreanodeconfig.NewSnapshot(&crdv1alpha1.AntreaNodeConfig{
+		ObjectMeta: metav1.ObjectMeta{Name: "current-config", UID: "current-uid", Generation: 2},
+		Spec: crdv1alpha1.AntreaNodeConfigSpec{
+			SecondaryNetwork: &crdv1alpha1.SecondaryNetworkConfig{
+				OVSBridges: []crdv1alpha1.OVSBridgeConfig{{BridgeName: "br-current"}},
+			},
+		},
+	}, true)
 }
 
 func TestAntreaNodeConfigPublication(t *testing.T) {
@@ -81,25 +88,25 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 			p.report.Conditions[0].Status = metav1.ConditionFalse
 			p.report.Conditions[0].Reason = "BridgeInUse"
 			p.report.Conditions[0].Message = "old bridge still has Pods"
-		}, status: metav1.ConditionFalse, reason: "FeaturesNotReady", featureStatus: metav1.ConditionFalse},
+		}, status: metav1.ConditionFalse, reason: "SecondaryNetworkNotReady", featureStatus: metav1.ConditionFalse},
 		{name: "old generation", change: func(_ *testANCProvider, p *testSecondaryNetworkProvider) {
 			p.report.Conditions[0].ObservedGeneration--
-		}, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults", featureStatus: metav1.ConditionUnknown},
+		}, status: metav1.ConditionUnknown, reason: "WaitingForSecondaryNetworkStatus", featureStatus: metav1.ConditionUnknown},
 		{name: "recreated ANC same generation", change: func(p *testANCProvider, _ *testSecondaryNetworkProvider) {
 			p.snapshot.AntreaNodeConfig.UID = "new-uid"
-		}, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults", featureStatus: metav1.ConditionUnknown},
-		{name: "missing feature", change: func(_ *testANCProvider, p *testSecondaryNetworkProvider) { p.report = nil }, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults", featureStatus: metav1.ConditionUnknown},
+		}, status: metav1.ConditionUnknown, reason: "WaitingForSecondaryNetworkStatus", featureStatus: metav1.ConditionUnknown},
+		{name: "missing feature", change: func(_ *testANCProvider, p *testSecondaryNetworkProvider) { p.report = nil }, status: metav1.ConditionUnknown, reason: "WaitingForSecondaryNetworkStatus", featureStatus: metav1.ConditionUnknown},
 		{name: "idle pre-ANC result waits for new ANC", change: func(_ *testANCProvider, p *testSecondaryNetworkProvider) {
 			p.report.ConfigSource = ""
 			p.report.CurrentBridge = ""
 			p.report.Conditions[0].ObservedGeneration = 0
-		}, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults", featureStatus: metav1.ConditionUnknown, featureReason: "ConfigurationUnavailable"},
+		}, status: metav1.ConditionUnknown, reason: "WaitingForSecondaryNetworkStatus", featureStatus: metav1.ConditionUnknown, featureReason: "ConfigurationUnavailable"},
 		{name: "non-ANC bridge drain preserved while new ANC pending", change: func(_ *testANCProvider, p *testSecondaryNetworkProvider) {
 			p.report.ConfigSource = ""
 			p.report.Conditions[0].Status = metav1.ConditionFalse
 			p.report.Conditions[0].Reason = "BridgeInUse"
 			p.report.Conditions[0].ObservedGeneration = 0
-		}, status: metav1.ConditionUnknown, reason: "WaitingForFeatureResults", featureStatus: metav1.ConditionFalse, featureReason: "BridgeInUse"},
+		}, status: metav1.ConditionUnknown, reason: "WaitingForSecondaryNetworkStatus", featureStatus: metav1.ConditionFalse, featureReason: "BridgeInUse"},
 		{name: "static success", change: func(_ *testANCProvider, p *testSecondaryNetworkProvider) {
 			p.report.ConfigSource = v1beta1.SecondaryNetworkConfigSourceAgentConfig
 			p.report.Conditions[0].ObservedGeneration = 0
@@ -109,7 +116,15 @@ func TestAntreaNodeConfigPublication(t *testing.T) {
 			p.report.Conditions[0].ObservedGeneration = 0
 			p.report.Conditions[0].Status = metav1.ConditionFalse
 		}, status: metav1.ConditionFalse, reason: "OverriddenByStaticConfig", featureStatus: metav1.ConditionFalse},
-		{name: "disabled", disabled: true, status: metav1.ConditionFalse, reason: "SecondaryNetworkDisabled"},
+		{name: "static config does not override ANC without secondary network", change: func(anc *testANCProvider, p *testSecondaryNetworkProvider) {
+			anc.snapshot.AntreaNodeConfig.Spec.SecondaryNetwork = nil
+			p.report.ConfigSource = v1beta1.SecondaryNetworkConfigSourceAgentConfig
+			p.report.Conditions[0].ObservedGeneration = 0
+		}, status: metav1.ConditionTrue, reason: "Reconciled", featureStatus: metav1.ConditionTrue},
+		{name: "disabled with secondary network configured", disabled: true, status: metav1.ConditionFalse, reason: "SecondaryNetworkDisabled"},
+		{name: "disabled without secondary network configured", change: func(anc *testANCProvider, _ *testSecondaryNetworkProvider) {
+			anc.snapshot.AntreaNodeConfig.Spec.SecondaryNetwork = nil
+		}, disabled: true, status: metav1.ConditionTrue, reason: "Reconciled"},
 		{name: "ANC deleted", change: func(p *testANCProvider, _ *testSecondaryNetworkProvider) {
 			p.snapshot = antreanodeconfig.NewSnapshot(nil, true)
 		}, noTarget: true, featureStatus: metav1.ConditionUnknown},

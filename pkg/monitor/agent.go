@@ -41,6 +41,7 @@ type agentMonitor struct {
 	apiCertData []byte
 	// agentCRD is the desired state of agent monitoring CRD which agentMonitor expects.
 	agentCRD *v1beta1.AntreaAgentInfo
+	queue    workqueue.TypedRateLimitingInterface[string]
 }
 
 // SecondaryNetworkStatusProvider exposes the latest secondary network reconciliation result.
@@ -88,13 +89,14 @@ func (monitor *agentMonitor) Run(stopCh <-chan struct{}) {
 		ancSnapshotUpdates = monitor.antreaNodeConfigSnapshotProvider.AntreaNodeConfigSnapshotUpdates()
 	}
 	const syncKey = "agentInfo"
-	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+	monitor.queue = workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Second, time.Minute),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: "agentInfo"},
 	)
-	queue.Add(syncKey)
+	defer monitor.queue.ShutDown()
+	monitor.queue.Add(syncKey)
 	go func() {
-		defer queue.ShutDown()
+		defer monitor.queue.ShutDown()
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for {
@@ -105,23 +107,32 @@ func (monitor *agentMonitor) Run(stopCh <-chan struct{}) {
 			case <-ancSnapshotUpdates:
 			case <-ticker.C:
 			}
-			queue.Add(syncKey)
+			monitor.queue.Add(syncKey)
 		}
 	}()
-	for {
-		key, shutdown := queue.Get()
-		if shutdown {
-			return
-		}
-		if ctx.Err() == nil {
-			if monitor.syncAgentCRD(ctx) {
-				queue.Forget(key)
-			} else {
-				queue.AddRateLimited(key)
-			}
-		}
-		queue.Done(key)
+	for monitor.processNextWorkItem(ctx) {
 	}
+}
+
+func (monitor *agentMonitor) processNextWorkItem(ctx context.Context) bool {
+	key, shutdown := monitor.queue.Get()
+	if shutdown {
+		return false
+	}
+	defer monitor.queue.Done(key)
+
+	if ctx.Err() != nil {
+		return false
+	}
+	if monitor.syncAgentCRD(ctx) {
+		monitor.queue.Forget(key)
+	} else {
+		if ctx.Err() != nil {
+			return false
+		}
+		monitor.queue.AddRateLimited(key)
+	}
+	return true
 }
 
 func (monitor *agentMonitor) syncAgentCRD(ctx context.Context) bool {
@@ -131,6 +142,10 @@ func (monitor *agentMonitor) syncAgentCRD(ctx context.Context) bool {
 			return true
 		}
 		klog.ErrorS(err, "Failed to partially update agent monitoring CRD")
+		// Discard the cached copy and fall through to refresh and perform a full update
+		// immediately in the same sync, so stale resourceVersion conflicts or recreated
+		// AgentInfo objects recover without waiting for backoff. If the API server is
+		// unavailable, getAgentCRD fails immediately and the workqueue retries with backoff.
 		monitor.agentCRD = nil
 	}
 

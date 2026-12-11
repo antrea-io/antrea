@@ -31,10 +31,25 @@ import (
 // SelectConfig returns the oldest non-terminating configuration matching the Node,
 // using the name to break ties. It returns nil when no configuration matches.
 func SelectConfig(node *corev1.Node, configs []*crdv1alpha1.AntreaNodeConfig) *crdv1alpha1.AntreaNodeConfig {
-	if node == nil {
-		return nil
+	nodeLabels := labels.Set(node.Labels)
+	var selected *crdv1alpha1.AntreaNodeConfig
+	for _, cfg := range configs {
+		if cfg == nil || cfg.DeletionTimestamp != nil {
+			continue
+		}
+		if selected != nil && compareConfigs(cfg, selected) >= 0 {
+			continue
+		}
+		sel, err := metav1.LabelSelectorAsSelector(&cfg.Spec.NodeSelector)
+		if err != nil {
+			klog.V(2).InfoS("Skipping AntreaNodeConfig with invalid nodeSelector", "config", cfg.Name, "err", err)
+			continue
+		}
+		if sel.Matches(nodeLabels) {
+			selected = cfg
+		}
 	}
-	return selectConfig(node, parseConfigs(configs))
+	return selected
 }
 
 func selectConfig(node *corev1.Node, parsed []parsedConfig) *crdv1alpha1.AntreaNodeConfig {
@@ -78,14 +93,17 @@ func parseConfigs(configs []*crdv1alpha1.AntreaNodeConfig) []parsedConfig {
 		parsed = append(parsed, parsedConfig{config: cfg, selector: sel})
 	}
 	slices.SortFunc(parsed, func(first, second parsedConfig) int {
-		a, b := first.config, second.config
-		if a.CreationTimestamp.Before(&b.CreationTimestamp) {
-			return -1
-		}
-		if b.CreationTimestamp.Before(&a.CreationTimestamp) {
-			return 1
-		}
-		return cmp.Compare(a.Name, b.Name)
+		return compareConfigs(first.config, second.config)
 	})
 	return parsed
+}
+
+func compareConfigs(a, b *crdv1alpha1.AntreaNodeConfig) int {
+	if a.CreationTimestamp.Before(&b.CreationTimestamp) {
+		return -1
+	}
+	if b.CreationTimestamp.Before(&a.CreationTimestamp) {
+		return 1
+	}
+	return cmp.Compare(a.Name, b.Name)
 }

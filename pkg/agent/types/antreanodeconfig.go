@@ -23,7 +23,7 @@ import (
 // SecondaryNetworkStatus associates one reconciliation result with its actual ANC target.
 // ConfigUID is internal so an older result cannot be attributed to a newer public target.
 type SecondaryNetworkStatus struct {
-	*crdv1beta1.SecondaryNetworkStatus
+	crdv1beta1.SecondaryNetworkStatus
 	ConfigUID types.UID
 }
 
@@ -32,7 +32,9 @@ func (s *SecondaryNetworkStatus) DeepCopy() *SecondaryNetworkStatus {
 	if s == nil {
 		return nil
 	}
-	return &SecondaryNetworkStatus{SecondaryNetworkStatus: s.SecondaryNetworkStatus.DeepCopy(), ConfigUID: s.ConfigUID}
+	out := &SecondaryNetworkStatus{ConfigUID: s.ConfigUID}
+	s.SecondaryNetworkStatus.DeepCopyInto(&out.SecondaryNetworkStatus)
+	return out
 }
 
 // OVSBridgeConfig describes a single OVS bridge and its uplink interfaces.

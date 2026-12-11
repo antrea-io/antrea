@@ -198,7 +198,7 @@ func TestAntreaNodeConfigStatus(t *testing.T) {
 		cfg = update(t, func(current *crdv1alpha1.AntreaNodeConfig) {
 			current.Spec.SecondaryNetwork.OVSBridges[0].PhysicalInterfaces = []crdv1alpha1.OVSPhysicalInterfaceConfig{{Name: "missing-status"}}
 		})
-		failed := waitStatus(t, cfg.Generation, metav1.ConditionFalse, "FeaturesNotReady")
+		failed := waitStatus(t, cfg.Generation, metav1.ConditionFalse, "SecondaryNetworkNotReady")
 		assert.Zero(t, failed.Status.RealizedNodes)
 		cfg = update(t, func(current *crdv1alpha1.AntreaNodeConfig) {
 			current.Spec.SecondaryNetwork.OVSBridges[0].PhysicalInterfaces = nil
@@ -215,7 +215,7 @@ func TestAntreaNodeConfigStatus(t *testing.T) {
 		require.NoError(t, data.verifySecondaryInterfaces(t, ipFamilyIPv4), "Wait for a secondary interface before requesting cleanup")
 		uid := cfg.UID
 		cfg = update(t, func(current *crdv1alpha1.AntreaNodeConfig) { current.Spec.SecondaryNetwork = nil })
-		blocked := waitStatus(t, cfg.Generation, metav1.ConditionFalse, "FeaturesNotReady")
+		blocked := waitStatus(t, cfg.Generation, metav1.ConditionFalse, "SecondaryNetworkNotReady")
 		assert.Equal(t, uid, blocked.UID)
 		assert.Nil(t, blocked.Spec.SecondaryNetwork)
 		assert.Equal(t, int32(1), blocked.Status.DesiredNodes)
@@ -239,7 +239,7 @@ func TestAntreaNodeConfigStatus(t *testing.T) {
 				info.AntreaNodeConfig.UID == uid && ready != nil && ready.ObservedGeneration == cfg.Generation &&
 				ready.Status == metav1.ConditionFalse && ready.Reason == "BridgeInUse", nil
 		}))
-		blocked = waitStatus(t, cfg.Generation, metav1.ConditionFalse, "FeaturesNotReady")
+		blocked = waitStatus(t, cfg.Generation, metav1.ConditionFalse, "SecondaryNetworkNotReady")
 		assert.Equal(t, uid, blocked.UID)
 		info, err := e2eData.CRDClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, nodeName, metav1.GetOptions{})
 		require.NoError(t, err)

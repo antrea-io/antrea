@@ -57,7 +57,7 @@ func (c *Controller) updateSecondaryNetworkStatus(snap *antreanodeconfig.Snapsho
 		return
 	}
 
-	report := &agenttypes.SecondaryNetworkStatus{SecondaryNetworkStatus: &crdv1beta1.SecondaryNetworkStatus{}}
+	report := &agenttypes.SecondaryNetworkStatus{}
 	var generation int64
 	if staticConfig {
 		report.ConfigSource = crdv1beta1.SecondaryNetworkConfigSourceAgentConfig

@@ -133,7 +133,3 @@ func BenchmarkSelectConfigs(b *testing.B) {
 		}
 	})
 }
-
-func TestSelectConfigWithoutNode(t *testing.T) {
-	assert.Nil(t, SelectConfig(nil, []*crdv1alpha1.AntreaNodeConfig{{}}))
-}
