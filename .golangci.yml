@@ -2,7 +2,7 @@
 version: "2"
 run:
   tests: true
-  timeout: 15m
+  timeout: 20m
 linters:
   default: none
   enable:
