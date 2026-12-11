@@ -20,6 +20,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 	"antrea.io/antrea/v2/pkg/querier"
+	"antrea.io/antrea/v2/pkg/util/env"
 )
 
 const (
@@ -48,6 +49,15 @@ func NewControllerQuerier(networkPolicyInfoQuerier querier.ControllerNetworkPoli
 // getNetworkPolicyInfoQuerier gets current network policy info querier.
 func (cq controllerQuerier) getNetworkPolicyInfoQuerier() querier.ControllerNetworkPolicyInfoQuerier {
 	return cq.networkPolicyInfoQuerier
+}
+
+// getSelfNode gets current node.
+func (cq controllerQuerier) getSelfNode() v1.ObjectReference {
+	nodeName, _ := env.GetNodeName()
+	if nodeName == "" {
+		return v1.ObjectReference{}
+	}
+	return v1.ObjectReference{Kind: "Node", Name: nodeName}
 }
 
 // getService gets current service.
@@ -84,7 +94,7 @@ func (cq controllerQuerier) GetControllerInfo(controllerInfo *v1beta1.AntreaCont
 	if !partial {
 		controllerInfo.Version = querier.GetVersion()
 		controllerInfo.PodRef = querier.GetSelfPod()
-		controllerInfo.NodeRef = querier.GetSelfNode(false, "")
+		controllerInfo.NodeRef = cq.getSelfNode()
 		controllerInfo.ServiceRef = cq.getService()
 		controllerInfo.APIPort = cq.apiPort
 	}

@@ -86,6 +86,7 @@ func TestAgentQuerierGetAgentInfo(t *testing.T) {
 		{
 			name: "networkPolicyOnly-mode non-partial",
 			nodeConfig: &config.NodeConfig{
+				UID:                        "node-uid",
 				Name:                       "foo",
 				OVSBridge:                  "br-int",
 				NodeTransportInterfaceName: "eth0",
@@ -99,7 +100,7 @@ func TestAgentQuerierGetAgentInfo(t *testing.T) {
 			partial: false,
 			expectedAgentInfo: &v1beta1.AntreaAgentInfo{
 				ObjectMeta:  v1.ObjectMeta{Name: "foo"},
-				NodeRef:     corev1.ObjectReference{Kind: "Node", Name: "foo"},
+				NodeRef:     corev1.ObjectReference{Kind: "Node", Name: "foo", UID: "node-uid"},
 				NodeSubnets: []string{},
 				OVSInfo: v1beta1.OVSInfo{
 					Version:    ovsVersion,
@@ -144,6 +145,7 @@ func TestAgentQuerierGetAgentInfo(t *testing.T) {
 		{
 			name: "encap-mode non-partial",
 			nodeConfig: &config.NodeConfig{
+				UID:                        "node-uid",
 				Name:                       "foo",
 				OVSBridge:                  "br-int",
 				PodIPv4CIDR:                getIPNet("20.20.20.0/24"),
@@ -160,7 +162,7 @@ func TestAgentQuerierGetAgentInfo(t *testing.T) {
 			partial: false,
 			expectedAgentInfo: &v1beta1.AntreaAgentInfo{
 				ObjectMeta:  v1.ObjectMeta{Name: "foo"},
-				NodeRef:     corev1.ObjectReference{Kind: "Node", Name: "foo"},
+				NodeRef:     corev1.ObjectReference{Kind: "Node", Name: "foo", UID: "node-uid"},
 				NodeSubnets: []string{"20.20.20.0/24", "2001:ab03:cd04:55ef::/64"},
 				OVSInfo: v1beta1.OVSInfo{
 					Version:    ovsVersion,
@@ -199,6 +201,64 @@ func TestAgentQuerierGetAgentInfo(t *testing.T) {
 					TransportInterfaceMTU: 1500,
 					PodMTU:                1450,
 					TransportInterfaceIPs: []string{"10.10.0.10/24", "2001:ab03:cd04:55ef::10/64"},
+				},
+			},
+		},
+		{
+			name: "externalNode non-partial",
+			nodeConfig: &config.NodeConfig{
+				UID:       "external-node-uid",
+				Name:      "vm-foo",
+				Namespace: "vm-ns",
+				Type:      config.ExternalNode,
+				OVSBridge: "br-int",
+			},
+			networkConfig: &config.NetworkConfig{},
+			apiPort:       10350,
+			partial:       false,
+			expectedAgentInfo: &v1beta1.AntreaAgentInfo{
+				ObjectMeta: v1.ObjectMeta{Name: "vm-foo"},
+				NodeRef: corev1.ObjectReference{
+					Kind:      "ExternalNode",
+					Namespace: "vm-ns",
+					Name:      "vm-foo",
+					UID:       "external-node-uid",
+				},
+				NodeSubnets: []string{},
+				OVSInfo: v1beta1.OVSInfo{
+					Version:    ovsVersion,
+					BridgeName: "br-int",
+					FlowTable:  map[string]int32{"1": 2},
+				},
+				NetworkPolicyControllerInfo: v1beta1.NetworkPolicyControllerInfo{
+					NetworkPolicyNum:  10,
+					AppliedToGroupNum: 20,
+					AddressGroupNum:   30,
+				},
+				LocalPodNum: 2,
+				AgentConditions: []v1beta1.AgentCondition{
+					{
+						Type:   v1beta1.AgentHealthy,
+						Status: corev1.ConditionTrue,
+					},
+					{
+						Type:   v1beta1.ControllerConnectionUp,
+						Status: corev1.ConditionTrue,
+					},
+					{
+						Type:   v1beta1.OVSDBConnectionUp,
+						Status: corev1.ConditionTrue,
+					},
+					{
+						Type:   v1beta1.OpenflowConnectionUp,
+						Status: corev1.ConditionTrue,
+					},
+				},
+				APIPort:                10350,
+				NodePortLocalPortRange: defaultNPLPortRange,
+				Version:                "UNKNOWN",
+				NetworkInfo: v1beta1.NetworkInfo{
+					TransportInterfaceIPs: []string{},
 				},
 			},
 		},

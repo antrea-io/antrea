@@ -482,7 +482,9 @@ func (i *Initializer) setVMNodeConfig(en *v1alpha1.ExternalNode, nodeName string
 		return fmt.Errorf("failed to get net device for ExternalNode %s", en.Name)
 	}
 	i.nodeConfig = &config.NodeConfig{
+		UID:       en.UID,
 		Name:      nodeName,
+		Namespace: en.Namespace,
 		Type:      config.ExternalNode,
 		OVSBridge: i.ovsBridge,
 		UplinkNetConfig: &config.AdapterNetConfig{

@@ -18,6 +18,8 @@ import (
 	"fmt"
 	"net"
 
+	"k8s.io/apimachinery/pkg/types"
+
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 )
 
@@ -153,8 +155,12 @@ type EgressConfig struct {
 
 // Local Node configurations retrieved from K8s API or host networking state.
 type NodeConfig struct {
+	// UID identifies the Kubernetes Node or ExternalNode incarnation used to initialize this Agent.
+	UID types.UID
 	// The Node's name used in Kubernetes.
 	Name string
+	// The Namespace of the ExternalNode. It is empty for a Kubernetes Node.
+	Namespace string
 	// The type to identify it is a Kubernetes Node or an external Node.
 	Type NodeType
 	// The name of the OpenVSwitch bridge antrea-agent uses.
