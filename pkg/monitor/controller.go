@@ -25,6 +25,7 @@ import (
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	coreinformers "k8s.io/client-go/informers/core/v1"
+	coreclient "k8s.io/client-go/kubernetes/typed/core/v1"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/workqueue"
@@ -55,6 +56,7 @@ var (
 
 type controllerMonitor struct {
 	client       clientset.Interface
+	nodeClient   coreclient.NodeInterface
 	nodeInformer coreinformers.NodeInformer
 	nodeLister   corelisters.NodeLister
 	// nodeListerSynced is a function which returns true if the node shared informer has been synced at least once.
@@ -77,6 +79,7 @@ type controllerMonitor struct {
 // NewControllerMonitor creates a new controller monitor.
 func NewControllerMonitor(
 	client clientset.Interface,
+	nodeClient coreclient.NodeInterface,
 	nodeInformer coreinformers.NodeInformer,
 	externalNodeInformer externalnodeinformers.ExternalNodeInformer,
 	querier controllerquerier.ControllerQuerier,
@@ -84,6 +87,7 @@ func NewControllerMonitor(
 ) *controllerMonitor {
 	m := &controllerMonitor{
 		client:           client,
+		nodeClient:       nodeClient,
 		nodeInformer:     nodeInformer,
 		nodeLister:       nodeInformer.Lister(),
 		nodeListerSynced: nodeInformer.Informer().HasSynced,
@@ -216,14 +220,14 @@ func (monitor *controllerMonitor) deleteStaleAgentCRDs() {
 		ResourceVersion: "0",
 	})
 	if err != nil {
-		klog.ErrorS(err, "Failed to list agent monitoring CRDs")
+		klog.ErrorS(err, "Failed to list AntreaAgentInfo CRs")
 		return
 	}
 	existingNames := sets.New[string]()
 	for _, crd := range crds.Items {
 		existingNames.Insert(crd.Name)
 	}
-	// Delete stale agent monitoring CRD based on existing Nodes and ExternalNodes.
+	// Delete stale AntreaAgentInfo CRs based on existing Nodes and ExternalNodes.
 	expectedNames := sets.New[string]()
 	nodes, err := monitor.nodeLister.List(labels.Everything())
 	if err != nil {
@@ -245,7 +249,10 @@ func (monitor *controllerMonitor) deleteStaleAgentCRDs() {
 	}
 	staleSet := existingNames.Difference(expectedNames)
 	for _, name := range sets.List(staleSet) {
-		monitor.deleteAgentCRD(name)
+		if _, err := monitor.deleteAgentCRD(name); err != nil {
+			klog.ErrorS(err, "Failed to delete stale AntreaAgentInfo CR", "name", name)
+			monitor.nodeQueue.AddRateLimited(name)
+		}
 	}
 }
 
@@ -341,15 +348,56 @@ func (c *controllerMonitor) syncNode(key string) error {
 		return err
 	}
 	_, err = c.nodeLister.Get(name)
+	if err == nil {
+		return c.createAgentCRD(name)
+	}
+	if !errors.IsNotFound(err) {
+		return err
+	}
+	deleted, err := c.deleteAgentCRD(name)
 	if err != nil {
-		if errors.IsNotFound(err) {
-			return c.deleteAgentCRD(name)
-		} else {
-			return err
+		return err
+	}
+	if deleted {
+		return c.requeueSurvivingOwners(name)
+	}
+	return nil
+}
+
+// requeueSurvivingOwners enqueues any existing Node or ExternalNode sharing name after an
+// AntreaAgentInfo CR is deleted, in case its worker previously saw the stale CR and skipped
+// creation.
+func (c *controllerMonitor) requeueSurvivingOwners(name string) error {
+	if _, err := c.nodeLister.Get(name); err == nil {
+		c.nodeQueue.Add(name)
+	} else if !errors.IsNotFound(err) {
+		return err
+	}
+	externalNodes, err := c.externalNodesForName(name)
+	if err != nil {
+		return err
+	}
+	for _, node := range externalNodes {
+		c.enqueueExternalNode(node)
+	}
+	return nil
+}
+
+func (c *controllerMonitor) externalNodesForName(name string) ([]*v1alpha1.ExternalNode, error) {
+	if !c.externalNodeEnabled {
+		return nil, nil
+	}
+	externalNodes, err := c.externalNodeLister.List(labels.Everything())
+	if err != nil {
+		return nil, err
+	}
+	var matching []*v1alpha1.ExternalNode
+	for _, node := range externalNodes {
+		if node.Name == name {
+			matching = append(matching, node)
 		}
 	}
-	return c.createAgentCRD(name)
-
+	return matching, nil
 }
 
 func (c *controllerMonitor) syncExternalNode(key string) error {
@@ -361,23 +409,28 @@ func (c *controllerMonitor) syncExternalNode(key string) error {
 	_, err = c.externalNodeLister.ExternalNodes(namespace).Get(name)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			return c.deleteAgentCRD(name)
-		} else {
-			return err
+			deleted, err := c.deleteAgentCRD(name)
+			if err != nil {
+				return err
+			}
+			if deleted {
+				return c.requeueSurvivingOwners(name)
+			}
+			return nil
 		}
+		return err
 	}
 	return c.createAgentCRD(name)
-
 }
 
 func (monitor *controllerMonitor) createAgentCRD(name string) error {
-	klog.InfoS("Creating agent monitoring CRD", "name", name)
+	klog.InfoS("Creating AntreaAgentInfo CR", "name", name)
 	agentCRD := new(v1beta1.AntreaAgentInfo)
 	agentCRD.Name = name
 	_, err := monitor.client.CrdV1beta1().AntreaAgentInfos().Create(context.TODO(), agentCRD, metav1.CreateOptions{})
 	if err != nil {
 		if errors.IsAlreadyExists(err) {
-			klog.InfoS("Skipping creating agent monitoring CRD as it already exists", "name", name)
+			klog.InfoS("Skipping creating AntreaAgentInfo CR as it already exists", "name", name)
 		} else {
 			return err
 		}
@@ -385,17 +438,90 @@ func (monitor *controllerMonitor) createAgentCRD(name string) error {
 	return nil
 }
 
-func (monitor *controllerMonitor) deleteAgentCRD(name string) error {
-	klog.InfoS("Deleting agent monitoring CRD", "name", name)
-	err := monitor.client.CrdV1beta1().AntreaAgentInfos().Delete(context.TODO(), name, metav1.DeleteOptions{})
+func (monitor *controllerMonitor) deleteAgentCRD(name string) (bool, error) {
+	// Read the report first so the owner check and the deletion refer to the same version.
+	agentCRD, err := monitor.client.CrdV1beta1().AntreaAgentInfos().Get(context.TODO(), name, metav1.GetOptions{})
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	if exists, err := monitor.agentInfoOwnerExists(agentCRD); err != nil {
+		return false, err
+	} else if exists {
+		klog.V(2).InfoS("Skipping deleting AntreaAgentInfo CR as its owner still exists", "name", name)
+		return false, nil
+	}
+	// Delete only the version checked above. A concurrent update or recreation must trigger a retry.
+	options := metav1.DeleteOptions{Preconditions: &metav1.Preconditions{
+		UID:             &agentCRD.UID,
+		ResourceVersion: &agentCRD.ResourceVersion,
+	}}
+	klog.InfoS("Deleting AntreaAgentInfo CR", "name", name)
+	err = monitor.client.CrdV1beta1().AntreaAgentInfos().Delete(context.TODO(), name, options)
 	if err != nil {
 		if errors.IsNotFound(err) {
-			klog.InfoS("Skipping deleting agent monitoring CRD as it is not found", "name", name)
-		} else {
-			return err
+			klog.InfoS("Skipping deleting AntreaAgentInfo CR as it is not found", "name", name)
+			return true, nil
+		}
+		return false, err
+	}
+	return true, nil
+}
+
+func (monitor *controllerMonitor) agentInfoOwnerExists(info *v1beta1.AntreaAgentInfo) (bool, error) {
+	// Older Agents (and ExternalNode Agents prior to setting Kind "ExternalNode") report
+	// NodeRef.Kind "Node" with empty Namespace and UID, and newly created CRs have an empty
+	// NodeRef. When NodeRef identifies a specific Kubernetes Node (with UID) or ExternalNode,
+	// check only that owner.
+	ref := info.NodeRef
+	if ref.Kind == "Node" && ref.UID != "" {
+		node, err := monitor.nodeClient.Get(context.TODO(), info.Name, metav1.GetOptions{})
+		if errors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return node.UID == ref.UID, nil
+	}
+	if ref.Kind == "ExternalNode" {
+		if !monitor.externalNodeEnabled {
+			return false, nil
+		}
+		en, err := monitor.client.CrdV1alpha1().ExternalNodes(ref.Namespace).Get(
+			context.TODO(), info.Name, metav1.GetOptions{},
+		)
+		if errors.IsNotFound(err) {
+			return false, nil
+		}
+		if err != nil {
+			return false, err
+		}
+		return en.UID == ref.UID, nil
+	}
+	// Without a complete owner reference (uninitialized CRs or legacy reports with empty
+	// UID), preserve the CR while any same-name ExternalNode or Kubernetes Node exists.
+	// Check the local ExternalNode informer cache first to avoid an unnecessary apiserver
+	// call to get the Node.
+	if monitor.externalNodeEnabled {
+		externalNodes, err := monitor.externalNodesForName(info.Name)
+		if err != nil {
+			return false, err
+		}
+		if len(externalNodes) > 0 {
+			return true, nil
 		}
 	}
-	return nil
+	_, err := monitor.nodeClient.Get(context.TODO(), info.Name, metav1.GetOptions{})
+	if errors.IsNotFound(err) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
 }
 
 func (monitor *controllerMonitor) antreaAgentInfoAPIAvailable(stopCh <-chan struct{}) bool {
