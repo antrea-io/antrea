@@ -565,7 +565,9 @@ type PacketCaptureStatus struct {
 type PacketCaptureConditionType string
 
 const (
-	// PacketCaptureStarted means this request has been started.
+	// PacketCaptureStarted means the capture has started: matching packets sent from now on
+	// will be captured. It is False if the capture failed before starting, in which case
+	// PacketCaptureComplete is True.
 	PacketCaptureStarted PacketCaptureConditionType = "PacketCaptureStarted"
 	// PacketCaptureComplete means enough packets have been captured and saved in an antrea-agent Pod locally already, but results haven't been
 	// uploaded yet (if a file server has been configured).

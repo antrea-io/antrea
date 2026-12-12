@@ -24,6 +24,7 @@ import (
 	"net"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/gopacket/gopacket"
@@ -225,6 +226,26 @@ func (p *testCapture) Capture(ctx context.Context, device string, snapLen int, s
 	return ch, nil
 }
 
+// blockingCapture emulates the time taken by Capture to open the capture socket and install
+// the BPF filter: Capture does not return until ready is closed. It then fails with err if
+// err is not nil.
+type blockingCapture struct {
+	ready chan struct{}
+	err   error
+}
+
+func (p *blockingCapture) Capture(ctx context.Context, device string, snapLen int, srcIP, dstIP net.IP, packet *crdv1alpha1.Packet, direction crdv1alpha1.CaptureDirection) (chan gopacket.Packet, error) {
+	select {
+	case <-p.ready:
+		if p.err != nil {
+			return nil, p.err
+		}
+		return make(chan gopacket.Packet), nil
+	case <-ctx.Done():
+		return nil, ctx.Err()
+	}
+}
+
 type fakePacketCaptureController struct {
 	*Controller
 	kubeClient         kubernetes.Interface
@@ -268,6 +289,10 @@ func newFakePacketCaptureController(t *testing.T, runtimeObjects []runtime.Objec
 
 	pcController.sftpUploader = &testUploader{}
 	pcController.captureInterface = &testCapture{}
+	if pcController.queue != nil {
+		// Stop the goroutines of the queue being replaced.
+		pcController.queue.ShutDown()
+	}
 	pcController.queue = workqueue.NewTypedRateLimitingQueueWithConfig(
 		workqueue.NewTypedItemExponentialFailureRateLimiter[string](time.Millisecond*50, time.Millisecond*200),
 		workqueue.TypedRateLimitingQueueConfig[string]{Name: "packetcapture"},
@@ -357,6 +382,126 @@ func TestMultiplePacketCaptures(t *testing.T) {
 		return len(pcc.captures) == 0
 	}, 2*time.Second, 20*time.Millisecond)
 
+}
+
+// newBlockingCaptureController returns a controller, with its informers started and its queue
+// drained, which uses capture for the PacketCapture it returns. It must be called inside a
+// synctest bubble.
+func newBlockingCaptureController(t *testing.T, capture *blockingCapture) (*fakePacketCaptureController, *crdv1alpha1.PacketCapture) {
+	pc := genTestCR(t, "pc-blocking", testCaptureNum)
+	pcc := newFakePacketCaptureController(t, nil, []runtime.Object{pc})
+	pcc.captureInterface = capture
+	pcc.sftpUploader = &testUploader{url: testFTPUrl}
+	stopCh := make(chan struct{})
+	t.Cleanup(func() {
+		// Stop the capture goroutine, the informers and the queue, so that all goroutines
+		// in the bubble can exit.
+		pcc.cleanupPacketCapture(pc.Name)
+		close(stopCh)
+		pcc.queue.ShutDown()
+	})
+	pcc.crdInformerFactory.Start(stopCh)
+	pcc.crdInformerFactory.WaitForCacheSync(stopCh)
+	synctest.Wait()
+	// Drain the key added by the informer's ADD event.
+	key, _ := pcc.queue.Get()
+	pcc.queue.Done(key)
+	return pcc, pc
+}
+
+// syncAndAssertStatus syncs the PacketCapture and checks the resulting status.
+func syncAndAssertStatus(t *testing.T, pcc *fakePacketCaptureController, name string, expectedSyncErr string, expected crdv1alpha1.PacketCaptureStatus) {
+	t.Helper()
+	err := pcc.syncPacketCapture(name)
+	if expectedSyncErr == "" {
+		require.NoError(t, err)
+	} else {
+		require.ErrorContains(t, err, expectedSyncErr)
+	}
+	updatedPC, err := pcc.crdClient.CrdV1alpha1().PacketCaptures().Get(context.Background(), name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.True(t, crdv1alpha1.PacketCaptureStatusEqual(expected, updatedPC.Status), "Expected: %+v\nGot: %+v", expected, updatedPC.Status)
+}
+
+// TestStartedAfterCaptureReady validates that the Started condition is only reported once
+// Capture has returned, i.e., once packets can be captured.
+func TestStartedAfterCaptureReady(t *testing.T) {
+	defaultFS = afero.NewMemMapFs()
+	defer func() {
+		defaultFS = afero.NewOsFs()
+	}()
+	synctest.Test(t, func(t *testing.T) {
+		capture := &blockingCapture{ready: make(chan struct{})}
+		pcc, pc := newBlockingCaptureController(t, capture)
+
+		// The capture cannot start while the maximum number of captures are running.
+		func() {
+			pcc.mutex.Lock()
+			defer pcc.mutex.Unlock()
+			pcc.numRunningCaptures = maxConcurrentCaptures
+		}()
+		syncAndAssertStatus(t, pcc, pc.Name, "running count reach limit", crdv1alpha1.PacketCaptureStatus{
+			Conditions: []crdv1alpha1.PacketCaptureCondition{
+				{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionFalse, Reason: "NotStarted", Message: "PacketCapture running count reach limit"},
+			},
+		})
+		func() {
+			pcc.mutex.Lock()
+			defer pcc.mutex.Unlock()
+			pcc.numRunningCaptures = 0
+		}()
+
+		// The capture goroutine is started, but Capture has not returned yet. The error
+		// from the previous attempt is no longer reported.
+		syncAndAssertStatus(t, pcc, pc.Name, "", crdv1alpha1.PacketCaptureStatus{
+			Conditions: []crdv1alpha1.PacketCaptureCondition{
+				{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionFalse, Reason: "Pending"},
+			},
+		})
+		synctest.Wait()
+		assert.Equal(t, 0, pcc.queue.Len())
+
+		close(capture.ready)
+		synctest.Wait()
+		// The capture goroutine requeues the PacketCapture once Capture has returned.
+		assert.Equal(t, 1, pcc.queue.Len())
+		syncAndAssertStatus(t, pcc, pc.Name, "", crdv1alpha1.PacketCaptureStatus{
+			Conditions: []crdv1alpha1.PacketCaptureCondition{
+				{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionTrue, Reason: "Started"},
+				{Type: crdv1alpha1.PacketCaptureComplete, Status: metav1.ConditionFalse, Reason: "Progressing"},
+			},
+		})
+	})
+}
+
+// TestNotStartedWhenCaptureFails validates that the Started condition is False when Capture
+// fails, as no packet can be captured.
+func TestNotStartedWhenCaptureFails(t *testing.T) {
+	defaultFS = afero.NewMemMapFs()
+	defer func() {
+		defaultFS = afero.NewOsFs()
+	}()
+	synctest.Test(t, func(t *testing.T) {
+		capture := &blockingCapture{ready: make(chan struct{}), err: fmt.Errorf("failed to open capture socket")}
+		pcc, pc := newBlockingCaptureController(t, capture)
+
+		syncAndAssertStatus(t, pcc, pc.Name, "", crdv1alpha1.PacketCaptureStatus{
+			Conditions: []crdv1alpha1.PacketCaptureCondition{
+				{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionFalse, Reason: "Pending"},
+			},
+		})
+
+		close(capture.ready)
+		synctest.Wait()
+		// The capture goroutine requeues the PacketCapture when it exits.
+		assert.Equal(t, 1, pcc.queue.Len())
+		syncAndAssertStatus(t, pcc, pc.Name, "", crdv1alpha1.PacketCaptureStatus{
+			Conditions: []crdv1alpha1.PacketCaptureCondition{
+				{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionFalse, Reason: "NotStarted", Message: "failed to open capture socket"},
+				{Type: crdv1alpha1.PacketCaptureComplete, Status: metav1.ConditionTrue, Reason: "Failed", Message: "failed to open capture socket"},
+			},
+		})
+	})
 }
 
 // TestPacketCaptureControllerRun was used to validate the whole run process is working.
@@ -811,6 +956,25 @@ func TestUpdateStatus(t *testing.T) {
 			},
 		},
 		{
+			name: "Starting",
+			initialPC: &crdv1alpha1.PacketCapture{
+				ObjectMeta: metav1.ObjectMeta{Name: "pc-starting"},
+				Spec: crdv1alpha1.PacketCaptureSpec{
+					Source:      crdv1alpha1.Source{Pod: pod1Ref},
+					Destination: crdv1alpha1.Destination{Pod: pod2Ref},
+					FileServer:  &crdv1alpha1.PacketCaptureFileServer{URL: testFTPUrl},
+				},
+			},
+			state: packetCaptureState{
+				phase: packetCapturePhaseStarting,
+			},
+			expectedStatus: crdv1alpha1.PacketCaptureStatus{
+				Conditions: []crdv1alpha1.PacketCaptureCondition{
+					{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionFalse, Reason: "Pending"},
+				},
+			},
+		},
+		{
 			name: "Started and progressing",
 			initialPC: &crdv1alpha1.PacketCapture{
 				ObjectMeta: metav1.ObjectMeta{Name: "pc-started"},
@@ -845,6 +1009,7 @@ func TestUpdateStatus(t *testing.T) {
 			},
 			state: packetCaptureState{
 				phase:              packetCapturePhaseComplete,
+				captureStarted:     true,
 				captureErr:         nil,
 				capturedPacketsNum: 10,
 				filePath:           "path/to/pc-dst-success.pcapng",
@@ -856,6 +1021,27 @@ func TestUpdateStatus(t *testing.T) {
 					{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionTrue, Reason: "Started"},
 					{Type: crdv1alpha1.PacketCaptureComplete, Status: metav1.ConditionTrue, Reason: "Succeed"},
 					{Type: crdv1alpha1.PacketCaptureFileUploaded, Status: metav1.ConditionTrue, Reason: "Succeed"},
+				},
+			},
+		},
+		{
+			name: "Complete without starting",
+			initialPC: &crdv1alpha1.PacketCapture{
+				ObjectMeta: metav1.ObjectMeta{Name: "pc-not-started"},
+				Spec: crdv1alpha1.PacketCaptureSpec{
+					Source:      crdv1alpha1.Source{Pod: pod1Ref},
+					Destination: crdv1alpha1.Destination{Pod: pod2Ref},
+					FileServer:  &crdv1alpha1.PacketCaptureFileServer{URL: testFTPUrl},
+				},
+			},
+			state: packetCaptureState{
+				phase:      packetCapturePhaseComplete,
+				captureErr: fmt.Errorf("failed to get Pod default/pod-2: not found"),
+			},
+			expectedStatus: crdv1alpha1.PacketCaptureStatus{
+				Conditions: []crdv1alpha1.PacketCaptureCondition{
+					{Type: crdv1alpha1.PacketCaptureStarted, Status: metav1.ConditionFalse, Reason: "NotStarted", Message: "failed to get Pod default/pod-2: not found"},
+					{Type: crdv1alpha1.PacketCaptureComplete, Status: metav1.ConditionTrue, Reason: "Failed", Message: "failed to get Pod default/pod-2: not found"},
 				},
 			},
 		},
