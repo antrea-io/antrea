@@ -18,6 +18,7 @@ package member
 
 import (
 	"context"
+	"fmt"
 	"reflect"
 	"testing"
 
@@ -28,6 +29,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
@@ -42,14 +44,6 @@ import (
 )
 
 var (
-	epPorts8080 = []corev1.EndpointPort{
-		{
-			Name:     "http",
-			Port:     8080,
-			Protocol: corev1.ProtocolTCP,
-		},
-	}
-
 	nginxReq = ctrl.Request{NamespacedName: types.NamespacedName{
 		Namespace: "default",
 		Name:      "nginx",
@@ -59,6 +53,32 @@ var (
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: "default",
 			Name:      "nginx",
+		},
+	}
+
+	epReady    = true
+	epProtocol = corev1.ProtocolTCP
+
+	// epsNginx is a ready EndpointSlice for the nginx Service with a pod IP endpoint.
+	epsNginx = &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nginx-abe173ud",
+			Namespace: "default",
+			Labels:    map[string]string{discovery.LabelServiceName: "nginx"},
+		},
+		AddressType: discovery.AddressTypeIPv4,
+		Endpoints: []discovery.Endpoint{
+			{
+				Addresses:  []string{"192.168.17.11"},
+				Conditions: discovery.EndpointConditions{Ready: &epReady},
+			},
+		},
+		Ports: []discovery.EndpointPort{
+			{
+				Name:     ptr.To("http"),
+				Port:     ptr.To(int32(80)),
+				Protocol: ptr.To(epProtocol),
+			},
 		},
 	}
 )
@@ -84,7 +104,7 @@ func TestServiceExportReconciler_handleDeleteEvent(t *testing.T) {
 	commonArea := commonarea.NewFakeRemoteCommonArea(fakeRemoteClient, "leader-cluster", common.LocalClusterID, "default", nil)
 	mcReconciler := NewMemberClusterSetReconciler(fakeClient, common.TestScheme, "default", false, false, make(chan struct{}))
 	mcReconciler.SetRemoteCommonArea(commonArea)
-	r := NewServiceExportReconciler(fakeClient, common.TestScheme, mcReconciler, "ClusterIP", false, "default")
+	r := NewServiceExportReconciler(fakeClient, common.TestScheme, mcReconciler, "ClusterIP", "default")
 	r.installedSvcs.Add(&svcInfo{
 		name:      common.SvcNginx.Name,
 		namespace: common.SvcNginx.Namespace,
@@ -151,12 +171,26 @@ func TestServiceExportReconciler_CheckExportStatus(t *testing.T) {
 		},
 	}
 
-	nginx1EP := &corev1.Endpoints{
+	nginx1EPS := &discovery.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nginx1-abe173ud",
 			Namespace: "default",
-			Name:      "nginx1",
+			Labels:    map[string]string{discovery.LabelServiceName: "nginx1"},
 		},
-		Subsets: common.EPNginxSubset,
+		AddressType: discovery.AddressTypeIPv4,
+		Endpoints: []discovery.Endpoint{
+			{
+				Addresses:  []string{"192.168.17.11"},
+				Conditions: discovery.EndpointConditions{Ready: &epReady},
+			},
+		},
+		Ports: []discovery.EndpointPort{
+			{
+				Name:     ptr.To("http"),
+				Port:     ptr.To(int32(80)),
+				Protocol: ptr.To(epProtocol),
+			},
+		},
 	}
 
 	nginx2Svc := common.SvcNginx.DeepCopy()
@@ -188,12 +222,28 @@ func TestServiceExportReconciler_CheckExportStatus(t *testing.T) {
 		},
 	}
 
-	svcNoClusterIPEP := &corev1.Endpoints{
+	// EndpointSlice for nginx-no-ip ensures hasReadyEndpoints=true so the
+	// reconciler proceeds to the ClusterIP check and sets ServiceNoClusterIP.
+	svcNoClusterIPEPS := &discovery.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nginx-no-ip-abe173ud",
 			Namespace: "default",
-			Name:      "nginx-no-ip",
+			Labels:    map[string]string{discovery.LabelServiceName: "nginx-no-ip"},
 		},
-		Subsets: common.EPNginxSubset,
+		AddressType: discovery.AddressTypeIPv4,
+		Endpoints: []discovery.Endpoint{
+			{
+				Addresses:  []string{"192.168.17.11"},
+				Conditions: discovery.EndpointConditions{Ready: &epReady},
+			},
+		},
+		Ports: []discovery.EndpointPort{
+			{
+				Name:     ptr.To("http"),
+				Port:     ptr.To(int32(80)),
+				Protocol: ptr.To(epProtocol),
+			},
+		},
 	}
 
 	svcExpNoClusterIP := &k8smcv1alpha1.ServiceExport{
@@ -268,16 +318,21 @@ func TestServiceExportReconciler_CheckExportStatus(t *testing.T) {
 		},
 	}
 
-	fakeClient := fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(mcsSvc, nginx0Svc, nginx1Svc, nginx3Svc, svcNoClusterIP, nginx1EP, svcNoClusterIPEP,
-		nginx2Svc, existSvcExport, nginx0SvcExport, nginx1SvcExportWithStatus, nginx2SvcExportWithStatus, nginx3SvcExport, mcsSvcExport, svcExpNoClusterIP).
-		WithStatusSubresource(mcsSvc, nginx0Svc, nginx1Svc, nginx3Svc, svcNoClusterIP, nginx1EP, svcNoClusterIPEP, nginx0SvcExport, nginx1SvcExportWithStatus, nginx2SvcExportWithStatus, nginx3SvcExport, mcsSvcExport, svcExpNoClusterIP).
+	fakeClient := fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(
+		mcsSvc, nginx0Svc, nginx1Svc, nginx3Svc, svcNoClusterIP,
+		nginx1EPS, svcNoClusterIPEPS,
+		nginx2Svc, existSvcExport, nginx0SvcExport, nginx1SvcExportWithStatus, nginx2SvcExportWithStatus,
+		nginx3SvcExport, mcsSvcExport, svcExpNoClusterIP).
+		WithStatusSubresource(
+			nginx0SvcExport, nginx1SvcExportWithStatus, nginx2SvcExportWithStatus,
+			nginx3SvcExport, mcsSvcExport, svcExpNoClusterIP).
 		Build()
 	fakeRemoteClient := fake.NewClientBuilder().WithScheme(common.TestScheme).Build()
 	commonArea := commonarea.NewFakeRemoteCommonArea(fakeRemoteClient, "leader-cluster", common.LocalClusterID, "default", nil)
 
 	mcReconciler := NewMemberClusterSetReconciler(fakeClient, common.TestScheme, "default", false, false, make(chan struct{}))
 	mcReconciler.SetRemoteCommonArea(commonArea)
-	r := NewServiceExportReconciler(fakeClient, common.TestScheme, mcReconciler, "ClusterIP", false, "default")
+	r := NewServiceExportReconciler(fakeClient, common.TestScheme, mcReconciler, "ClusterIP", "default")
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			if _, err := r.Reconcile(common.TestCtx, tt.req); err != nil {
@@ -306,50 +361,22 @@ func TestServiceExportReconciler_CheckExportStatus(t *testing.T) {
 }
 
 func TestServiceExportReconciler_handleServiceExportCreateEvent(t *testing.T) {
-	epReady := true
-	protocol := corev1.ProtocolTCP
-	port := int32(80)
-	epsNginx := &discovery.EndpointSlice{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      "nginx-abe173ud",
-			Namespace: "default",
-			Labels:    map[string]string{discovery.LabelServiceName: "nginx"},
-		},
-		AddressType: discovery.AddressTypeIPv4,
-		Endpoints: []discovery.Endpoint{
-			{
-				Addresses: []string{
-					"192.168.17.11",
-				},
-				Conditions: discovery.EndpointConditions{Ready: &epReady},
-			},
-		},
-		Ports: []discovery.EndpointPort{
-			{
-				Protocol: &protocol,
-				Port:     &port,
-			},
-		},
-	}
-
 	tests := []struct {
-		name                 string
-		endpointIPType       string
-		endpointSliceEnabled bool
-		fakeClient           client.WithWatch
+		name           string
+		endpointIPType string
+		fakeClient     client.WithWatch
 	}{
 		{
-			name: "with Endpoint API",
-			fakeClient: fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(common.SvcNginx, common.EPNginx, existSvcExport).
-				WithStatusSubresource(common.SvcNginx, common.EPNginx, existSvcExport).Build(),
+			name: "with EndpointSlice and ClusterIP type",
+			fakeClient: fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(common.SvcNginx, epsNginx, existSvcExport).
+				WithStatusSubresource(existSvcExport).Build(),
 			endpointIPType: "ClusterIP",
 		},
 		{
-			name: "with EndpointSlice API",
+			name: "with EndpointSlice and PodIP type",
 			fakeClient: fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(common.SvcNginx, epsNginx, existSvcExport).
-				WithStatusSubresource(common.SvcNginx, epsNginx, existSvcExport).Build(),
-			endpointIPType:       "PodIP",
-			endpointSliceEnabled: true,
+				WithStatusSubresource(existSvcExport).Build(),
+			endpointIPType: "PodIP",
 		},
 	}
 
@@ -359,7 +386,7 @@ func TestServiceExportReconciler_handleServiceExportCreateEvent(t *testing.T) {
 			commonArea := commonarea.NewFakeRemoteCommonArea(fakeRemoteClient, "leader-cluster", common.LocalClusterID, "default", nil)
 			mcReconciler := NewMemberClusterSetReconciler(tt.fakeClient, common.TestScheme, "default", false, false, make(chan struct{}))
 			mcReconciler.SetRemoteCommonArea(commonArea)
-			r := NewServiceExportReconciler(tt.fakeClient, common.TestScheme, mcReconciler, tt.endpointIPType, tt.endpointSliceEnabled, "default")
+			r := NewServiceExportReconciler(tt.fakeClient, common.TestScheme, mcReconciler, tt.endpointIPType, "default")
 			if _, err := r.Reconcile(common.TestCtx, nginxReq); err != nil {
 				t.Errorf("ServiceExport Reconciler should create ResourceExports but got error = %v", err)
 			} else {
@@ -396,41 +423,103 @@ func TestServiceExportReconciler_handleUpdateEvent(t *testing.T) {
 		svcType:    string(common.SvcNginx.Spec.Type),
 	}
 
-	filteredSubsets := []corev1.EndpointSubset{
-		{
-			Addresses: []corev1.EndpointAddress{
-				{
-					IP: "192.168.17.11",
-				},
-			},
-			Ports: []corev1.EndpointPort{
-				{
-					Name:     "http",
-					Port:     80,
-					Protocol: corev1.ProtocolTCP,
-				},
+	// cachedEpInfo holds the cached endpoint state matching epsNginx (port 80, pod IP 192.168.17.11).
+	cachedEpInfo := &epInfo{
+		name:      "nginx",
+		namespace: "default",
+		endpointSlices: []mcv1alpha1.EndpointSlice{{Endpoints: []discovery.Endpoint{
+			{
+				Addresses:  []string{"192.168.17.11"},
+				Conditions: discovery.EndpointConditions{Ready: &epReady},
 			},
 		},
-	}
-
-	epInfo := &epInfo{
-		name:      common.EPNginx.Name,
-		namespace: common.EPNginx.Namespace,
-		subsets:   filteredSubsets,
+			Ports: []discovery.EndpointPort{
+				{
+					Name:     ptr.To("http"),
+					Port:     ptr.To(int32(80)),
+					Protocol: ptr.To(epProtocol),
+				},
+			}}},
 	}
 
 	newSvcNginx := common.SvcNginx.DeepCopy()
 	newSvcNginx.Spec.Ports = []corev1.ServicePort{common.SvcPort8080}
-	newEpNginx := common.EPNginx.DeepCopy()
-	newEpNginx.Subsets[0].Ports = epPorts8080
 
-	svcNginxEPs := &corev1.Endpoints{
+	// epsNginx8080 is an EndpointSlice for nginx with port 8080.
+	port8080 := int32(8080)
+	epsNginx8080 := &discovery.EndpointSlice{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "nginx",
+			Name:      "nginx-abe173ud",
 			Namespace: "default",
+			Labels:    map[string]string{discovery.LabelServiceName: "nginx"},
 		},
-		Subsets: common.EPNginxSubset,
+		AddressType: discovery.AddressTypeIPv4,
+		Endpoints: []discovery.Endpoint{
+			{
+				Addresses:  []string{"192.168.17.11"},
+				Conditions: discovery.EndpointConditions{Ready: &epReady},
+			},
+		},
+		Ports: []discovery.EndpointPort{
+			{
+				Name:     ptr.To("http"),
+				Port:     &port8080,
+				Protocol: &epProtocol,
+			},
+		},
 	}
+
+	node1 := "node1"
+	host1 := "host1"
+	epsNginxWithClusterFields := &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nginx-unsanitized",
+			Namespace: "default",
+			Labels:    map[string]string{discovery.LabelServiceName: "nginx"},
+		},
+		AddressType: discovery.AddressTypeIPv4,
+		Endpoints: []discovery.Endpoint{
+			{
+				Addresses: []string{"192.168.17.11"},
+				Conditions: discovery.EndpointConditions{
+					Ready: &epReady,
+				},
+				NodeName:           &node1,
+				Hostname:           &host1,
+				TargetRef:          &corev1.ObjectReference{Kind: "Pod", Name: "pod1"},
+				DeprecatedTopology: map[string]string{"kubernetes.io/hostname": "node1"},
+			},
+		},
+		Ports: []discovery.EndpointPort{
+			{
+				Name:     ptr.To("http"),
+				Port:     &port8080,
+				Protocol: &epProtocol,
+			},
+		},
+	}
+
+	epsNginxUnnamedPort := &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "nginx-unnamed",
+			Namespace: "default",
+			Labels:    map[string]string{discovery.LabelServiceName: "nginx"},
+		},
+		AddressType: discovery.AddressTypeIPv4,
+		Endpoints: []discovery.Endpoint{
+			{
+				Addresses:  []string{"192.168.17.11"},
+				Conditions: discovery.EndpointConditions{Ready: &epReady},
+			},
+		},
+		Ports: []discovery.EndpointPort{
+			{
+				Port:     &port8080,
+				Protocol: &epProtocol,
+			},
+		},
+	}
+
 	re := mcv1alpha1.ResourceExport{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: common.LeaderNamespace,
@@ -455,119 +544,181 @@ func TestServiceExportReconciler_handleUpdateEvent(t *testing.T) {
 	existEpRe := re.DeepCopy()
 	existEpRe.Name = "cluster-a-default-nginx-endpoints"
 	existEpRe.Spec.Kind = constants.EndpointsKind
-	existEpRe.Spec.Endpoints = &mcv1alpha1.EndpointsExport{Subsets: filteredSubsets}
+	existEpRe.Spec.Endpoints = &mcv1alpha1.EndpointsExport{
+		EndpointSlices: []mcv1alpha1.EndpointSlice{{Endpoints: cachedEpInfo.endpointSlices[0].Endpoints, Ports: cachedEpInfo.endpointSlices[0].Ports}},
+	}
 
 	tests := []struct {
-		name              string
-		existingEndpoints *corev1.Endpoints
-		existingService   *corev1.Service
-		expectedPorts     []corev1.ServicePort
-		expectedSubsets   []corev1.EndpointSubset
-		endpointIPType    string
+		name             string
+		existingEPS      *discovery.EndpointSlice
+		existingService  *corev1.Service
+		expectedSvcPorts []corev1.ServicePort
+		// expectedEndpoints are the discovery.Endpoint entries expected in the ResourceExport.
+		expectedEndpoints []discovery.Endpoint
+		// expectedEPPorts are the discovery.EndpointPort entries expected in the ResourceExport.
+		expectedEPPorts []discovery.EndpointPort
+		endpointIPType  string
 	}{
 		{
-			name:              "update ResourceExport successfully with ClusterIP",
-			existingEndpoints: svcNginxEPs,
-			existingService:   newSvcNginx,
-			endpointIPType:    "ClusterIP",
-			expectedPorts: []corev1.ServicePort{
+			name:            "update ResourceExport successfully with ClusterIP",
+			existingEPS:     epsNginx8080,
+			existingService: newSvcNginx,
+			endpointIPType:  "ClusterIP",
+			expectedSvcPorts: []corev1.ServicePort{
 				{
 					Name:     "http",
 					Protocol: corev1.ProtocolTCP,
 					Port:     8080,
 				},
 			},
-			expectedSubsets: []corev1.EndpointSubset{
+			// With ClusterIP type, endpoint address is the Service ClusterIP.
+			expectedEndpoints: []discovery.Endpoint{
 				{
-					Addresses: []corev1.EndpointAddress{
-						{
-							IP: "192.168.2.3",
-						},
-					},
-					Ports: epPorts8080,
+					Addresses:  []string{"192.168.2.3"},
+					Conditions: discovery.EndpointConditions{Ready: &epReady},
+				},
+			},
+			expectedEPPorts: []discovery.EndpointPort{
+				{
+					Name:     ptr.To("http"),
+					Port:     &port8080,
+					Protocol: &epProtocol,
 				},
 			},
 		},
 		{
-			name:              "update ResourceExport successfully with Pod IP",
-			existingEndpoints: newEpNginx,
-			existingService:   newSvcNginx,
-			endpointIPType:    "PodIP",
-			expectedPorts: []corev1.ServicePort{
+			name:            "update ResourceExport successfully with Pod IP",
+			existingEPS:     epsNginx8080,
+			existingService: newSvcNginx,
+			endpointIPType:  "PodIP",
+			expectedSvcPorts: []corev1.ServicePort{
 				{
 					Name:     "http",
 					Protocol: corev1.ProtocolTCP,
 					Port:     8080,
 				},
 			},
-			expectedSubsets: []corev1.EndpointSubset{
+			expectedEndpoints: []discovery.Endpoint{
 				{
-					Addresses: []corev1.EndpointAddress{
-						{
-							IP: "192.168.17.11",
-						},
-					},
-					Ports: epPorts8080,
+					Addresses:  []string{"192.168.17.11"},
+					Conditions: discovery.EndpointConditions{Ready: &epReady},
+				},
+			},
+			expectedEPPorts: []discovery.EndpointPort{
+				{
+					Name:     ptr.To("http"),
+					Port:     &port8080,
+					Protocol: &epProtocol,
 				},
 			},
 		},
 		{
-			name:              "update ResourceExport successfully without change",
-			existingEndpoints: svcNginxEPs,
-			existingService:   common.SvcNginx,
-			endpointIPType:    "PodIP",
-			expectedPorts: []corev1.ServicePort{
+			name:            "update ResourceExport successfully sanitizing endpoint cluster fields",
+			existingEPS:     epsNginxWithClusterFields,
+			existingService: newSvcNginx,
+			endpointIPType:  "PodIP",
+			expectedSvcPorts: []corev1.ServicePort{
+				{
+					Name:     "http",
+					Protocol: corev1.ProtocolTCP,
+					Port:     8080,
+				},
+			},
+			expectedEndpoints: []discovery.Endpoint{
+				{
+					Addresses:  []string{"192.168.17.11"},
+					Conditions: discovery.EndpointConditions{Ready: &epReady},
+				},
+			},
+			expectedEPPorts: []discovery.EndpointPort{
+				{
+					Name:     ptr.To("http"),
+					Port:     &port8080,
+					Protocol: &epProtocol,
+				},
+			},
+		},
+		{
+			name:            "update ResourceExport successfully with unnamed port",
+			existingEPS:     epsNginxUnnamedPort,
+			existingService: newSvcNginx,
+			endpointIPType:  "PodIP",
+			expectedSvcPorts: []corev1.ServicePort{
+				{
+					Name:     "http",
+					Protocol: corev1.ProtocolTCP,
+					Port:     8080,
+				},
+			},
+			expectedEndpoints: []discovery.Endpoint{
+				{
+					Addresses:  []string{"192.168.17.11"},
+					Conditions: discovery.EndpointConditions{Ready: &epReady},
+				},
+			},
+			expectedEPPorts: []discovery.EndpointPort{
+				{
+					Name:     ptr.To(""),
+					Port:     &port8080,
+					Protocol: &epProtocol,
+				},
+			},
+		},
+		{
+			name:            "update ResourceExport successfully without change",
+			existingEPS:     epsNginx,
+			existingService: common.SvcNginx,
+			endpointIPType:  "PodIP",
+			expectedSvcPorts: []corev1.ServicePort{
 				{
 					Name:     "http",
 					Protocol: corev1.ProtocolTCP,
 					Port:     80,
 				},
 			},
-			expectedSubsets: []corev1.EndpointSubset{
-				{
-					Addresses: []corev1.EndpointAddress{
-						{
-							IP: "192.168.17.11",
-						},
-					},
-					Ports: common.EPPorts80,
-				},
-			},
+			expectedEndpoints: cachedEpInfo.endpointSlices[0].Endpoints,
+			expectedEPPorts:   cachedEpInfo.endpointSlices[0].Ports,
 		},
 	}
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			fakeClient := fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(tt.existingService, tt.existingEndpoints, existSvcExport).Build()
+			fakeClient := fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(
+				tt.existingService, tt.existingEPS, existSvcExport).
+				WithStatusSubresource(existSvcExport).Build()
 			fakeRemoteClient := fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(existSvcRe, existEpRe).Build()
 
 			commonArea := commonarea.NewFakeRemoteCommonArea(fakeRemoteClient, "leader-cluster", common.LocalClusterID, "default", nil)
 			mcReconciler := NewMemberClusterSetReconciler(fakeClient, common.TestScheme, "default", false, false, make(chan struct{}))
 			mcReconciler.SetRemoteCommonArea(commonArea)
-			r := NewServiceExportReconciler(fakeClient, common.TestScheme, mcReconciler, tt.endpointIPType, false, "default")
+			r := NewServiceExportReconciler(fakeClient, common.TestScheme, mcReconciler, tt.endpointIPType, "default")
 			r.installedSvcs.Add(sinfo)
-			r.installedEps.Add(epInfo)
+			r.installedEps.Add(cachedEpInfo)
 			if _, err := r.Reconcile(common.TestCtx, nginxReq); err != nil {
 				t.Errorf("ServiceExport Reconciler should update ResourceExports but got error = %v", err)
 			} else {
 				svcResExport := &mcv1alpha1.ResourceExport{}
 				err := fakeRemoteClient.Get(common.TestCtx, types.NamespacedName{Namespace: "default", Name: "cluster-a-default-nginx-service"}, svcResExport)
 				if err != nil {
-					t.Errorf("ServiceExport Reconciler should get new Service kind of ResourceExport successfully but got error = %v", err)
+					t.Errorf("ServiceExport Reconciler should get Service kind of ResourceExport successfully but got error = %v", err)
 				} else {
 					ports := svcResExport.Spec.Service.ServiceSpec.Ports
-					if !reflect.DeepEqual(ports, tt.expectedPorts) {
-						t.Errorf("Expected Service ports are %v but got %v", tt.expectedPorts, ports)
+					if !reflect.DeepEqual(ports, tt.expectedSvcPorts) {
+						t.Errorf("Expected Service ports are %v but got %v", tt.expectedSvcPorts, ports)
 					}
 				}
 				epResExport := &mcv1alpha1.ResourceExport{}
 				err = fakeRemoteClient.Get(common.TestCtx, types.NamespacedName{Namespace: "default", Name: "cluster-a-default-nginx-endpoints"}, epResExport)
 				if err != nil {
-					t.Errorf("ServiceExport Reconciler should get new Endpoints kind of ResourceExport successfully but got error = %v", err)
+					t.Errorf("ServiceExport Reconciler should get Endpoints kind of ResourceExport successfully but got error = %v", err)
 				} else {
-					subsets := epResExport.Spec.Endpoints.Subsets
-					if !reflect.DeepEqual(subsets, tt.expectedSubsets) {
-						t.Errorf("Expected Endpoints subsets are %v but got %v", tt.expectedSubsets, subsets)
+					eps := epResExport.Spec.Endpoints.EndpointSlices[0].Endpoints
+					if !reflect.DeepEqual(eps, tt.expectedEndpoints) {
+						t.Errorf("Expected Endpoints are %v but got %v", tt.expectedEndpoints, eps)
+					}
+					epPorts := epResExport.Spec.Endpoints.EndpointSlices[0].Ports
+					if !reflect.DeepEqual(epPorts, tt.expectedEPPorts) {
+						t.Errorf("Expected EndpointPorts are %v but got %v", tt.expectedEPPorts, epPorts)
 					}
 				}
 			}
@@ -708,16 +859,16 @@ func TestClusterSetMapFunc_ServiceExport(t *testing.T) {
 	}
 	ctx := context.Background()
 	fakeClient := fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(clusterSet).WithLists(serviceExports).Build()
-	r := NewServiceExportReconciler(fakeClient, common.TestScheme, nil, "PodIP", true, clusterSet.Namespace)
+	r := NewServiceExportReconciler(fakeClient, common.TestScheme, nil, "PodIP", clusterSet.Namespace)
 	requests := r.clusterSetMapFunc(ctx, clusterSet)
 	assert.Equal(t, expectedReqs, requests)
 
-	r = NewServiceExportReconciler(fakeClient, common.TestScheme, nil, "PodIP", true, "mismatch_ns")
+	r = NewServiceExportReconciler(fakeClient, common.TestScheme, nil, "PodIP", "mismatch_ns")
 	requests = r.clusterSetMapFunc(ctx, clusterSet)
 	assert.Equal(t, []reconcile.Request{}, requests)
 
 	// non-existing ClusterSet
-	r = NewServiceExportReconciler(fakeClient, common.TestScheme, nil, "PodIP", true, "default")
+	r = NewServiceExportReconciler(fakeClient, common.TestScheme, nil, "PodIP", "default")
 	r.installedSvcs.Add(&svcInfo{name: "nginx-stale", namespace: "default"})
 	r.installedEps.Add(&epInfo{name: "nginx-stale", namespace: "default"})
 	requests = r.clusterSetMapFunc(ctx, clusterSet2)
@@ -807,4 +958,25 @@ func TestServiceExportReconciler_updateOrCreateResourceExport(t *testing.T) {
 			require.Equal(t, "prod-web", got.Spec.Namespace)
 		})
 	}
+}
+
+func TestServiceExportPreservesNamedTargetPorts(t *testing.T) {
+	var objects []client.Object
+	for i, port := range []int32{8080, 9090} {
+		objects = append(objects, &discovery.EndpointSlice{
+			ObjectMeta:  metav1.ObjectMeta{Name: fmt.Sprintf("nginx-%d", i), Namespace: "default", Labels: map[string]string{discovery.LabelServiceName: "nginx"}},
+			AddressType: discovery.AddressTypeIPv4,
+			Endpoints:   []discovery.Endpoint{{Addresses: []string{fmt.Sprintf("10.0.0.%d", i+1)}, Conditions: discovery.EndpointConditions{Ready: ptr.To(true)}}},
+			Ports:       []discovery.EndpointPort{{Name: ptr.To("http"), Port: ptr.To(port), Protocol: ptr.To(corev1.ProtocolTCP)}},
+		})
+	}
+	r := NewServiceExportReconciler(fake.NewClientBuilder().WithScheme(common.TestScheme).WithObjects(objects...).Build(), common.TestScheme, nil, "PodIP", "default")
+	slices, ready, err := r.getEndpointsFromEndpointSlice(context.Background(), ctrl.Request{NamespacedName: types.NamespacedName{Namespace: "default", Name: "nginx"}})
+	require.NoError(t, err)
+	require.True(t, ready)
+	require.Len(t, slices, 2)
+	assert.Equal(t, "10.0.0.1", slices[0].Endpoints[0].Addresses[0])
+	assert.Equal(t, int32(8080), *slices[0].Ports[0].Port)
+	assert.Equal(t, "10.0.0.2", slices[1].Endpoints[0].Addresses[0])
+	assert.Equal(t, int32(9090), *slices[1].Ports[0].Port)
 }

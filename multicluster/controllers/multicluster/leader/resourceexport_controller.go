@@ -227,8 +227,8 @@ func (r *ResourceExportReconciler) handleUpdateEvent(ctx context.Context,
 	return nil
 }
 
-// handleDeleteEvent will either delete the corrsponding ResourceImport if no more ResourceExport exists
-// or regenerate ResourceImport's Subsets from latest ResourceExports without Endpoints from
+// handleDeleteEvent will either delete the corresponding ResourceImport if no more ResourceExport exists
+// or regenerate ResourceImport's endpoints from latest ResourceExports without endpoints from
 // the deleted ResourceExport.
 func (r *ResourceExportReconciler) handleDeleteEvent(ctx context.Context, resExport *mcsv1alpha1.ResourceExport) error {
 	reList := &mcsv1alpha1.ResourceExportList{}
@@ -425,7 +425,7 @@ func (r *ResourceExportReconciler) refreshServiceResourceImport(
 }
 
 // refreshEndpointsResourceImport returns a new Endpoints kind of ResourceImport or
-// updates existing one to reflect any change from member cluster's ResourceExport
+// updates existing one to reflect any change from member cluster's ResourceExport.
 func (r *ResourceExportReconciler) refreshEndpointsResourceImport(
 	resExport *mcsv1alpha1.ResourceExport,
 	resImport *mcsv1alpha1.ResourceImport,
@@ -461,26 +461,73 @@ func (r *ResourceExportReconciler) refreshEndpointsResourceImport(
 	}
 
 	if createResImport {
-		newResImport.Spec.Endpoints = &mcsv1alpha1.EndpointsImport{
-			Subsets: resExport.Spec.Endpoints.Subsets,
+		epImport, hasData := endpointsImportFromExport(resExport.Spec.Endpoints)
+		if !hasData {
+			klog.InfoS("No endpoint data in ResourceExport, skip creating Endpoints in ResourceImport",
+				"resourceexport", klog.KObj(resExport))
+			return newResImport, false, nil
 		}
+		newResImport.Spec.Endpoints = epImport
 		return newResImport, true, nil
 	}
-	// check all matched Endpoints ResourceExport and generate a new EndpointSubset
-	var newSubsets []corev1.EndpointSubset
-	undeleteItems, err := r.getNotDeletedResourceExports(resExport)
+	undeletedItems, err := r.getNotDeletedResourceExports(resExport)
 	if err != nil {
 		klog.ErrorS(err, "Failed to list ResourceExports, retry later")
 		return newResImport, false, err
 	}
-	for _, re := range undeleteItems {
-		newSubsets = append(newSubsets, re.Spec.Endpoints.Subsets...)
+	// Note: replacing stale cache entry with resExport is unnecessary here because
+	// getNotDeletedResourceExports and Reconcile use the same controller-runtime cache,
+	// and the informer only dispatches events after the local cache store is updated.
+	epImport, hasData := mergeEndpointsImport(undeletedItems)
+	if !hasData {
+		klog.InfoS("No endpoint data across ResourceExports, skip updating ResourceImport",
+			"resourceimport", klog.KObj(resImport))
+		return newResImport, false, nil
 	}
-	newResImport.Spec.Endpoints = &mcsv1alpha1.EndpointsImport{Subsets: newSubsets}
+	newResImport.Spec.Endpoints = epImport
 	if apiequality.Semantic.DeepEqual(newResImport.Spec.Endpoints, resImport.Spec.Endpoints) {
 		return newResImport, false, nil
 	}
 	return newResImport, true, nil
+}
+
+// endpointsImportFromExport builds an EndpointsImport from a single EndpointsExport.
+// It prefers the EndpointSlices field over the deprecated Subsets field.
+// It always populates both EndpointSlices and Subsets in the returned EndpointsImport
+// to support rolling upgrades with legacy member controllers.
+func endpointsImportFromExport(export *mcsv1alpha1.EndpointsExport) (*mcsv1alpha1.EndpointsImport, bool) {
+	if export == nil {
+		return nil, false
+	}
+	slices := export.EndpointSlices
+	if len(slices) == 0 {
+		slices = common.SubsetsToEndpointSlices(export.Subsets)
+	}
+	slices = common.MergeEndpointSlices(slices)
+	if len(slices) == 0 {
+		return nil, false
+	}
+	return &mcsv1alpha1.EndpointsImport{EndpointSlices: slices, Subsets: common.EndpointSlicesToSubsets(slices)}, true
+}
+
+// mergeEndpointsImport preserves each endpoint's port definitions and dual-writes legacy Subsets.
+func mergeEndpointsImport(items []mcsv1alpha1.ResourceExport) (*mcsv1alpha1.EndpointsImport, bool) {
+	var slices []mcsv1alpha1.EndpointSlice
+	for _, re := range items {
+		if re.Spec.Endpoints == nil {
+			continue
+		}
+		if len(re.Spec.Endpoints.EndpointSlices) > 0 {
+			slices = append(slices, re.Spec.Endpoints.EndpointSlices...)
+		} else {
+			slices = append(slices, common.SubsetsToEndpointSlices(re.Spec.Endpoints.Subsets)...)
+		}
+	}
+	slices = common.MergeEndpointSlices(slices)
+	if len(slices) == 0 {
+		return nil, false
+	}
+	return &mcsv1alpha1.EndpointsImport{EndpointSlices: slices, Subsets: common.EndpointSlicesToSubsets(slices)}, true
 }
 
 func (r *ResourceExportReconciler) refreshACNPResourceImport(
