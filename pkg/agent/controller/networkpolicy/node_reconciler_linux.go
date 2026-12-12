@@ -597,15 +597,14 @@ func (r *nodeReconciler) getCoreIPTChain(iptChain string, isIPv6 bool) *coreIPTC
 
 func groupMembersToIPNets(groups v1beta2.GroupMemberSet, isIPv6 bool) sets.Set[string] {
 	ipnets := sets.New[string]()
-	suffix := "/32"
-	if isIPv6 {
-		suffix = "/128"
-	}
 	for _, member := range groups {
-		for _, ip := range member.IPs {
-			ipAddr := net.IP(ip)
-			if isIPv6 == utilnet.IsIPv6(ipAddr) {
-				ipnets.Insert(ipAddr.String() + suffix)
+		for _, ipBytes := range member.IPs {
+			ipAddr := net.IP(ipBytes)
+			if isIPv6 != utilnet.IsIPv6(ipAddr) {
+				continue
+			}
+			if cidr, err := ip.NormalizeCIDR(ipAddr.String()); err == nil {
+				ipnets.Insert(cidr)
 			}
 		}
 	}

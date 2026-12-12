@@ -38,6 +38,17 @@ type DualStackIPs struct {
 	IPv6 net.IP
 }
 
+// NormalizeCIDR converts an IP address or CIDR to a canonical masked CIDR.
+func NormalizeCIDR(s string) (string, error) {
+	if prefix, err := netip.ParsePrefix(s); err == nil {
+		return prefix.Masked().String(), nil
+	}
+	if addr, err := netip.ParseAddr(s); err == nil {
+		return netip.PrefixFrom(addr, addr.BitLen()).String(), nil
+	}
+	return "", fmt.Errorf("invalid IP or CIDR %q", s)
+}
+
 // IPFamilyForAddress returns the Kubernetes IP family for the provided address.
 func IPFamilyForAddress(address netip.Addr) corev1.IPFamily {
 	if address.Unmap().Is4() {

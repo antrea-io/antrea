@@ -3653,12 +3653,13 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 	ipv6Net3 := "fec0::3333/128"
 
 	tests := []struct {
-		name             string
-		ipsetName        string
-		prevIPSetEntries sets.Set[string]
-		curIPSetEntries  sets.Set[string]
-		isIPv6           bool
-		expectedCalls    func(mockIPSet *ipsettest.MockInterfaceMockRecorder)
+		name              string
+		ipsetName         string
+		prevIPSetEntries  sets.Set[string]
+		curIPSetEntries   sets.Set[string]
+		wantCachedEntries sets.Set[string]
+		isIPv6            bool
+		expectedCalls     func(mockIPSet *ipsettest.MockInterfaceMockRecorder)
 	}{
 		{
 			name:            "IPv4, add an ipset and delete it",
@@ -3667,7 +3668,34 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 			isIPv6:          false,
 			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
 				mockIPSet.CreateIPSet(ipv4SetName, ipset.HashNet, false).Times(1)
+				mockIPSet.ListEntries(ipv4SetName).Return(nil, nil).Times(1)
 				mockIPSet.AddEntry(ipv4SetName, ipv4Net1).Times(1)
+				mockIPSet.AddEntry(ipv4SetName, ipv4Net3).Times(1)
+				mockIPSet.DestroyIPSet(ipv4SetName).Times(1)
+			},
+		},
+		{
+			name:            "IPv4, cache miss with stale kernel entries (Agent restart)",
+			ipsetName:       ipv4SetName,
+			curIPSetEntries: sets.New[string](ipv4Net1, ipv4Net3),
+			isIPv6:          false,
+			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
+				mockIPSet.CreateIPSet(ipv4SetName, ipset.HashNet, false).Times(1)
+				// ipset list omits /32 for single-host hash:net entries.
+				mockIPSet.ListEntries(ipv4SetName).Return([]string{"1.1.1.1", "2.2.2.2"}, nil).Times(1)
+				mockIPSet.AddEntry(ipv4SetName, ipv4Net3).Times(1)
+				mockIPSet.DelEntry(ipv4SetName, ipv4Net2).Times(1)
+				mockIPSet.DestroyIPSet(ipv4SetName).Times(1)
+			},
+		},
+		{
+			name:              "IPv4, normalize kernel entries",
+			ipsetName:         ipv4SetName,
+			curIPSetEntries:   sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
+			wantCachedEntries: sets.New[string]("1.1.1.1/32", "10.0.0.0/24", "3.3.3.3/32"),
+			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
+				mockIPSet.CreateIPSet(ipv4SetName, ipset.HashNet, false).Times(1)
+				mockIPSet.ListEntries(ipv4SetName).Return([]string{"1.1.1.1", "10.0.0.1/24"}, nil).Times(1)
 				mockIPSet.AddEntry(ipv4SetName, ipv4Net3).Times(1)
 				mockIPSet.DestroyIPSet(ipv4SetName).Times(1)
 			},
@@ -3692,8 +3720,23 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 			isIPv6:          true,
 			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
 				mockIPSet.CreateIPSet(ipv6SetName, ipset.HashNet, true).Times(1)
+				mockIPSet.ListEntries(ipv6SetName).Return(nil, nil).Times(1)
 				mockIPSet.AddEntry(ipv6SetName, ipv6Net1).Times(1)
 				mockIPSet.AddEntry(ipv6SetName, ipv6Net3).Times(1)
+				mockIPSet.DestroyIPSet(ipv6SetName).Times(1)
+			},
+		},
+		{
+			name:            "IPv6, cache miss with stale kernel entries (Agent restart)",
+			ipsetName:       ipv6SetName,
+			curIPSetEntries: sets.New[string](ipv6Net1, ipv6Net3),
+			isIPv6:          true,
+			expectedCalls: func(mockIPSet *ipsettest.MockInterfaceMockRecorder) {
+				mockIPSet.CreateIPSet(ipv6SetName, ipset.HashNet, true).Times(1)
+				// ipset list omits /128 for single-host hash:net entries.
+				mockIPSet.ListEntries(ipv6SetName).Return([]string{"fec0::1111", "fec0::2222"}, nil).Times(1)
+				mockIPSet.AddEntry(ipv6SetName, ipv6Net3).Times(1)
+				mockIPSet.DelEntry(ipv6SetName, ipv6Net2).Times(1)
 				mockIPSet.DestroyIPSet(ipv6SetName).Times(1)
 			},
 		},
@@ -3727,13 +3770,17 @@ func TestAddAndDeleteNodeNetworkPolicyIPSet(t *testing.T) {
 			}
 
 			assert.NoError(t, c.AddOrUpdateNodeNetworkPolicyIPSet(tt.ipsetName, tt.curIPSetEntries, tt.isIPv6))
+			var value any
 			var exists bool
 			if tt.isIPv6 {
-				_, exists = c.nodeNetworkPolicyIPSetsIPv6.Load(tt.ipsetName)
+				value, exists = c.nodeNetworkPolicyIPSetsIPv6.Load(tt.ipsetName)
 			} else {
-				_, exists = c.nodeNetworkPolicyIPSetsIPv4.Load(tt.ipsetName)
+				value, exists = c.nodeNetworkPolicyIPSetsIPv4.Load(tt.ipsetName)
 			}
 			assert.True(t, exists)
+			if tt.wantCachedEntries != nil {
+				assert.Equal(t, tt.wantCachedEntries, value)
+			}
 
 			assert.NoError(t, c.DeleteNodeNetworkPolicyIPSet(tt.ipsetName, tt.isIPv6))
 			if tt.isIPv6 {

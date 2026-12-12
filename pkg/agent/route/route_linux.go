@@ -299,6 +299,9 @@ type Client struct {
 	nodeNetworkPolicyIPSetsIPv4 sync.Map
 	// nodeNetworkPolicyIPSetsIPv6 caches all existing IPv6 ipsets for NodeNetworkPolicy.
 	nodeNetworkPolicyIPSetsIPv6 sync.Map
+	// ipsetMutex serializes syncIPSet with direct NodeNetworkPolicy ipset updates
+	// (AddOrUpdateNodeNetworkPolicyIPSet and DeleteNodeNetworkPolicyIPSet).
+	ipsetMutex sync.Mutex
 	// iptablesCache caches all existing iptables chains and rules for the features relying on it.
 	iptablesCache *iptablesCache
 	// iptablesMutex serializes syncs with direct iptables writes.
@@ -778,6 +781,9 @@ func (c *Client) syncIPRule() error {
 
 // syncIPSet ensures that the required ipset exists, and it has the initial members.
 func (c *Client) syncIPSet() error {
+	c.ipsetMutex.Lock()
+	defer c.ipsetMutex.Unlock()
+
 	// Create the ipsets to store all Pod CIDRs for constructing full-mesh routing in encap/noEncap/hybrid modes. In
 	// networkPolicyOnly mode, Antrea is not responsible for IPAM, so CIDRs are not available and the ipsets should not
 	// be created.
@@ -815,13 +821,17 @@ func (c *Client) syncIPSet() error {
 			if err := c.ipset.CreateIPSet(ipsetName, ipsetType, isIPv6); err != nil {
 				return err
 			}
+			var err error
 			ipsetEntries.Range(func(k, _ interface{}) bool {
 				ipsetEntry := k.(string)
-				if err := c.ipset.AddEntry(ipsetName, ipsetEntry); err != nil {
+				if err = c.ipset.AddEntry(ipsetName, ipsetEntry); err != nil {
 					return false
 				}
 				return true
 			})
+			if err != nil {
+				return err
+			}
 		}
 	}
 
@@ -844,50 +854,64 @@ func (c *Client) syncIPSet() error {
 		if err := c.ipset.CreateIPSet(clusterNodeIP6Set, ipset.HashIP, true); err != nil {
 			return err
 		}
+		var err error
 		c.clusterNodeIPs.Range(func(_, v interface{}) bool {
 			ipsetEntry := v.(string)
-			if err := c.ipset.AddEntry(clusterNodeIPSet, ipsetEntry); err != nil {
+			if err = c.ipset.AddEntry(clusterNodeIPSet, ipsetEntry); err != nil {
 				return false
 			}
 			return true
 		})
+		if err != nil {
+			return err
+		}
 		c.clusterNodeIP6s.Range(func(_, v interface{}) bool {
 			ipSetEntry := v.(string)
-			if err := c.ipset.AddEntry(clusterNodeIP6Set, ipSetEntry); err != nil {
+			if err = c.ipset.AddEntry(clusterNodeIP6Set, ipSetEntry); err != nil {
 				return false
 			}
 			return true
 		})
+		if err != nil {
+			return err
+		}
 	}
 
 	// NodeNetworkPolicy is available in all traffic modes.
 	if c.nodeNetworkPolicyEnabled {
+		var err error
 		c.nodeNetworkPolicyIPSetsIPv4.Range(func(key, value any) bool {
 			ipsetName := key.(string)
 			ipsetEntries := value.(sets.Set[string])
-			if err := c.ipset.CreateIPSet(ipsetName, ipset.HashNet, false); err != nil {
+			if err = c.ipset.CreateIPSet(ipsetName, ipset.HashNet, false); err != nil {
 				return false
 			}
 			for ipsetEntry := range ipsetEntries {
-				if err := c.ipset.AddEntry(ipsetName, ipsetEntry); err != nil {
+				if err = c.ipset.AddEntry(ipsetName, ipsetEntry); err != nil {
 					return false
 				}
 			}
 			return true
 		})
+		if err != nil {
+			return err
+		}
 		c.nodeNetworkPolicyIPSetsIPv6.Range(func(key, value any) bool {
 			ipsetName := key.(string)
 			ipsetEntries := value.(sets.Set[string])
-			if err := c.ipset.CreateIPSet(ipsetName, ipset.HashNet, true); err != nil {
+			if err = c.ipset.CreateIPSet(ipsetName, ipset.HashNet, true); err != nil {
 				return false
 			}
 			for ipsetEntry := range ipsetEntries {
-				if err := c.ipset.AddEntry(ipsetName, ipsetEntry); err != nil {
+				if err = c.ipset.AddEntry(ipsetName, ipsetEntry); err != nil {
 					return false
 				}
 			}
 			return true
 		})
+		if err != nil {
+			return err
+		}
 	}
 
 	return nil
@@ -3256,22 +3280,40 @@ func generateNeigh(ip net.IP, linkIndex int) *netlink.Neigh {
 }
 
 func (c *Client) AddOrUpdateNodeNetworkPolicyIPSet(ipsetName string, ipsetEntries sets.Set[string], isIPv6 bool) error {
-	var prevIPSetEntries sets.Set[string]
+	c.ipsetMutex.Lock()
+	defer c.ipsetMutex.Unlock()
+
+	if err := c.ipset.CreateIPSet(ipsetName, ipset.HashNet, isIPv6); err != nil {
+		return err
+	}
+
+	ipsetCache := &c.nodeNetworkPolicyIPSetsIPv4
 	if isIPv6 {
-		if value, ok := c.nodeNetworkPolicyIPSetsIPv6.Load(ipsetName); ok {
-			prevIPSetEntries = value.(sets.Set[string])
-		}
+		ipsetCache = &c.nodeNetworkPolicyIPSetsIPv6
+	}
+
+	var prevIPSetEntries sets.Set[string]
+	if value, ok := ipsetCache.Load(ipsetName); ok {
+		prevIPSetEntries = value.(sets.Set[string])
 	} else {
-		if value, ok := c.nodeNetworkPolicyIPSetsIPv4.Load(ipsetName); ok {
-			prevIPSetEntries = value.(sets.Set[string])
+		// On a cache miss (e.g., after an Agent restart), read the existing kernel members so
+		// any stale entries left over from a previous run are removed.
+		existingIPSetEntries, err := c.ipset.ListEntries(ipsetName)
+		if err != nil {
+			return err
+		}
+		prevIPSetEntries = sets.New[string]()
+		for _, entry := range existingIPSetEntries {
+			normalized, err := utilip.NormalizeCIDR(entry)
+			if err != nil {
+				return err
+			}
+			prevIPSetEntries.Insert(normalized)
 		}
 	}
 	ipsetEntriesToAdd := ipsetEntries.Difference(prevIPSetEntries)
 	ipsetEntriesToDelete := prevIPSetEntries.Difference(ipsetEntries)
 
-	if err := c.ipset.CreateIPSet(ipsetName, ipset.HashNet, isIPv6); err != nil {
-		return err
-	}
 	for ipsetEntry := range ipsetEntriesToAdd {
 		if err := c.ipset.AddEntry(ipsetName, ipsetEntry); err != nil {
 			return err
@@ -3283,15 +3325,14 @@ func (c *Client) AddOrUpdateNodeNetworkPolicyIPSet(ipsetName string, ipsetEntrie
 		}
 	}
 
-	if isIPv6 {
-		c.nodeNetworkPolicyIPSetsIPv6.Store(ipsetName, ipsetEntries)
-	} else {
-		c.nodeNetworkPolicyIPSetsIPv4.Store(ipsetName, ipsetEntries)
-	}
+	ipsetCache.Store(ipsetName, ipsetEntries)
 	return nil
 }
 
 func (c *Client) DeleteNodeNetworkPolicyIPSet(ipsetName string, isIPv6 bool) error {
+	c.ipsetMutex.Lock()
+	defer c.ipsetMutex.Unlock()
+
 	if err := c.ipset.DestroyIPSet(ipsetName); err != nil {
 		return err
 	}
