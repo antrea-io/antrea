@@ -19,7 +19,6 @@ import (
 	"context"
 	"crypto"
 	"crypto/rand"
-	"crypto/rsa"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/pem"
@@ -47,6 +46,7 @@ import (
 
 	antreaapis "antrea.io/antrea/v2/pkg/apis"
 	"antrea.io/antrea/v2/pkg/util/env"
+	"antrea.io/antrea/v2/pkg/util/pki"
 )
 
 const (
@@ -187,6 +187,7 @@ func NewIPsecCSRSigningController(
 // Run begins watching and syncing of the IPsecCSRSigningController.
 func (c *IPsecCSRSigningController) Run(stopCh <-chan struct{}) {
 	defer c.queue.ShutDown()
+	defer c.fixturesQueue.ShutDown()
 
 	klog.Infof("Starting %s", ipsecCSRSigningControllerName)
 	defer klog.Infof("Shutting down %s", ipsecCSRSigningControllerName)
@@ -414,7 +415,7 @@ func newCertificateTemplate(certReq *x509.CertificateRequest, usage []certificat
 	}
 	template := &x509.Certificate{
 		Subject:               certReq.Subject,
-		SignatureAlgorithm:    x509.SHA512WithRSA,
+		SignatureAlgorithm:    pki.RSASignatureAlgorithm,
 		NotBefore:             time.Now().Add(-5 * time.Minute),
 		NotAfter:              time.Now().Add(duration365d), // defaults to 1 year
 		SerialNumber:          &sn,
@@ -461,7 +462,7 @@ func (c *IPsecCSRSigningController) processNextWorkItem() bool {
 // certificates and private key.
 func generateSelfSignedRootCertificate(commonName string) ([]byte, []byte, error) {
 	validFrom := time.Now().Add(-time.Hour) // valid an hour earlier to avoid flakes due to clock skew
-	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	caKey, err := pki.GenerateRSAKey()
 	if err != nil {
 		return nil, nil, err
 	}
@@ -473,6 +474,7 @@ func generateSelfSignedRootCertificate(commonName string) ([]byte, []byte, error
 		},
 		NotBefore:             validFrom,
 		NotAfter:              validFrom.Add(duration10y),
+		SignatureAlgorithm:    pki.RSASignatureAlgorithm,
 		KeyUsage:              x509.KeyUsageCertSign | x509.KeyUsageCRLSign | x509.KeyUsageDigitalSignature,
 		BasicConstraintsValid: true,
 		IsCA:                  true,

@@ -17,7 +17,6 @@ package ipseccertificate
 import (
 	"context"
 	"crypto"
-	"crypto/rand"
 	"crypto/rsa"
 	"crypto/sha256"
 	"crypto/x509"
@@ -41,6 +40,7 @@ import (
 
 	antreaapis "antrea.io/antrea/v2/pkg/apis"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
+	"antrea.io/antrea/v2/pkg/util/pki"
 )
 
 const (
@@ -323,7 +323,7 @@ func loadRootCA(caPath string) ([]*x509.Certificate, error) {
 }
 
 func newRSAPrivateKey() (crypto.Signer, []byte, error) {
-	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	key, err := pki.GenerateRSAKey()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to generate new RSA private key: %v", err)
 	}

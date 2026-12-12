@@ -37,6 +37,7 @@ import (
 	clocktesting "k8s.io/utils/clock/testing"
 
 	"antrea.io/antrea/v2/pkg/util/env"
+	pkitesting "antrea.io/antrea/v2/pkg/util/pki/testing"
 )
 
 const (
@@ -53,7 +54,16 @@ var (
 	testOneYearCert3, testOneYearKey3, _ = certutil.GenerateSelfSignedCertKeyWithFixtures("localhost", loopbackAddresses, nil, "")
 )
 
+// generateTestCertKey returns a pre-generated certificate and key. Tests which do not depend on the
+// generated certificate use it instead of the default generator, as generating the RSA keys is slow.
+func generateTestCertKey(_ string, _ []net.IP, _ []string) ([]byte, []byte, error) {
+	return testOneYearCert2, testOneYearKey2, nil
+}
+
+// newTestSelfSignedCertProvider creates a provider which generates certificates with
+// generateTestCertKey, unless another generator is provided in options.
 func newTestSelfSignedCertProvider(t *testing.T, client *fakeclientset.Clientset, tlsSecretName string, minValidDuration time.Duration, options ...providerOption) *selfSignedCertProvider {
+	options = append([]providerOption{withGenerateSelfSignedCertKeyFn(generateTestCertKey)}, options...)
 	secureServing := genericoptions.NewSecureServingOptions().WithLoopback()
 	caConfig := &CAConfig{
 		TLSSecretName:     tlsSecretName,
@@ -107,6 +117,33 @@ func TestSelfSignedCertProviderShouldRotateCertificate(t *testing.T) {
 			assert.Equal(t, tt.shouldRotate, p.shouldRotateCertificate(tt.certBytes))
 		})
 	}
+}
+
+// The provider generates certificates with pki.GenerateSelfSignedCertKey by default.
+func TestSelfSignedCertProviderDefaultGenerator(t *testing.T) {
+	t.Setenv(env.PodNamespaceEnvKey, testSecretNamespace)
+	client := fakeclientset.NewSimpleClientset()
+	secureServing := genericoptions.NewSecureServingOptions().WithLoopback()
+	caConfig := &CAConfig{
+		TLSSecretName:     testSecretName,
+		SelfSignedCertDir: t.TempDir(),
+		MinValidDuration:  time.Hour * 24 * 90,
+		ServiceName:       testServiceName,
+		PairName:          testPairName,
+	}
+	p, err := newSelfSignedCertProvider(client, secureServing, caConfig)
+	require.NoError(t, err)
+	t.Cleanup(p.queue.ShutDown)
+
+	certPEM := p.CurrentCABundleContent()
+	keyPEM, err := os.ReadFile(p.secureServing.ServerCert.CertKey.KeyFile)
+	require.NoError(t, err)
+	pkitesting.VerifySelfSignedCertKey(t, certPEM, keyPEM, []string{testServiceName, testServiceName + "." + testSecretNamespace + ".svc"}, loopbackAddresses)
+
+	gotSecret, err := client.CoreV1().Secrets(testSecretNamespace).Get(t.Context(), testSecretName, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Equal(t, certPEM, gotSecret.Data[corev1.TLSCertKey], "the Secret should contain the generated certificate")
+	assert.Equal(t, keyPEM, gotSecret.Data[corev1.TLSPrivateKeyKey], "the Secret should contain the generated key")
 }
 
 func TestSelfSignedCertProviderRotate(t *testing.T) {
@@ -300,11 +337,7 @@ func TestSelfSignedCertProviderRun(t *testing.T) {
 				objs = append(objs, tt.existingSecret)
 			}
 			client := fakeclientset.NewSimpleClientset(objs...)
-			// mock the generateSelfSignedCertKey fuction
-			generateSelfSignedCertKey := func(_ string, _ []net.IP, _ []string) ([]byte, []byte, error) {
-				return testOneYearCert2, testOneYearKey2, nil
-			}
-			p := newTestSelfSignedCertProvider(t, client, tt.tlsSecretName, tt.minValidDuration, withGenerateSelfSignedCertKeyFn(generateSelfSignedCertKey))
+			p := newTestSelfSignedCertProvider(t, client, tt.tlsSecretName, tt.minValidDuration)
 			go p.Run(ctx, 1)
 			if tt.tlsSecretName != "" {
 				cache.WaitForCacheSync(ctx.Done(), p.secretInformer.HasSynced)

@@ -43,6 +43,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/util/env"
 	"antrea.io/antrea/v2/pkg/util/k8s"
+	"antrea.io/antrea/v2/pkg/util/pki"
 )
 
 var loopbackAddresses = []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback}
@@ -113,7 +114,7 @@ func newSelfSignedCertProvider(client kubernetes.Interface, secureServing *optio
 			},
 		),
 		clock:                     clockutils.RealClock{},
-		generateSelfSignedCertKey: certutil.GenerateSelfSignedCertKey,
+		generateSelfSignedCertKey: pki.GenerateSelfSignedCertKey,
 	}
 
 	for _, option := range options {

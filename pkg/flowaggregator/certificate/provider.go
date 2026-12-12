@@ -47,6 +47,7 @@ import (
 	"k8s.io/utils/clock"
 
 	"antrea.io/antrea/v2/pkg/util/env"
+	"antrea.io/antrea/v2/pkg/util/pki"
 )
 
 const (
@@ -68,12 +69,19 @@ const (
 	clientSecretName = "flow-aggregator-client-tls"
 )
 
+// rsaKeyGenerator generates the private key of a certificate.
+type rsaKeyGenerator func() (*rsa.PrivateKey, error)
+
 type Provider struct {
 	namespace string
 
 	k8sClient kubernetes.Interface
 	clock     clock.Clock
-	queue     workqueue.TypedRateLimitingInterface[string]
+	// generateRSAKey generates the private keys of the certificates. NewProvider sets it to
+	// pki.GenerateRSAKey. Only unit tests replace it, as generating a new key for every
+	// certificate is slow.
+	generateRSAKey rsaKeyGenerator
+	queue          workqueue.TypedRateLimitingInterface[string]
 
 	caSecretInformer     cache.SharedIndexInformer
 	clientSecretInformer cache.SharedIndexInformer
@@ -97,8 +105,9 @@ func NewProvider(k8sClient kubernetes.Interface, flowAggregatorAddress string) *
 	namespace := getFlowAggregatorNamespace()
 
 	provider := &Provider{
-		k8sClient: k8sClient,
-		clock:     clock.RealClock{},
+		k8sClient:      k8sClient,
+		clock:          clock.RealClock{},
+		generateRSAKey: pki.GenerateRSAKey,
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.DefaultTypedControllerRateLimiter[string](),
 			workqueue.TypedRateLimitingQueueConfig[string]{
@@ -222,7 +231,7 @@ func (p *Provider) syncCertificates(ctx context.Context) (bool, error) {
 		return false, nil
 	}
 
-	serverCertPEM, serverKeyPEM, err := generateCertKey(caCert, caKey, p.validFrom(), true, p.flowAggregatorAddress)
+	serverCertPEM, serverKeyPEM, err := generateCertKey(p.generateRSAKey, caCert, caKey, p.validFrom(), true, p.flowAggregatorAddress)
 	if err != nil {
 		return false, fmt.Errorf("failed to generate server certs: %w", err)
 	}
@@ -290,7 +299,7 @@ func (p *Provider) syncCACertificate(ctx context.Context) ([]byte, []byte, error
 	}
 
 	klog.InfoS("Updating CA certificate")
-	caCertPEM, caKeyPEM, err = generateCACertKey(p.validFrom())
+	caCertPEM, caKeyPEM, err = generateCACertKey(p.generateRSAKey, p.validFrom())
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to generate CA certificate: %w", err)
 	}
@@ -332,7 +341,7 @@ func (p *Provider) syncClientCertificate(ctx context.Context, caCertPEM []byte, 
 	}
 
 	klog.InfoS("Updating client certificate")
-	clientCertPEM, clientKeyPEM, err = generateCertKey(caCert, caKey, p.validFrom(), false, "")
+	clientCertPEM, clientKeyPEM, err = generateCertKey(p.generateRSAKey, caCert, caKey, p.validFrom(), false, "")
 	if err != nil {
 		return fmt.Errorf("failed to generate client cert: %w", err)
 	}
@@ -459,9 +468,9 @@ func generateSerial() (*big.Int, error) {
 // generateCACertKey creates a self-signed CA and private key pair
 // encoded in PEM format. The self-signed CA can be used to generate
 // leaf certificates, authenticate server and clients.
-func generateCACertKey(validFrom time.Time) ([]byte, []byte, error) {
+func generateCACertKey(generateRSAKey rsaKeyGenerator, validFrom time.Time) ([]byte, []byte, error) {
 	// generate private key for CA
-	caKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	caKey, err := generateRSAKey()
 	if err != nil {
 		return nil, nil, fmt.Errorf("failed to generate key for CA: %w", err)
 	}
@@ -479,6 +488,7 @@ func generateCACertKey(validFrom time.Time) ([]byte, []byte, error) {
 		},
 		NotBefore:             validFrom,
 		NotAfter:              validFrom.Add(maxAge),
+		SignatureAlgorithm:    pki.RSASignatureAlgorithm,
 		ExtKeyUsage:           []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth},
 		KeyUsage:              x509.KeyUsageDigitalSignature | x509.KeyUsageCertSign,
 		BasicConstraintsValid: true,
@@ -517,7 +527,14 @@ func getFlowAggregatorServerNames() []string {
 	return []string{serviceName + "." + namespace + ".svc"}
 }
 
-func generateCertKey(caCert *x509.Certificate, caKey crypto.PrivateKey, validFrom time.Time, isServer bool, flowAggregatorAddress string) ([]byte, []byte, error) {
+func generateCertKey(
+	generateRSAKey rsaKeyGenerator,
+	caCert *x509.Certificate,
+	caKey crypto.PrivateKey,
+	validFrom time.Time,
+	isServer bool,
+	flowAggregatorAddress string,
+) ([]byte, []byte, error) {
 	var cert *x509.Certificate
 
 	serial, err := generateSerial()
@@ -556,8 +573,10 @@ func generateCertKey(caCert *x509.Certificate, caKey crypto.PrivateKey, validFro
 			KeyUsage:    x509.KeyUsageDigitalSignature,
 		}
 	}
+	// The CA key is loaded from a Secret, so it may not be an RSA key.
+	cert.SignatureAlgorithm = pki.SignatureAlgorithmForKey(caKey)
 	// generate private key for certificate
-	certKey, err := rsa.GenerateKey(rand.Reader, 2048)
+	certKey, err := generateRSAKey()
 	if err != nil {
 		return nil, nil, err
 	}
