@@ -7,12 +7,15 @@
 - [Prerequisites](#prerequisites)
 - [The Egress resource](#the-egress-resource)
   - [AppliedTo](#appliedto)
-  - [EgressIP](#egressip)
+  - [EgressIPs](#egressips)
   - [ExternalIPPool](#externalippool)
+  - [IP family selection](#ip-family-selection)
   - [Bandwidth](#bandwidth)
+  - [Upgrade and API version compatibility](#upgrade-and-api-version-compatibility)
 - [The ExternalIPPool resource](#the-externalippool-resource)
   - [IPRanges](#ipranges)
-  - [SubnetInfo](#subnetinfo)
+  - [Subnets](#subnets)
+    - [Upgrade and API version implications](#upgrade-and-api-version-implications)
   - [NodeSelector](#nodeselector)
 - [Usage examples](#usage-examples)
   - [Configuring High-Availability Egress](#configuring-high-availability-egress)
@@ -75,10 +78,17 @@ data:
 
 ## The Egress resource
 
+Starting with Antrea v2.8.0, the Egress and ExternalIPPool CRDs support the
+`v1beta2` API version, which introduces incompatible schema changes from
+`v1beta1`. This document describes `v1beta2`. The `v1beta1` API version is
+deprecated as of v2.8.0 and remains served for compatibility. See the
+[Antrea v2.7 documentation](https://github.com/antrea-io/antrea/blob/release-2.7/docs/egress.md)
+for `v1beta1` definitions and configuration examples.
+
 A typical Egress resource example:
 
 ```yaml
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: Egress
 metadata:
   name: egress-prod-web
@@ -90,11 +100,17 @@ spec:
     podSelector:
       matchLabels:
         role: web
-  egressIP: 10.10.0.8 # can be populated by Antrea after assigning an IP from the pool below
+  egressIPs: # can be populated by Antrea after assigning an IP from the pool below
+  - 10.10.0.8
   externalIPPool: prod-external-ip-pool
 status:
   egressNode: node01
+  egressIPs:
+  - 10.10.0.8
 ```
+
+A dual-stack Egress uses one IPv4 address and one IPv6 address on the same
+Egress Node. Traffic of each IP family uses the corresponding Egress IP for SNAT.
 
 ### AppliedTo
 
@@ -105,43 +121,96 @@ with a `namespaceSelector`, all Pods from Namespaces selected by the
 be selected by providing both a `podSelector` and a `namespaceSelector`. Empty
 `appliedTo` selects nothing. The field is mandatory.
 
-### EgressIP
+### EgressIPs
 
-The `egressIP` field specifies the egress (SNAT) IP the traffic from the
-selected Pods to the external network should use. **The IP must be reachable
-from all Nodes.** The IP can be specified when creating the Egress. Starting
-with Antrea v1.2, it can be allocated from an `ExternalIPPool` automatically.
+The `egressIPs` field specifies the egress (SNAT) addresses for traffic from the
+selected Pods to the external network. Specify one address for single-stack or
+one IPv4 address and one IPv6 address in either order for dual-stack. **Each IP
+must be reachable from all Nodes.**
 
-- If `egressIP` is not specified, `externalIPPool` must be specified. An IP will
-  be allocated from the pool by the antrea-controller. The IP will be assigned
-  to a Node selected by the `nodeSelector` of the `externalIPPool` automatically.
-- If both `egressIP` and `externalIPPool` are specified, the IP must be in the
-  range of the pool. Similarly, the IP will be assigned to a Node selected by
-  the `externalIPPool` automatically.
-- If only `egressIP` is specified, Antrea will not manage the assignment of the
-  IP and it must be assigned to an arbitrary interface of one Node manually.
+- If `egressIPs` is omitted, an `externalIPPool` must be specified for automatic
+  allocation (supported since Antrea v1.2). Antrea allocates addresses from the
+  pool according to `ipFamilies` and assigns them to a Node matching the pool's
+  `nodeSelector`.
+- If both `egressIPs` and `externalIPPool` are specified, each address must be
+  allocatable from the pool. Antrea assigns the addresses to one Node matching
+  the pool's `nodeSelector`.
+- If only `egressIPs` is specified, the IP addresses must be manually configured
+  on one Node.
 
-**Starting with Antrea v1.2, high availability is provided automatically when
-the `egressIP` is allocated from an `externalIPPool`**, i.e. when the
-`externalIPPool` is specified. If the Node hosting the `egressIP` fails, another
-Node will be elected (from among the remaining Nodes selected by the
-`nodeSelector` of the `externalIPPool`) as the new egress Node of this Egress.
-It will take over the IP and send layer 2 advertisement (for example, Gratuitous
-ARP for IPv4) to notify the other hosts and routers on the network that the MAC
-address associated with the IP has changed. A dummy interface `antrea-egress0` is
-automatically created on the Node hosting the egress IP, the interface is intended
-to be down and egress traffic will not flow through it but the interface determined
-by the route table.
+Two Egresses cannot share an Egress IP allocated from an ExternalIPPool.
+Egresses without an `externalIPPool` can share Egress IPs only if their
+`egressIPs` specify the same set of addresses, in any order. The Antrea
+admission webhook rejects Egresses that violate these rules. If conflicting
+requests are submitted concurrently, both may pass admission. In that case,
+the Agents give priority to the Egress created first. If the creation timestamps
+are equal, the Egress whose name comes first in lexicographic order takes
+precedence.
 
-**Note**: If more than one Egress applies to a Pod and they specify different
-`egressIP`, the effective egress IP will be selected randomly.
+**Starting with Antrea v1.2, specifying an `externalIPPool` also enables
+automatic failover.** If the Node hosting the Egress IPs fails, another Node selected by
+the pool's `nodeSelector` takes over all the addresses, if one is available.
+The new Node advertises the addresses using gratuitous ARP for IPv4 and
+unsolicited Neighbor Advertisement (NDP) for IPv6, so other hosts and routers
+can update their MAC address mappings. Antrea assigns each address to the
+`antrea-egress0` dummy interface or, when `EgressSeparateSubnet` is enabled and
+the subnet has a non-zero VLAN ID, to the corresponding VLAN sub-interface. This
+assignment only determines which interface holds the address. Egress traffic
+leaves the Node through the interface chosen by the Node's routing table.
+
+A Pod uses at most one Egress at a time. When multiple Egresses select the same
+Pod, Antrea applies one of them without a guaranteed preference. This also
+applies when separate IPv4 and IPv6 Egresses select the Pod. Use a single
+dual-stack Egress to apply Egress to both IP families.
 
 ### ExternalIPPool
 
-The `externalIPPool` field specifies the name of the `ExternalIPPool` that the
-`egressIP` should be allocated from. It also determines which Nodes the IP can
-be assigned to. It can be empty, which means users should assign the `egressIP`
-to one Node manually.
+The `externalIPPool` field specifies the name of the `ExternalIPPool` from
+which the Egress IPs are allocated. The pool's `nodeSelector` determines which
+Nodes are eligible to host the addresses. When a hosting Node becomes
+unreachable, Antrea moves its Egress IPs to another eligible Node, if one is
+available.
+
+You can also omit `externalIPPool`, specify the addresses in `egressIPs`, and
+configure them manually on the same Node, preferably on its primary interface.
+You are responsible for address assignment and failover in this case.
+
+### IP family selection
+
+The optional `ipFamilies` field specifies the IP families for automatic allocation.
+One entry requests a single address of that family. To allocate one IPv4 address
+and one IPv6 address, add both `IPv4` and `IPv6` to `ipFamilies`. The following
+configuration requests one IPv4 address and one IPv6 address from the dual-stack
+`ExternalIPPool` shown in the [Subnets](#subnets) example.
+
+```yaml
+apiVersion: crd.antrea.io/v1beta2
+kind: Egress
+metadata:
+  name: egress-prod-web
+spec:
+  appliedTo:
+    namespaceSelector:
+      matchLabels:
+        env: prod
+    podSelector:
+      matchLabels:
+        role: web
+  externalIPPool: dual-stack-pool
+  ipFamilies:
+  - IPv4
+  - IPv6
+```
+
+If `egressIPs` is set, `ipFamilies` can be omitted because the IP families are
+determined by the addresses. If both fields are set, they must have the same
+number of entries, and `egressIPs[i]` must belong to the family `ipFamilies[i]`.
+Either IPv4 or IPv6 may come first.
+
+If both `egressIPs` and `ipFamilies` are omitted, Antrea allocates a single IP
+from the first range with an available address. The allocator starts with the
+order in `spec.ipRanges` and appends new ranges after existing ones. To request
+a specific family, set `ipFamilies` to `[IPv4]` or `[IPv6]`.
 
 ### Bandwidth
 
@@ -155,15 +224,16 @@ same bandwidth while sending egress traffic via this Egress. If these limits are
 the traffic will be dropped.
 
 **Note**: Traffic shaping is currently in alpha version. To use this feature, users should
-enable the `EgressTrafficShaping` feature gate. Each Egress IP can be applied one bandwidth only.
-If multiple Egresses use the same IP but configure different bandwidths, the effective
-bandwidth will be selected randomly from the set of configured bandwidths. The effective use of the `bandwidth`
-function requires the OVS datapath to support meters.
+enable the `EgressTrafficShaping` feature gate. Egresses that use the same set
+of Egress IPs share a single bandwidth limit across all their selected workloads
+and both IP families. Antrea checks the Egresses in lexicographic order by name,
+skips those without `bandwidth`, and uses the first configured bandwidth setting.
+Traffic shaping requires OVS datapath support for meters.
 
 An Egress with traffic shaping example:
 
 ```yaml
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: Egress
 metadata:
   name: egress-prod-web
@@ -175,13 +245,45 @@ spec:
     podSelector:
       matchLabels:
         role: web
-  egressIP: 10.10.0.8
+  egressIPs:
+  - 10.10.0.8
   bandwidth:
     rate: 800M
     burst: 2G
 status:
   egressNode: node01
+  egressIPs:
+  - 10.10.0.8
 ```
+
+### Upgrade and API version compatibility
+
+Upgrade the Antrea Controller and all Agents to v2.8.0 or later before creating
+a dual-stack Egress or converting an existing Egress to dual-stack. This applies
+to both static IPs and pool allocations, regardless of subnet configuration.
+Before rolling back Agents to a version older than v2.8.0, remove dual-stack
+Egresses or convert them to single-stack through `v1beta2`. See
+[Antrea upgrade and supported version skew](versioning.md#antrea-upgrade-and-supported-version-skew).
+
+Agents update dual-stack Egress status through `v1beta2` to report both IPs.
+While the storage version is `v1beta1`, the API server needs the conversion
+webhook to write these updates. See
+[Egress and ExternalIPPool storage migration](versioning.md#egress-and-externalippool-storage-migration).
+
+When an older client reads a dual-stack Egress through the `v1beta1` API,
+`spec.egressIP` shows the first address in `spec.egressIPs`, and
+`status.egressIP` shows the first address in `status.egressIPs`, when populated.
+The `v1beta1` API rejects changes to `spec.egressIP` or `spec.externalIPPool`
+on a dual-stack Egress. Use `v1beta2` to update `spec.egressIPs` or
+`spec.externalIPPool`.
+
+Antrea adds the `crd.antrea.io/conversion-data` annotation during API conversion
+to preserve Egress or ExternalIPPool data that the target version cannot
+represent. When updating a resource, preserve the annotation exactly as returned
+by the API server. For example, edit the object returned by a GET request.
+The Antrea admission webhook rejects updates that add, modify, or remove the
+annotation. It also rejects create requests that include the annotation, so
+remove it when copying a resource to create a new one.
 
 ## The ExternalIPPool resource
 
@@ -190,7 +292,7 @@ external network. The IPs in the pool can be allocated to the Egress resources
 as the Egress IPs. A typical ExternalIPPool resource example:
 
 ```yaml
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: ExternalIPPool
 metadata:
   name: prod-external-ip-pool
@@ -210,6 +312,23 @@ The `ipRanges` field contains a list of IP ranges representing the available IPs
 of this IP pool. Each IP range may consist of a `cidr` or a pair of `start` and
 `end` IPs (which are themselves included in the range).
 
+Existing IP ranges cannot be modified or removed, even if none of their
+addresses are allocated. When a pool already has ranges, additional ranges
+must belong to an IP family it already has. For example, you cannot add an
+IPv6 range to a pool that only has IPv4 ranges.
+
+To switch Egresses from a single-stack pool to a dual-stack pool, create a new
+dual-stack pool with non-overlapping ranges.
+Update the Egress resources to refer to the new pool and either remove
+`spec.egressIPs` for automatic allocation or set it to allocatable IPs from the
+new pool. To automatically allocate one IPv4 address and one IPv6 address, set
+`spec.ipFamilies` to include both `IPv4` and `IPv6` in the same update.
+
+To reuse the existing IP ranges, delete the original pool. Antrea releases its
+allocations and clears `spec.egressIPs` on Egresses that refer to the pool,
+including explicitly requested addresses. Wait for those addresses to be
+cleared before recreating the pool with the same name and both IP families.
+
 When using a CIDR to define an IP range, it is important to keep in mind that
 the first IP in the CIDR will be excluded and will never be allocated. This is
 because when the CIDR represents a traditional subnet, the first IP is typically
@@ -219,14 +338,35 @@ providing a /32 CIDR or a /31 CIDR will yield an empty pool of IP addresses. A
 /28 CIDR will yield 14 allocatable IP addresses. In the future we may make this
 behavior configurable, so that the full CIDR can be used if desired.
 
-### SubnetInfo
+Antrea considers at most 65,536 candidate addresses from each IP range. For a
+range larger than this limit, the allocator considers only the first 65,536
+candidate addresses. This limit applies independently to each range, not to the
+ExternalIPPool as a whole. The `TOTAL` column of `kubectl get externalippools`
+reports the sum of the allocator capacities (used plus free) across all
+configured ranges. For a CIDR range, this capacity excludes the first address
+and the IPv4 broadcast address. `TOTAL` therefore represents the allocator
+capacity rather than the theoretical size of the ranges, and it can exceed
+65,536 when an ExternalIPPool contains multiple ranges.
+
+### Subnets
 
 By default, it's assumed that the IPs allocated from an ExternalIPPool are in
 the same subnet as the Node IPs. Starting with Antrea v1.15, IPs can be
 allocated from a subnet different from the Node IPs.
 
-The optional `subnetInfo` field contains the subnet attributes of the IPs in
-this pool. When using a different subnet:
+The optional `spec.subnets` list contains the subnet attributes
+of the IPs in this pool. Specify one entry for a single-stack pool or two
+entries, one per IP family, for a dual-stack pool. Each entry has its own
+gateway, prefix length, and optional VLAN ID. When configured, the subnets must
+cover all IP ranges and match their IP families. An empty pool can retain its
+subnets until ranges are added.
+
+After the pool is created, `subnets` entries cannot be added or removed, and
+their `gateway` and `prefixLength` cannot be changed. Entries may be reordered,
+and VLAN IDs may be updated.
+
+The following settings apply when the Egress IPs are in a different subnet from
+the Node IPs.
 
 * `gateway` and `prefixLength` must be set. Antrea will route Egress traffic to
 the specified gateway when the destination is not in the same subnet of the
@@ -243,21 +383,26 @@ pre-create VLAN sub-interfaces for Egress purposes, as Antrea only manages
 sub-interfaces with the `antrea-ext.` prefix and will ignore any other VLAN
 sub-interfaces on the transport interface.
 
-An example of ExternalIPPool using a non-default subnet is as below:
+This dual-stack ExternalIPPool uses VLAN 10 for IPv4 and VLAN 20 for IPv6.
 
 ```yaml
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: ExternalIPPool
 metadata:
-  name: prod-external-ip-pool
+  name: dual-stack-pool
 spec:
   ipRanges:
   - start: 10.10.0.2
     end: 10.10.0.10
-  subnetInfo:
-    gateway: 10.10.0.1
+  - start: "2001:db8:10::2"
+    end: "2001:db8:10::10"
+  subnets:
+  - gateway: 10.10.0.1
     prefixLength: 24
     vlan: 10
+  - gateway: "2001:db8:10::1"
+    prefixLength: 64
+    vlan: 20
   nodeSelector:
     matchLabels:
       network-role: egress-gateway
@@ -265,10 +410,10 @@ spec:
 
 **Note**: Specifying different subnets is enabled by default since Antrea v2.3.
 To use this feature with an earlier release, users should enable the `EgressSeparateSubnet`
-feature gate. Currently, the maximum number of different subnets that can be
-supported in a cluster is 20, which should be sufficient for most cases. If you
-need to have more subnets, please raise an issue with your use case, and we will
-consider revising the limit based on that.
+feature gate. Each Egress Node supports up to 20 distinct subnet configurations.
+When a dual-stack Egress uses both subnets from a pool, the Agent creates a
+route table for each subnet on the Egress Node unless one already exists.
+Each subnet counts separately toward the limit.
 
 **Note**: When using a CIDR in `ipRanges` that includes the `gateway` IP, Antrea
 will **not** automatically exclude the gateway from the allocatable IP range. If
@@ -277,6 +422,26 @@ issues. To avoid this, ensure that the gateway IP is not part of any CIDR
 specified in `ipRanges`, or use explicit `start` / `end` ranges that do not
 include the gateway IP. See [#7868](https://github.com/antrea-io/antrea/issues/7868)
 for more information.
+
+#### Upgrade and API version implications
+
+Before creating a pool with both IPv4 and IPv6 subnets, upgrade all Antrea
+Agents to v2.8.0 or later. Agents running earlier versions read the pool through `v1beta1`,
+which exposes only the IPv4 subnet in `spec.subnetInfo`. When such an Agent configures
+an IPv6 Egress IP from that pool, it uses the visible subnet without checking
+the address family. IPv6 traffic can lose connectivity as a result.
+
+The `v1beta1` API uses a single `spec.subnetInfo` field and does not support
+dual-stack subnet configuration. When a `v1beta1` ExternalIPPool is read through
+the `v1beta2` API, that configuration appears as one entry in `spec.subnets`.
+
+A `v1beta2` ExternalIPPool can define both an IPv4 and an IPv6 subnet. When a
+`v1beta1` client reads such a pool, `spec.subnetInfo` contains only the IPv4
+subnet. Antrea stores the IPv6 subnet in the `crd.antrea.io/conversion-data`
+annotation. Do not remove or modify this annotation. A `v1beta1` client can
+update the IPv4 subnet's VLAN ID through `spec.subnetInfo.vlan` while preserving
+the IPv6 subnet. Removing `spec.subnetInfo` is rejected because it would also
+discard the IPv6 subnet.
 
 ### NodeSelector
 
@@ -297,7 +462,7 @@ First, create an `ExternalIPPool` with a list of external routable IPs on the
 network.
 
 ```yaml
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: ExternalIPPool
 metadata:
   name: external-ip-pool
@@ -312,7 +477,7 @@ Then create two `Egress` resources, each of which applies to web apps in one
 Namespace.
 
 ```yaml
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: Egress
 metadata:
   name: egress-prod-web
@@ -326,7 +491,7 @@ spec:
         app: web
   externalIPPool: external-ip-pool
 ---
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: Egress
 metadata:
   name: egress-staging-web
@@ -346,9 +511,9 @@ IP from the IP pool and gets one Node assigned as its Egress Node.
 
 ```yaml
 # kubectl get egress
-NAME                 EGRESSIP       AGE   NODE
-egress-prod-web      10.10.0.11     1m    node-4
-egress-staging-web   10.10.0.12     1m    node-6
+NAME                 EGRESSIPS        AGE   NODE
+egress-prod-web      ["10.10.0.11"]   1m    node-4
+egress-staging-web   ["10.10.0.12"]   1m    node-6
 ```
 
 Now, the packets from the Pods with label `app=web` in the `prod` Namespace to
@@ -372,7 +537,7 @@ Since the Egress IPs have been configured to the Nodes, we can create `Egress`
 resources with specific IPs directly.
 
 ```yaml
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: Egress
 metadata:
   name: egress-prod
@@ -381,9 +546,10 @@ spec:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: prod
-  egressIP: 10.10.0.104   # node-4's IP
+  egressIPs:
+  - 10.10.0.104   # node-4's IP
 ---
-apiVersion: crd.antrea.io/v1beta1
+apiVersion: crd.antrea.io/v1beta2
 kind: Egress
 metadata:
   name: egress-staging
@@ -392,7 +558,8 @@ spec:
     namespaceSelector:
       matchLabels:
         kubernetes.io/metadata.name: staging
-  egressIP: 10.10.0.105   # node-5's IP
+  egressIPs:
+  - 10.10.0.105   # node-5's IP
 ```
 
 List the `Egress` resource with kubectl. The output shows `10.10.0.104` is
@@ -400,9 +567,9 @@ discovered on `node-4` Node while `10.10.0.105` is discovered on `node-5`.
 
 ```yaml
 # kubectl get egress
-NAME                 EGRESSIP       AGE   NODE
-egress-prod          10.10.0.104    1m    node-4
-egress-staging       10.10.0.105    1m    node-5
+NAME                 EGRESSIPS         AGE   NODE
+egress-prod          ["10.10.0.104"]   1m    node-4
+egress-staging       ["10.10.0.105"]   1m    node-5
 ```
 
 Now, the packets from the Pods in the `prod` Namespace to the external
@@ -411,7 +578,7 @@ while the packets from the Pods in the `staging` Namespace to the external
 network will be redirected to the `node-5` Node and SNATed to `10.10.0.105`.
 
 In this configuration, if the `node-4` Node powers off, re-configuring
-`10.10.0.104` to another Node or updating the `egressIP` of `egress-prod` to
+`10.10.0.104` to another Node or updating the `egressIPs` of `egress-prod` to
 another Node's IP can recover the egress connection. Antrea will detect the
 configuration change and redirect the packets from the Pods in the `prod`
 Namespace to the new Node.
@@ -425,14 +592,15 @@ case.
   will not be SNAT'd by Egresses, e.g. `["192.168.0.0/16", "172.16.0.0/12"]`.
   The option was added in Antrea v1.4.0.
 - `egress.maxEgressIPsPerNode` - The maximum number of Egress IPs that can be
-  assigned to a Node. It's useful when the Node network restricts the number of
-  secondary IPs a Node can have, e.g. in AWS EC2. The configured value must not
-  be greater than 255. The restriction applies to all Nodes in the cluster. If
-  you want to set different capacities for Nodes, the
+  assigned to a Node by the Egress scheduler. It's useful when the Node network
+  restricts the number of secondary IPs a Node can have, e.g. in AWS EC2. The
+  configured value must not be greater than 255. The restriction applies to all
+  Nodes in the cluster. If you want to set different capacities for Nodes, the
   `node.antrea.io/max-egress-ips` annotation of Node objects can be used to
   specify different values for different Nodes, taking priority over the value
   configured in the config file. The option and the annotation were added in
-  Antrea v1.11.0.
+  Antrea v1.11.0. A pool-managed dual-stack Egress counts as two IPs, so a
+  Node with a limit of `1` is ineligible for its assignment.
 
 ## Securing the memberlist cluster
 
