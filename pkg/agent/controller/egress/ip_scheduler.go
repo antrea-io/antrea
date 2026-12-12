@@ -15,6 +15,7 @@
 package egress
 
 import (
+	"net"
 	"slices"
 	"sort"
 	"strconv"
@@ -44,12 +45,18 @@ const (
 // scheduleEventHandler is a callback when an Egress is rescheduled.
 type scheduleEventHandler func(egress string)
 
-// scheduleResult is the schedule result of an Egress, including the effective Egress IP and Node.
+// scheduleResult is the schedule result of an Egress, including the effective Egress IPs and Node.
 type scheduleResult struct {
-	ip   string
-	node string
-	err  error
+	egress *crdv1b2.Egress
+	ips    []string
+	node   string
+	err    error
 }
+
+// A value error compares equal across scheduling rounds for the same rejected claim.
+type egressIPClaimError string
+
+func (e egressIPClaimError) Error() string { return string(e) }
 
 // egressIPScheduler is responsible for scheduling Egress IPs to appropriate Nodes according to the Node selector of the
 // IP pool, taking Node's capacity into consideration.
@@ -173,7 +180,7 @@ func (s *egressIPScheduler) deleteNode(obj interface{}) {
 // addEgress processes Egress ADD events.
 func (s *egressIPScheduler) addEgress(obj interface{}) {
 	egress := obj.(*crdv1b2.Egress)
-	if !isEgressSchedulable(egress) {
+	if len(egress.Spec.EgressIPs) == 0 {
 		return
 	}
 	s.queue.Add(workItem)
@@ -184,10 +191,11 @@ func (s *egressIPScheduler) addEgress(obj interface{}) {
 func (s *egressIPScheduler) updateEgress(old, cur interface{}) {
 	oldEgress := old.(*crdv1b2.Egress)
 	curEgress := cur.(*crdv1b2.Egress)
-	if !isEgressSchedulable(oldEgress) && !isEgressSchedulable(curEgress) {
+	if len(oldEgress.Spec.EgressIPs) == 0 && len(curEgress.Spec.EgressIPs) == 0 {
 		return
 	}
-	if slices.Equal(oldEgress.Spec.EgressIPs, curEgress.Spec.EgressIPs) && oldEgress.Spec.ExternalIPPool == curEgress.Spec.ExternalIPPool {
+	// An informer relist may report a recreation as an update with an identical spec.
+	if oldEgress.UID == curEgress.UID && slices.Equal(oldEgress.Spec.EgressIPs, curEgress.Spec.EgressIPs) && oldEgress.Spec.ExternalIPPool == curEgress.Spec.ExternalIPPool {
 		return
 	}
 	s.queue.Add(workItem)
@@ -209,7 +217,7 @@ func (s *egressIPScheduler) deleteEgress(obj interface{}) {
 			return
 		}
 	}
-	if !isEgressSchedulable(egress) {
+	if len(egress.Spec.EgressIPs) == 0 {
 		return
 	}
 	s.queue.Add(workItem)
@@ -252,18 +260,17 @@ func (s *egressIPScheduler) AddEventHandler(handler scheduleEventHandler) {
 	s.eventHandlers = append(s.eventHandlers, handler)
 }
 
-func (s *egressIPScheduler) GetEgressIPAndNode(egress string) (string, string, error, bool) {
+// getScheduleResult returns an immutable result. A nil result means scheduling is pending.
+func (s *egressIPScheduler) getScheduleResult(name string) *scheduleResult {
 	s.mutex.RLock()
 	defer s.mutex.RUnlock()
+	return s.scheduleResults[name]
+}
 
-	result, exists := s.scheduleResults[egress]
-	if !exists {
-		return "", "", nil, false
-	}
-	if result.err != nil {
-		return "", "", result.err, false
-	}
-	return result.ip, result.node, nil, true
+func (r *scheduleResult) matches(egress *crdv1b2.Egress) bool {
+	return r != nil && r.egress.UID == egress.UID &&
+		r.egress.Spec.ExternalIPPool == egress.Spec.ExternalIPPool &&
+		slices.Equal(r.egress.Spec.EgressIPs, egress.Spec.EgressIPs)
 }
 
 // EgressesByCreationTimestamp sorts a list of Egresses by creation timestamp.
@@ -323,11 +330,9 @@ func (s *egressIPScheduler) getMaxEgressIPsByNode(nodeName string) int {
 	return s.maxEgressIPsPerNode
 }
 
-// schedule takes the spec of Egress and ExternalIPPool and the state of memberlist cluster as inputs, generates
-// scheduling results deterministically. When every Node's capacity is sufficient, each Egress's schedule is independent
-// and is only determined by the consistent hash map. When any Node's capacity is insufficient, one Egress's schedule
-// may be affected by Egresses created before it. It will be triggerred when any schedulable Egress changes or the state
-// of memberlist cluster changes, and will notify Egress schedule event subscribers of Egresses that are rescheduled.
+// schedule uses consistent hashing to select an eligible Node for each Egress IP group.
+// It considers older Egresses first when accounting for Node capacity and choosing the hash key
+// for equivalent single-IP spellings in the same pool. It notifies subscribers of changed results.
 //
 // Note that it's possible that different agents decide different IP - Node assignment because their caches of Egress or
 // the states of memberlist cluster are inconsistent at a moment. But all agents should get the same schedule results
@@ -336,28 +341,72 @@ func (s *egressIPScheduler) schedule() {
 	var egressesToUpdate []string
 	newResults := map[string]*scheduleResult{}
 	nodeToIPs := map[string]sets.Set[string]{}
+	type claim struct {
+		group, pool, owner, hashKey string
+	}
+	claims := make(map[string]claim)
 	egresses, _ := s.egressLister.List(labels.Everything())
 	// Sort Egresses by creation timestamp to make the result deterministic and prioritize objected created earlier
 	// when the total capacity is insufficient.
 	sort.Sort(EgressesByCreationTimestamp(egresses))
+egressesLoop:
 	for _, egress := range egresses {
-		// Ignore Egresses that shouldn't be scheduled.
-		if !isEgressSchedulable(egress) {
+		if len(egress.Spec.EgressIPs) == 0 {
 			continue
 		}
 
-		egressIP := singleEgressIPFromSpec(&egress.Spec)
+		result := &scheduleResult{egress: egress}
+		newResults[egress.Name] = result
+		egressIPs := egress.Spec.EgressIPs
+		// Equivalent IPv6 spellings must count as the same address for capacity.
+		canonicalIPs := make([]string, len(egressIPs))
+		for i, ip := range egressIPs {
+			parsed := net.ParseIP(ip)
+			if parsed == nil {
+				result.err = egressIPClaimError("invalid Egress IP " + ip)
+				continue egressesLoop
+			}
+			canonicalIPs[i] = parsed.String()
+		}
+		// Claim the complete group before selecting a Node. Manual Egresses also
+		// participate, so every Agent resolves overlap in the same order.
+		group := joinEgressIPGroupKey(canonicalIPs)
+		pool := egress.Spec.ExternalIPPool
+		for _, ip := range canonicalIPs {
+			if prev, ok := claims[ip]; ok && (prev.group != group || prev.pool != pool) {
+				result.err = egressIPClaimError("Egress IPs conflict with Egress " + prev.owner)
+				continue egressesLoop
+			}
+		}
+		first, exists := claims[canonicalIPs[0]]
+		if !exists {
+			hashKey := canonicalIPs[0] // joinEgressIPGroupKey sorted the canonical addresses.
+			if len(egressIPs) == 1 {
+				// Preserve the original single-IP spelling across rolling upgrades.
+				hashKey = egressIPs[0]
+			}
+			first = claim{group: group, pool: pool, owner: egress.Name, hashKey: hashKey}
+			for _, ip := range canonicalIPs {
+				claims[ip] = first
+			}
+		}
+		if pool == "" {
+			result.ips = egressIPs
+			continue
+		}
 		maxEgressIPsFilter := func(node string) bool {
 			// Count the Egress IPs that are already assigned to this Node.
 			ipsOnNode := nodeToIPs[node]
 			numIPs := ipsOnNode.Len()
-			// Check if this Node can accommodate the new Egress IP.
-			if !ipsOnNode.Has(egressIP) {
-				numIPs += 1
+			// Egresses sharing IPs only consume capacity once.
+			for _, ip := range canonicalIPs {
+				if !ipsOnNode.Has(ip) {
+					numIPs++
+				}
 			}
 			return numIPs <= s.getMaxEgressIPsByNode(node)
 		}
-		node, err := s.cluster.SelectNodeForIP(egressIP, egress.Spec.ExternalIPPool, maxEgressIPsFilter)
+		node, err := s.cluster.SelectNodeForIP(first.hashKey, pool, maxEgressIPsFilter)
 		if err != nil {
 			if err == memberlist.ErrNoNodeAvailable {
 				klog.InfoS("No Node is eligible for Egress", "egress", klog.KObj(egress))
@@ -365,21 +414,18 @@ func (s *egressIPScheduler) schedule() {
 				klog.ErrorS(err, "Failed to select Node for Egress", "egress", klog.KObj(egress))
 			}
 			// Store error in its result to differentiate scheduling error from unprocessed case.
-			newResults[egress.Name] = &scheduleResult{err: err}
+			result.err = err
 			continue
 		}
-		result := &scheduleResult{
-			ip:   egressIP,
-			node: node,
-		}
-		newResults[egress.Name] = result
+		result.ips = egressIPs
+		result.node = node
 
 		ips, exists := nodeToIPs[node]
 		if !exists {
 			ips = sets.New[string]()
 			nodeToIPs[node] = ips
 		}
-		ips.Insert(egressIP)
+		ips.Insert(canonicalIPs...)
 	}
 
 	func() {
@@ -389,8 +435,8 @@ func (s *egressIPScheduler) schedule() {
 		// Identify Egresses whose schedule results are updated.
 		prevResults := s.scheduleResults
 		for egress, result := range newResults {
-			prevResult, exists := prevResults[egress]
-			if !exists || prevResult.ip != result.ip || prevResult.node != result.node || prevResult.err != result.err {
+			prevResult := prevResults[egress]
+			if !prevResult.matches(result.egress) || prevResult.node != result.node || prevResult.err != result.err {
 				egressesToUpdate = append(egressesToUpdate, egress)
 			}
 			delete(prevResults, egress)

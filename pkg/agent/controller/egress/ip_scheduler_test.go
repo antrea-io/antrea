@@ -120,15 +120,15 @@ func TestSchedule(t *testing.T) {
 			expectedResults: map[string]*scheduleResult{
 				"egressA": {
 					node: "node1",
-					ip:   "1.1.1.1",
+					ips:  []string{"1.1.1.1"},
 				},
 				"egressB": {
 					node: "node3",
-					ip:   "1.1.1.11",
+					ips:  []string{"1.1.1.11"},
 				},
 				"egressC": {
 					node: "node1",
-					ip:   "1.1.1.21",
+					ips:  []string{"1.1.1.21"},
 				},
 			},
 		},
@@ -144,11 +144,11 @@ func TestSchedule(t *testing.T) {
 			expectedResults: map[string]*scheduleResult{
 				"egressA": {
 					node: "node2",
-					ip:   "1.1.1.1",
+					ips:  []string{"1.1.1.1"},
 				},
 				"egressB": {
 					node: "node2",
-					ip:   "1.1.1.11",
+					ips:  []string{"1.1.1.11"},
 				},
 				"egressC": {
 					err: memberlist.ErrNoNodeAvailable,
@@ -163,15 +163,15 @@ func TestSchedule(t *testing.T) {
 			expectedResults: map[string]*scheduleResult{
 				"egressA": {
 					node: "node1",
-					ip:   "1.1.1.1",
+					ips:  []string{"1.1.1.1"},
 				},
 				"egressB": {
 					node: "node3",
-					ip:   "1.1.1.11",
+					ips:  []string{"1.1.1.11"},
 				},
 				"egressC": {
 					node: "node2",
-					ip:   "1.1.1.21",
+					ips:  []string{"1.1.1.21"},
 				},
 			},
 		},
@@ -183,11 +183,11 @@ func TestSchedule(t *testing.T) {
 			expectedResults: map[string]*scheduleResult{
 				"egressA": {
 					node: "node1",
-					ip:   "1.1.1.1",
+					ips:  []string{"1.1.1.1"},
 				},
 				"egressB": {
 					node: "node3",
-					ip:   "1.1.1.11",
+					ips:  []string{"1.1.1.11"},
 				},
 				"egressC": {
 					err: memberlist.ErrNoNodeAvailable,
@@ -215,8 +215,128 @@ func TestSchedule(t *testing.T) {
 			informerFactory.WaitForCacheSync(stopCh)
 
 			s.schedule()
+			for _, obj := range egresses {
+				egress := obj.(*crdv1b2.Egress)
+				tt.expectedResults[egress.Name].egress = egress
+			}
 			assert.Equal(t, tt.expectedResults, s.scheduleResults)
 		})
+	}
+}
+
+func TestScheduleDualStack(t *testing.T) {
+	egresses := []*crdv1b2.Egress{
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "egressA", CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec:       crdv1b2.EgressSpec{EgressIPs: []string{"1.1.1.1", "2001:db8::1"}, ExternalIPPool: "pool1"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "egressB", CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec:       crdv1b2.EgressSpec{EgressIPs: []string{"2001:0db8:0000:0000:0000:0000:0000:0001", "1.1.1.1"}, ExternalIPPool: "pool1"},
+		},
+		{
+			ObjectMeta: metav1.ObjectMeta{Name: "egressC", CreationTimestamp: metav1.NewTime(time.Unix(3, 0))},
+			Spec:       crdv1b2.EgressSpec{EgressIPs: []string{"1.1.1.11"}, ExternalIPPool: "pool1"},
+		},
+	}
+	tests := []struct {
+		name             string
+		capacity         int
+		expectedAssigned []bool
+	}{
+		{
+			name:             "sufficient capacity",
+			capacity:         3,
+			expectedAssigned: []bool{true, true, true},
+		},
+		{
+			name:             "shared pair counts only once",
+			capacity:         2,
+			expectedAssigned: []bool{true, true, false},
+		},
+		{
+			name:             "unscheduled pair consumes no capacity",
+			capacity:         1,
+			expectedAssigned: []bool{false, false, true},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			crdInformerFactory := crdinformers.NewSharedInformerFactory(fakeversioned.NewSimpleClientset(), 0)
+			egressInformer := crdInformerFactory.Crd().V1beta2().Egresses()
+			nodeInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes()
+			s := NewEgressIPScheduler(newFakeMemberlistCluster([]string{"node1"}), egressInformer, nodeInformer, tt.capacity)
+			for _, egress := range egresses {
+				assert.NoError(t, egressInformer.Informer().GetIndexer().Add(egress))
+			}
+
+			s.schedule()
+			for i, egress := range egresses {
+				result := s.getScheduleResult(egress.Name)
+				ips, node, err := result.ips, result.node, result.err
+				assigned := err == nil
+				assert.Equal(t, tt.expectedAssigned[i], assigned, "Egress %s", egress.Name)
+				if assigned {
+					assert.NoError(t, err)
+					assert.Equal(t, egress.Spec.EgressIPs, ips)
+					assert.Equal(t, "node1", node)
+				} else {
+					assert.ErrorIs(t, err, memberlist.ErrNoNodeAvailable)
+					assert.Empty(t, ips)
+					assert.Empty(t, node)
+				}
+			}
+		})
+	}
+}
+
+func TestScheduleDualStackNodeSelection(t *testing.T) {
+	crdInformerFactory := crdinformers.NewSharedInformerFactory(fakeversioned.NewSimpleClientset(), 0)
+	egressInformer := crdInformerFactory.Crd().V1beta2().Egresses()
+	nodeInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes()
+	s := NewEgressIPScheduler(newFakeMemberlistCluster([]string{"node1", "node2", "node3"}), egressInformer, nodeInformer, 2)
+	for _, egress := range []*crdv1b2.Egress{
+		{ObjectMeta: metav1.ObjectMeta{Name: "egressA"}, Spec: crdv1b2.EgressSpec{EgressIPs: []string{"1.1.1.1", "2001:db8::1"}, ExternalIPPool: "pool1"}},
+		{ObjectMeta: metav1.ObjectMeta{Name: "egressB"}, Spec: crdv1b2.EgressSpec{EgressIPs: []string{"2001:db8::1", "1.1.1.1"}, ExternalIPPool: "pool1"}},
+	} {
+		assert.NoError(t, egressInformer.Informer().GetIndexer().Add(egress))
+	}
+
+	s.schedule()
+	assert.Equal(t, "node1", s.scheduleResults["egressA"].node)
+	assert.Equal(t, "node1", s.scheduleResults["egressB"].node)
+
+	// The pair cannot be split across Nodes even when the cluster has sufficient total capacity.
+	s.maxEgressIPsPerNode = 1
+	s.schedule()
+	for _, name := range []string{"egressA", "egressB"} {
+		assert.ErrorIs(t, s.scheduleResults[name].err, memberlist.ErrNoNodeAvailable)
+		assert.Empty(t, s.scheduleResults[name].node)
+	}
+}
+
+func TestScheduleEquivalentIPs(t *testing.T) {
+	crdInformerFactory := crdinformers.NewSharedInformerFactory(fakeversioned.NewSimpleClientset(), 0)
+	egressInformer := crdInformerFactory.Crd().V1beta2().Egresses()
+	nodeInformer := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0).Core().V1().Nodes()
+	cluster := newFakeMemberlistCluster([]string{"node1", "node2", "node3"})
+	s := NewEgressIPScheduler(cluster, egressInformer, nodeInformer, 1)
+	const originalIP, canonicalIP = "2001:DB8::10", "2001:db8::10"
+	first := &crdv1b2.Egress{ObjectMeta: metav1.ObjectMeta{Name: "egressA"},
+		Spec: crdv1b2.EgressSpec{EgressIPs: []string{originalIP}, ExternalIPPool: "pool1"}}
+	alias := &crdv1b2.Egress{ObjectMeta: metav1.ObjectMeta{Name: "egressB"},
+		Spec: crdv1b2.EgressSpec{EgressIPs: []string{canonicalIP}, ExternalIPPool: "pool1"}}
+	legacyNode := cluster.hashMap.Get(originalIP)
+	assert.NotEqual(t, legacyNode, cluster.hashMap.Get(canonicalIP))
+	assert.NoError(t, egressInformer.Informer().GetIndexer().Add(first))
+	s.schedule()
+	assert.Equal(t, legacyNode, s.scheduleResults[first.Name].node)
+
+	assert.NoError(t, egressInformer.Informer().GetIndexer().Add(alias))
+	s.schedule()
+	for _, egress := range []*crdv1b2.Egress{first, alias} {
+		assert.NoError(t, s.scheduleResults[egress.Name].err)
+		assert.Equal(t, legacyNode, s.scheduleResults[egress.Name].node)
 	}
 }
 
@@ -374,6 +494,79 @@ func TestRun(t *testing.T) {
 	})
 }
 
+func TestRunDualStack(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		ctx := context.Background()
+		crdClient := fakeversioned.NewSimpleClientset()
+		crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+		egressInformer := crdInformerFactory.Crd().V1beta2().Egresses()
+		informerFactory := informers.NewSharedInformerFactory(fake.NewSimpleClientset(), 0)
+		s := NewEgressIPScheduler(newFakeMemberlistCluster([]string{"node1"}), egressInformer, informerFactory.Core().V1().Nodes(), 2)
+		egressUpdates := make(chan string, 10)
+		s.AddEventHandler(func(egress string) { egressUpdates <- egress })
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		crdInformerFactory.Start(stopCh)
+		informerFactory.Start(stopCh)
+		synctest.Wait()
+		go s.Run(stopCh)
+
+		egress, err := crdClient.CrdV1beta2().Egresses().Create(ctx, &crdv1b2.Egress{
+			ObjectMeta: metav1.ObjectMeta{Name: "egressA", CreationTimestamp: metav1.NewTime(time.Unix(1, 0))},
+			Spec:       crdv1b2.EgressSpec{EgressIPs: []string{"1.1.1.1", "2001:db8::1"}, ExternalIPPool: "pool1"},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+		assertReceivedItems(t, egressUpdates, sets.New("egressA"))
+		result := s.getScheduleResult("egressA")
+		ips, node, err, assigned := result.ips, result.node, result.err, result.err == nil
+		assert.NoError(t, err)
+		assert.True(t, assigned)
+		assert.Equal(t, egress.Spec.EgressIPs, ips)
+		assert.Equal(t, "node1", node)
+
+		_, err = crdClient.CrdV1beta2().Egresses().Create(ctx, &crdv1b2.Egress{
+			ObjectMeta: metav1.ObjectMeta{Name: "egressB", CreationTimestamp: metav1.NewTime(time.Unix(2, 0))},
+			Spec:       crdv1b2.EgressSpec{EgressIPs: []string{"1.1.1.11"}, ExternalIPPool: "pool1"},
+		}, metav1.CreateOptions{})
+		assert.NoError(t, err)
+		assertReceivedItems(t, egressUpdates, sets.New("egressB"))
+		assertScheduleResult(t, s, "egressB", "", "", false)
+
+		// Changing only the second IP must trigger scheduling and notify the controller even if the Node is unchanged.
+		egress.Spec.EgressIPs[1] = "2001:db8::2"
+		egress, err = crdClient.CrdV1beta2().Egresses().Update(ctx, egress, metav1.UpdateOptions{})
+		assert.NoError(t, err)
+		assertReceivedItems(t, egressUpdates, sets.New("egressA"))
+		result = s.getScheduleResult("egressA")
+		ips, node, err, assigned = result.ips, result.node, result.err, result.err == nil
+		assert.NoError(t, err)
+		assert.True(t, assigned)
+		assert.Equal(t, egress.Spec.EgressIPs, ips)
+		assert.Equal(t, "node1", node)
+
+		// Removing the pool releases both IPs and reschedules Egresses waiting for capacity.
+		egress.Spec.ExternalIPPool = ""
+		_, err = crdClient.CrdV1beta2().Egresses().Update(ctx, egress, metav1.UpdateOptions{})
+		assert.NoError(t, err)
+		assertReceivedItems(t, egressUpdates, sets.New("egressA", "egressB"))
+		result = s.getScheduleResult("egressA")
+		require.NoError(t, result.err)
+		assert.Equal(t, egress.Spec.EgressIPs, result.ips)
+		assert.Empty(t, result.node)
+		assertScheduleResult(t, s, "egressB", "1.1.1.11", "node1", true)
+
+		// Restoring the pool schedules the pair again, and deleting it releases capacity.
+		egress.Spec.ExternalIPPool = "pool1"
+		_, err = crdClient.CrdV1beta2().Egresses().Update(ctx, egress, metav1.UpdateOptions{})
+		assert.NoError(t, err)
+		assertReceivedItems(t, egressUpdates, sets.New("egressA", "egressB"))
+		assert.NoError(t, crdClient.CrdV1beta2().Egresses().Delete(ctx, "egressA", metav1.DeleteOptions{}))
+		assertReceivedItems(t, egressUpdates, sets.New("egressA", "egressB"))
+		assertScheduleResult(t, s, "egressA", "", "", false)
+		assertScheduleResult(t, s, "egressB", "1.1.1.11", "node1", true)
+	})
+}
+
 // assertReceivedItems must be called from within a synctest bubble. synctest.Wait blocks until
 // every goroutine in the bubble (including the scheduler's worker) is durably blocked, which
 // guarantees that all the updates triggered so far have already been sent to the channel, and that
@@ -395,8 +588,18 @@ func assertReceivedItems(t *testing.T, ch <-chan string, expectedItems sets.Set[
 
 func assertScheduleResult(t *testing.T, s *egressIPScheduler, egress, egressIP, egressNode string, scheduled bool) {
 	t.Helper()
-	gotEgressIP, gotEgressNode, _, gotScheduled := s.GetEgressIPAndNode(egress)
-	assert.Equal(t, egressIP, gotEgressIP)
+	result := s.getScheduleResult(egress)
+	var gotEgressIPs []string
+	var gotEgressNode string
+	gotScheduled := result != nil && result.err == nil
+	if gotScheduled {
+		gotEgressIPs, gotEgressNode = result.ips, result.node
+	}
+	var expectedIPs []string
+	if egressIP != "" {
+		expectedIPs = []string{egressIP}
+	}
+	assert.Equal(t, expectedIPs, gotEgressIPs)
 	assert.Equal(t, egressNode, gotEgressNode)
 	assert.Equal(t, scheduled, gotScheduled)
 }
