@@ -1,4 +1,4 @@
-// Copyright 2025 Antrea Authors
+// Copyright 2026 Antrea Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -36,6 +36,7 @@ type ControlplaneV1beta2Interface interface {
 	NetworkPoliciesGetter
 	NetworkPolicyEvaluationsGetter
 	NodeStatsSummariesGetter
+	PodPolicyRealizationsGetter
 	SupportBundleCollectionsGetter
 }
 
@@ -82,6 +83,10 @@ func (c *ControlplaneV1beta2Client) NetworkPolicyEvaluations() NetworkPolicyEval
 
 func (c *ControlplaneV1beta2Client) NodeStatsSummaries() NodeStatsSummaryInterface {
 	return newNodeStatsSummaries(c)
+}
+
+func (c *ControlplaneV1beta2Client) PodPolicyRealizations(namespace string) PodPolicyRealizationInterface {
+	return newPodPolicyRealizations(c, namespace)
 }
 
 func (c *ControlplaneV1beta2Client) SupportBundleCollections() SupportBundleCollectionInterface {

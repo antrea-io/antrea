@@ -25,7 +25,6 @@ import (
 	current "github.com/containernetworking/cni/pkg/types/100"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes/scheme"
-	v1 "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/workqueue"
@@ -74,6 +73,10 @@ func (pc *podConfigurator) connectInterfaceToOVS(
 	ovsPortName := hostIface.Name
 	containerConfig := buildContainerConfig(ovsPortName, containerID, podName, podNamespace,
 		netNS, containerIface, ips, vlanID)
+	// The network of the Pod is enabled later, by updateUnreadyPod, once its NetworkPolicies are
+	// realized. This is recorded in the OVS port, so that a restart of antrea-agent in between
+	// does not enable it earlier.
+	containerConfig.NetworkPending = true
 	// The container interface is created after the CNI returns the network setup result.
 	// Because of this, we need to wait asynchronously for the interface to be created: we create the OVS port
 	// and set the OVS Interface type "" first, and change the OVS Interface type to "internal" to connect to the
@@ -145,11 +148,17 @@ func (pc *podConfigurator) reconcileMissingPods(ifConfigs []*interfacestore.Inte
 	}
 }
 
+// reconcilePendingPods enables the network of the Pods which were waiting for their NetworkPolicies
+// to be realized when antrea-agent stopped, as for new Pods: once their NetworkPolicies are realized.
+func (pc *podConfigurator) reconcilePendingPods(ifConfigs []*interfacestore.InterfaceConfig) {
+	for _, ifConfig := range ifConfigs {
+		pc.unreadyPortQueue.Add(ifConfig.InterfaceName)
+	}
+}
+
 // initPortStatusMonitor has subscribed a channel to listen for the OpenFlow PortStatus message, and it also
-// initiates the Pod recorder.
-func (pc *podConfigurator) initPortStatusMonitor(podInformer cache.SharedIndexInformer) {
-	pc.podLister = v1.NewPodLister(podInformer.GetIndexer())
-	pc.podListerSynced = podInformer.HasSynced
+// initiates the Pod recorder. The Pod lister is initialized by newPodConfigurator.
+func (pc *podConfigurator) initPortStatusMonitor(_ cache.SharedIndexInformer) {
 	pc.unreadyPortQueue = workqueue.NewTypedDelayingQueueWithConfig[string](
 		workqueue.TypedDelayingQueueConfig[string]{
 			Name: workerName,
@@ -179,8 +188,20 @@ func (pc *podConfigurator) Run(stopCh <-chan struct{}) {
 	pc.eventBroadcaster.StartStructuredLogging(0)
 	pc.eventBroadcaster.StartRecordingToSink(stopCh)
 	defer pc.eventBroadcaster.Shutdown()
+	stopPolicyEventRecording := pc.startPolicyEventRecording()
+	defer stopPolicyEventRecording()
 
-	go wait.Until(pc.worker, time.Second, stopCh)
+	go func() {
+		// As in CmdAdd and in reconcile, the network of a Pod is not enabled before all
+		// preconditions are met. In particular, the NetworkPolicies of a Pod can only be
+		// checked once the NetworkPolicy controller has loaded the policies it knows.
+		if pc.podNetworkWait != nil {
+			if err := pc.podNetworkWait.WaitUntil(stopCh); err != nil {
+				return
+			}
+		}
+		wait.Until(pc.worker, time.Second, stopCh)
+	}()
 
 	for {
 		select {

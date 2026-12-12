@@ -809,6 +809,25 @@ func TestBuildOVSPortExternalIDs(t *testing.T) {
 
 }
 
+// TestOVSPortExternalIDsNetworkPending tests that a Pod whose network has not been enabled yet is
+// recorded in the external IDs of its OVS port, and that the network of a Pod whose port does not
+// have the marker, such as a port created by a previous version of antrea-agent, counts as enabled.
+func TestOVSPortExternalIDsNetworkPending(t *testing.T) {
+	containerMAC, _ := net.ParseMAC("aa:bb:cc:dd:ee:ff")
+	for _, networkPending := range []bool{true, false} {
+		containerConfig := interfacestore.NewContainerInterface("pod1-abcd", "container1",
+			"test-1", "t1", "eth0", "netns1", containerMAC, []net.IP{net.ParseIP("10.1.2.100")}, 0)
+		containerConfig.NetworkPending = networkPending
+		externalIDs := BuildOVSPortExternalIDs(containerConfig)
+		_, exists := externalIDs[ovsExternalIDNetworkPending]
+		assert.Equal(t, networkPending, exists)
+		ifaceConfig := ParseOVSPortInterfaceConfig(
+			&ovsconfig.OVSPortData{Name: "testPort", ExternalIDs: externalIDs},
+			&interfacestore.OVSPortConfig{PortUUID: "12345678", OFPort: 1})
+		assert.Equal(t, networkPending, ifaceConfig.NetworkPending)
+	}
+}
+
 func translateRawPrevResult(prevResult *current.Result, cniVersion string) (map[string]interface{}, error) {
 	prevVersionedResult, err := prevResult.GetAsVersion(cniVersion)
 	if err != nil {

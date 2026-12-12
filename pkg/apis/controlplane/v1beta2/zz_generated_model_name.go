@@ -220,8 +220,18 @@ func (in PaginationGetOptions) OpenAPIModelName() string {
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PodPolicyRealization) OpenAPIModelName() string {
+	return "io.antrea.controlplane.v1beta2.PodPolicyRealization"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
 func (in PodReference) OpenAPIModelName() string {
 	return "io.antrea.controlplane.v1beta2.PodReference"
+}
+
+// OpenAPIModelName returns the OpenAPI model name for this type.
+func (in PolicyRealizationRef) OpenAPIModelName() string {
+	return "io.antrea.controlplane.v1beta2.PolicyRealizationRef"
 }
 
 // OpenAPIModelName returns the OpenAPI model name for this type.

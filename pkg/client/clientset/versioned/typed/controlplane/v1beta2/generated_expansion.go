@@ -1,4 +1,4 @@
-// Copyright 2024 Antrea Authors
+// Copyright 2026 Antrea Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -29,3 +29,5 @@ type IPGroupAssociationExpansion interface{}
 type NetworkPolicyEvaluationExpansion interface{}
 
 type NodeStatsSummaryExpansion interface{}
+
+type PodPolicyRealizationExpansion interface{}

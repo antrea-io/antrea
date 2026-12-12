@@ -191,6 +191,20 @@ operations, partitioned by operation type (add, modify and delete).
 OVS meter. The value is greater than 0 when the packets exceed the rate-limit.
 - **antrea_agent_ovs_total_flow_count:** Total flow count of all OVS flow
 tables.
+- **antrea_agent_pod_policy_realization_duration_seconds:** Time new Pods
+waited for the NetworkPolicies that apply to them to be realized before they
+could start (on Windows Nodes, before their network was enabled). On Linux
+Nodes, only the CNI ADD request that succeeded is measured, not the ones that
+failed before it. Pods that never start are not measured.
+- **antrea_agent_pod_policy_realization_pending_count:** Number of new local
+Pods waiting for the NetworkPolicies that apply to them to be realized. On
+Linux Nodes, a Pod is only counted while a CNI ADD request is in progress for
+it, so the value can drop to zero between retries while new Pods cannot start.
+To detect such Pods, use antrea_agent_pod_policy_realization_timeout_count.
+- **antrea_agent_pod_policy_realization_timeout_count:** Number of times a CNI
+ADD request gave up waiting for the NetworkPolicies of a new Pod to be
+realized, and failed so that it is retried later (Linux Nodes only). A value
+that keeps increasing means that new Pods cannot start.
 
 #### Antrea Controller Metrics
 

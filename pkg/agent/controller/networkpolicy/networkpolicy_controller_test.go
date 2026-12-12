@@ -73,6 +73,13 @@ func (g *antreaClientGetter) GetAntreaClient() (versioned.Interface, error) {
 }
 
 func newTestController() (*Controller, *fake.Clientset, *mockReconciler) {
+	controller, clientset, reconciler, _ := newTestControllerWithGroupIDUpdates()
+	return controller, clientset, reconciler
+}
+
+// newTestControllerWithGroupIDUpdates is like newTestController, and also returns the channel of
+// Service groupID updates, which must be closed to stop the rule cache.
+func newTestControllerWithGroupIDUpdates() (*Controller, *fake.Clientset, *mockReconciler, chan string) {
 	clientset := &fake.Clientset{}
 	podUpdateChannel := channel.NewSubscribableChannel("PodUpdate", 100)
 	ch2 := make(chan string, 100)
@@ -107,11 +114,12 @@ func newTestController() (*Controller, *fake.Clientset, *mockReconciler) {
 		&config.NodeConfig{},
 		wait.NewGroup(),
 		l7reconciler,
-		0)
+		0,
+		false)
 	reconciler := newMockReconciler()
 	controller.podReconciler = reconciler
 	controller.auditLogger = nil
-	return controller, clientset, reconciler
+	return controller, clientset, reconciler, ch2
 }
 
 // mockReconciler implements Reconciler. It simply records the latest states of rules
@@ -649,9 +657,15 @@ func TestFallbackToFileStore(t *testing.T) {
 			select {
 			case ruleID := <-reconciler.updated:
 				actualRule, _ := reconciler.getLastRealized(ruleID)
-				// Rule ID is a hash value, we don't care about its exact value.
-				actualRule.ID = ""
-				assert.Equal(t, tt.expectedRule, actualRule)
+				// Rule ID is a hash value, we don't care about its exact value. Clear
+				// it on a copy: the Controller keeps reading the rule the reconciler
+				// stored, so mutating it here would be a data race. ID belongs to the
+				// embedded *rule, which must be copied too.
+				innerCopy := *actualRule.rule
+				innerCopy.ID = ""
+				ruleCopy := *actualRule
+				ruleCopy.rule = &innerCopy
+				assert.Equal(t, tt.expectedRule, &ruleCopy)
 			case <-time.After(time.Second):
 				t.Fatal("Expected one rule update, got timeout")
 			}

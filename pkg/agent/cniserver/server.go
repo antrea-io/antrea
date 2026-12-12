@@ -30,6 +30,7 @@ import (
 	"github.com/containernetworking/plugins/pkg/ip"
 	"google.golang.org/grpc"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	clientset "k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -58,7 +59,38 @@ const (
 	// https://github.com/kubernetes/kubernetes/blob/v1.19.3/staging/src/k8s.io/kubelet/config/v1beta1/types.go#L451
 	// networkReadyTimeout is set to a shorter time so it returns a clear message to the runtime.
 	networkReadyTimeout = 30 * time.Second
+	// podPolicyRealizationTimeout is the maximum time the CNI server will wait for the
+	// NetworkPolicies that apply to a Pod to be realized when processing CNI Add requests. If
+	// timeout occurs, an error is returned, the Pod network configuration is rolled back, and the
+	// runtime retries later. Like networkReadyTimeout, it is shorter than the runtime request
+	// timeout of kubelet, so that a clear message is returned to the runtime. On Windows, where
+	// CNI Add does not wait, it is how long a Pod waits before it is reported as stuck.
+	podPolicyRealizationTimeout = 30 * time.Second
 )
+
+// PodPolicyRealizationWaiter waits for the NetworkPolicies that apply to a Pod to be realized.
+type PodPolicyRealizationWaiter interface {
+	// WaitForPodPoliciesReceived blocks until antrea-agent has received the NetworkPolicies
+	// that antrea-controller reports for the Pod, or until ctx is done, in which case it
+	// returns an error describing what the Pod is waiting for. It does not depend on the Pod
+	// interface owned by the given container, which does not have to be created yet. Once it
+	// has succeeded, either WaitForPodPolicyRealization or ForgetPodPolicyWait must be called.
+	// podUID can be empty if the Pod's UID is unknown.
+	WaitForPodPoliciesReceived(ctx context.Context, podNamespace, podName string, podUID k8stypes.UID, containerID string) error
+	// WaitForPodPolicyRealization blocks until the NetworkPolicies that apply to the Pod
+	// interface owned by the given container have been realized, or until ctx is done, in which
+	// case it returns an error describing what the Pod is waiting for. podUID can be empty if
+	// the Pod's UID is unknown.
+	WaitForPodPolicyRealization(ctx context.Context, podNamespace, podName string, podUID k8stypes.UID, containerID string) error
+	// CheckPodPolicyRealization is the non-blocking version of WaitForPodPolicyRealization. If
+	// the NetworkPolicies have not been realized, it returns an error describing what the Pod is
+	// waiting for, along with how long the Pod has been waiting, and calls onRealized once, from
+	// another goroutine, when they may have been realized.
+	CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) (time.Duration, error)
+	// ForgetPodPolicyWait stops tracking the Pod interface owned by the given container, for
+	// which WaitForPodPoliciesReceived has succeeded, when it is not going to be created.
+	ForgetPodPolicyWait(containerID string)
+}
 
 // containerAccessArbitrator is used to ensure that concurrent goroutines cannot perform operations
 // on the same containerID. Other parts of the code make this assumption (in particular the
@@ -129,6 +161,9 @@ type CNIServer struct {
 	podNetworkWait *wait.Group
 	// flowRestoreCompleteWait will be decremented and Pod reconciliation is completed.
 	flowRestoreCompleteWait *wait.Group
+	// podPolicyWaiter is used to wait for the NetworkPolicies that apply to a new Pod to be
+	// realized before enabling the Pod's network. It can be nil.
+	podPolicyWaiter PodPolicyRealizationWaiter
 }
 
 var supportedCNIVersionSet map[string]bool
@@ -458,6 +493,19 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 	}
 	isInfraContainer := isInfraContainer(netNS)
 
+	// The NetworkPolicies of the Pod are waited for in two steps, within the same time limit.
+	// What antrea-controller reports for the Pod does not depend on the Pod's interface, and it
+	// is waited for before anything is set up, so that there is nothing to roll back if
+	// antrea-controller is unavailable. The realization of the rules, which needs the Pod's
+	// OpenFlow port, is waited for once the interface has been created.
+	policyWait := s.newPodPolicyWait(ctx, cniConfig)
+	if policyWait != nil {
+		defer policyWait.cancel()
+		if errResp := policyWait.waitForPoliciesReceived(); errResp != nil {
+			return errResp, nil
+		}
+	}
+
 	// Serialize CNI calls for one Pod.
 	s.containerAccess.lockContainer(infraContainer)
 	defer s.containerAccess.unlockContainer(infraContainer)
@@ -474,12 +522,23 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 			} else {
 				klog.InfoS("CmdAdd for container failed", "container", cniConfig.ContainerId)
 			}
+			if policyWait != nil {
+				policyWait.forget()
+			}
 		}
 	}()
 
 	if s.isChaining {
 		resp, err := s.interceptAdd(cniConfig)
-		if err == nil {
+		if err == nil && resp.GetError() == nil && policyWait != nil {
+			if errResp := policyWait.waitForRealization(); errResp != nil {
+				return errResp, nil
+			}
+		}
+		// interceptAdd can fail with an error response and no error, e.g. if prevResult is
+		// missing. The deferred function must then run, so that the waiter forgets the
+		// interface. Its rollback does nothing then, as no interface has been connected.
+		if err == nil && resp.GetError() == nil {
 			success = true
 		}
 		return resp, err
@@ -528,6 +587,11 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 		klog.ErrorS(err, "Failed to configure interfaces for container", "container", cniConfig.ContainerId)
 		return s.configInterfaceFailureResponse(err), nil
 	}
+	if policyWait != nil {
+		if errResp := policyWait.waitForRealization(); errResp != nil {
+			return errResp, nil
+		}
+	}
 	cniVersion := cniConfig.CNIVersion
 	cniResult, _ := result.Result.GetAsVersion(cniVersion)
 
@@ -536,6 +600,78 @@ func (s *CNIServer) CmdAdd(ctx context.Context, request *cnipb.CniCmdRequest) (*
 	success = true
 
 	return resultToResponse(cniResult), nil
+}
+
+// podPolicyWait waits, in a CNI Add request, for the NetworkPolicies that apply to the Pod to be
+// realized, so that the Pod is isolated by its NetworkPolicies from the moment its containers start,
+// as required by the K8s NetworkPolicy API: the runtime does not start the Pod's containers until the
+// CNI Add request completes.
+type podPolicyWait struct {
+	server       *CNIServer
+	ctx          context.Context
+	cancel       context.CancelFunc
+	podNamespace string
+	podName      string
+	podUID       k8stypes.UID
+	containerID  string
+}
+
+// newPodPolicyWait returns a podPolicyWait for the given CNI Add request, or nil if the request does
+// not wait for the NetworkPolicies of the Pod. Its waits share a time limit, which starts now.
+func (s *CNIServer) newPodPolicyWait(ctx context.Context, cniConfig *CNIConfig) *podPolicyWait {
+	// On Windows, the Pod's network is enabled asynchronously, once the Pod's OpenFlow port is
+	// ready, which only happens after the CNI Add request has completed. The NetworkPolicies are
+	// waited for at that point instead, see updateUnreadyPod.
+	if !waitForPodPolicyRealizationOnCmdAdd || s.podPolicyWaiter == nil {
+		return nil
+	}
+	podName := string(cniConfig.K8S_POD_NAME)
+	podNamespace := string(cniConfig.K8S_POD_NAMESPACE)
+	podUID := k8stypes.UID(cniConfig.K8S_POD_UID)
+	if podUID == "" {
+		// Not all container runtimes provide the Pod UID.
+		podUID = s.podConfigurator.getPodUID(podNamespace, podName)
+	}
+	ctx, cancel := context.WithTimeout(ctx, podPolicyRealizationTimeout)
+	return &podPolicyWait{
+		server:       s,
+		ctx:          ctx,
+		cancel:       cancel,
+		podNamespace: podNamespace,
+		podName:      podName,
+		podUID:       podUID,
+		containerID:  cniConfig.ContainerId,
+	}
+}
+
+// waitForPoliciesReceived waits for what does not depend on the Pod's interface, see
+// PodPolicyRealizationWaiter.WaitForPodPoliciesReceived. It returns an error response if it is not
+// done in time, and nil otherwise.
+func (w *podPolicyWait) waitForPoliciesReceived() *cnipb.CniCmdResponse {
+	return w.response(w.server.podPolicyWaiter.WaitForPodPoliciesReceived(w.ctx, w.podNamespace, w.podName, w.podUID, w.containerID))
+}
+
+// waitForRealization waits for the NetworkPolicies of the Pod to be realized, once the Pod's
+// interface has been created. It returns an error response if they are not realized in time, and nil
+// otherwise.
+func (w *podPolicyWait) waitForRealization() *cnipb.CniCmdResponse {
+	return w.response(w.server.podPolicyWaiter.WaitForPodPolicyRealization(w.ctx, w.podNamespace, w.podName, w.podUID, w.containerID))
+}
+
+// forget must be called if the CNI Add request fails.
+func (w *podPolicyWait) forget() {
+	w.server.podPolicyWaiter.ForgetPodPolicyWait(w.containerID)
+}
+
+func (w *podPolicyWait) response(err error) *cnipb.CniCmdResponse {
+	if err == nil {
+		return nil
+	}
+	klog.ErrorS(err, "Cannot set up the network of the Pod because its NetworkPolicies are not realized",
+		"Pod", klog.KRef(w.podNamespace, w.podName), "container", w.containerID, "timeout", podPolicyRealizationTimeout)
+	w.server.podConfigurator.recordPodPolicyNotRealizedEvent(w.podNamespace, w.podName, err)
+	return w.server.generateCNIErrorResponse(cnipb.ErrorCode_TRY_AGAIN_LATER,
+		fmt.Sprintf("NetworkPolicies of the Pod are not realized yet: %v", err))
 }
 
 // cmdDel deletes the Pod's network configuration. The caller must hold the
@@ -660,6 +796,7 @@ func New(
 	networkConfig *config.NetworkConfig,
 	podNetworkWait, flowRestoreCompleteWait *wait.Group,
 	cniDeleteChecker agenttypes.CNIDeleteChecker,
+	podPolicyWaiter PodPolicyRealizationWaiter,
 ) *CNIServer {
 	return &CNIServer{
 		cniSocket:                  cniSocket,
@@ -678,6 +815,7 @@ func New(
 		podNetworkWait:             podNetworkWait,
 		flowRestoreCompleteWait:    flowRestoreCompleteWait.Increment(),
 		cniDeleteChecker:           cniDeleteChecker,
+		podPolicyWaiter:            podPolicyWaiter,
 	}
 }
 
@@ -695,6 +833,8 @@ func (s *CNIServer) Initialize(
 	if err != nil {
 		return fmt.Errorf("error during initialize podConfigurator: %v", err)
 	}
+	s.podConfigurator.podPolicyWaiter = s.podPolicyWaiter
+	s.podConfigurator.podNetworkWait = s.podNetworkWait
 	if err := s.reconcile(); err != nil {
 		return fmt.Errorf("error during initial reconciliation for CNI server: %v", err)
 	}

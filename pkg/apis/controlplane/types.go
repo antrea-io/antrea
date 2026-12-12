@@ -618,3 +618,45 @@ type SupportBundleCollectionNodeStatus struct {
 	// Error is the reason for which the SupportBundleCollection is failed on the Node.
 	Error string
 }
+
+// +genclient
+// +genclient:onlyVerbs=get
+// +k8s:deepcopy-gen:interfaces=k8s.io/apimachinery/pkg/runtime.Object
+
+// PodPolicyRealization tells an antrea-agent which NetworkPolicies must be realized for a Pod
+// before the Pod's network is set up, so that the Pod cannot bypass them while it starts.
+// It only covers policies that select the Pod through their appliedTo. Policies that reference
+// the Pod as a rule peer are not included, as their members are computed from the Pod IPs, which
+// are not known until the Pod's network has been set up.
+// The UID in its metadata is the UID of the Pod, which lets the agent tell the Pod apart from a
+// previous Pod with the same name.
+type PodPolicyRealization struct {
+	metav1.TypeMeta
+	metav1.ObjectMeta
+	// AppliedToGroups is the names of the AppliedToGroups that select the Pod. The agent must have
+	// received all of them, with the Pod as a member, before enabling the Pod's network.
+	AppliedToGroups []string
+	// NetworkPolicies is the NetworkPolicies whose appliedTo selects the Pod. The agent must have
+	// received each of them at the given generation, and realized their rules, before enabling the
+	// Pod's network. Without this, the agent could not tell "no policy applies to this Pod" apart
+	// from "this Pod's policies have not been received yet".
+	NetworkPolicies []PolicyRealizationRef
+	// StaticPodUID is the UID that kubelet and the container runtime know the Pod by. It is only
+	// set for a mirror Pod, i.e. the Pod that the API server has for a static Pod, whose UID differs.
+	StaticPodUID types.UID
+}
+
+// PolicyRealizationRef identifies a specific generation of a NetworkPolicy, and the rules of the
+// NetworkPolicy that apply to a Pod.
+type PolicyRealizationRef struct {
+	// UID of the internal NetworkPolicy.
+	UID types.UID
+	// Generation of the internal NetworkPolicy.
+	Generation int64
+	// AppliedToGroups is the names of the AppliedToGroups that select the Pod and that a rule of the
+	// NetworkPolicy applies to, either through the rule's own AppliedToGroups or, for a rule without
+	// them, through the AppliedToGroups of the NetworkPolicy. The agent must have received the
+	// NetworkPolicy with a rule applied to each of them: antrea-controller can add an
+	// AppliedToGroup, and the rules using it, to a NetworkPolicy without changing its generation.
+	AppliedToGroups []string
+}

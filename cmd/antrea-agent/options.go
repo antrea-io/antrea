@@ -478,6 +478,9 @@ func (o *Options) setK8sNodeDefaultOptions() {
 	if o.config.EnablePrometheusMetrics == nil {
 		o.config.EnablePrometheusMetrics = ptr.To(true)
 	}
+	if o.config.RequireControllerForNewPodNetworkPolicies == nil {
+		o.config.RequireControllerForNewPodNetworkPolicies = ptr.To(true)
+	}
 	if o.config.WireGuard.Port == 0 {
 		o.config.WireGuard.Port = apis.WireGuardListenPort
 	}

@@ -28,6 +28,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	networkingv1 "k8s.io/api/networking/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/fields"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"k8s.io/apimachinery/pkg/util/wait"
 
@@ -90,6 +91,14 @@ func TestNetworkPolicy(t *testing.T) {
 	t.Run("testNetworkPolicyAfterAgentRestart", func(t *testing.T) {
 		t.Cleanup(exportLogsForSubtest(t, data))
 		testNetworkPolicyAfterAgentRestart(t, data)
+	})
+	t.Run("testNetworkPolicyBeforePodStart", func(t *testing.T) {
+		t.Cleanup(exportLogsForSubtest(t, data))
+		testNetworkPolicyBeforePodStart(t, data)
+	})
+	t.Run("testPodStartWaitsForController", func(t *testing.T) {
+		t.Cleanup(exportLogsForSubtest(t, data))
+		testPodStartWaitsForController(t, data)
 	})
 }
 
@@ -1021,4 +1030,153 @@ func waitForAgentCondition(t *testing.T, data *TestData, podName string, conditi
 	}); err != nil {
 		t.Fatalf("Error when waiting for condition '%s'=='%s': %v", conditionType, expectedStatus, err)
 	}
+}
+
+// testNetworkPolicyBeforePodStart validates that a new Pod cannot bypass the NetworkPolicies
+// applied to it while it starts. Kubernetes requires that all newly created Pods affected by a
+// given NetworkPolicy be isolated before they are started, and that filtering be effective from
+// the very first instant that any container in the Pod is started.
+func testNetworkPolicyBeforePodStart(t *testing.T, data *TestData) {
+	workerNode := workerNodeName(1)
+	testLabels := map[string]string{"antrea-e2e-policy-gate": "true"}
+
+	// The server the isolated Pods must never reach.
+	serverPod, serverIPs, cleanupServer := createAndWaitForPod(t, data, data.createNginxPodOnNode, "test-policy-gate-server", workerNode, data.testNamespace, false)
+	t.Cleanup(cleanupServer)
+	serverAddr := net.JoinHostPort(serverIPs.IPStrings[0], "80")
+
+	// An init container runs before any regular container, so it is the earliest point at which
+	// the Pod can send traffic. It records the outcome instead of failing, so that the Pod
+	// always reaches Running and the result can be read from the init container's log.
+	probe := fmt.Sprintf("/agnhost connect --timeout=2s %s && echo REACHED || echo BLOCKED", serverAddr)
+	runProbePod := func(t *testing.T, name string, labels map[string]string) string {
+		err := NewPodBuilder(name, data.testNamespace, agnhostImage).
+			OnNode(workerNode).
+			WithLabels(labels).
+			WithCommand([]string{"sleep", "3600"}).
+			WithMutateFunc(func(pod *corev1.Pod) {
+				pod.Spec.InitContainers = []corev1.Container{{
+					Name:    "probe",
+					Image:   agnhostImage,
+					Command: []string{"sh", "-c", probe},
+				}}
+			}).
+			Create(data)
+		require.NoError(t, err)
+		defer data.DeletePod(data.testNamespace, name)
+		require.NoError(t, data.podWaitForRunning(defaultTimeout, name, data.testNamespace))
+		log, err := data.GetPodLogs(context.TODO(), data.testNamespace, name, "probe")
+		require.NoError(t, err)
+		return log
+	}
+
+	// Without NetworkPolicy, the init container can reach the server: this validates the probe.
+	require.Contains(t, runProbePod(t, "test-policy-gate-control", nil), "REACHED",
+		"Pod could not reach %s from its init container without NetworkPolicy", serverPod)
+
+	// Isolate every Pod carrying the test label. The policy is created before any such Pod
+	// exists, so a conformant implementation must enforce it from the instant each Pod starts.
+	netpol, err := data.createNetworkPolicy("test-policy-gate", &networkingv1.NetworkPolicySpec{
+		PodSelector: metav1.LabelSelector{MatchLabels: testLabels},
+		PolicyTypes: []networkingv1.PolicyType{networkingv1.PolicyTypeIngress, networkingv1.PolicyTypeEgress},
+	})
+	require.NoError(t, err)
+	t.Cleanup(func() { data.deleteNetworkpolicy(netpol) })
+
+	// The window this test targets is a race, so repeat it to make a regression likely to be
+	// caught. Before this behavior was implemented, the init container could reach the server.
+	for i := 0; i < 5; i++ {
+		podName := fmt.Sprintf("test-policy-gate-client-%d", i)
+		assert.Contains(t, runProbePod(t, podName, testLabels), "BLOCKED",
+			"Pod %s reached %s from its init container, so its NetworkPolicy was not enforced before the Pod started", podName, serverPod)
+	}
+}
+
+// scaleAntreaController sets the number of replicas of the antrea-controller Deployment, and waits
+// for the antrea-controller Pods to be gone (replicas is 0), or for the antrea-controller Pod to be
+// ready (replicas is 1).
+func scaleAntreaController(t *testing.T, data *TestData, replicas int32) {
+	if replicas == 0 && testOptions.enableCoverage {
+		data.gracefulExitAntreaController(testOptions.coverageDir)
+	}
+	scale, err := data.clientset.AppsV1().Deployments(antreaNamespace).GetScale(context.TODO(), antreaDeployment, metav1.GetOptions{})
+	require.NoError(t, err)
+	scale.Spec.Replicas = replicas
+	_, err = data.clientset.AppsV1().Deployments(antreaNamespace).UpdateScale(context.TODO(), antreaDeployment, scale, metav1.UpdateOptions{})
+	require.NoError(t, err)
+	err = wait.PollUntilContextTimeout(context.TODO(), defaultInterval, defaultTimeout, true, func(ctx context.Context) (bool, error) {
+		pods, err := data.clientset.CoreV1().Pods(antreaNamespace).List(ctx, metav1.ListOptions{LabelSelector: "app=antrea,component=antrea-controller"})
+		if err != nil {
+			return false, nil
+		}
+		if replicas == 0 {
+			return len(pods.Items) == 0, nil
+		}
+		if len(pods.Items) != 1 || pods.Items[0].DeletionTimestamp != nil {
+			return false, nil
+		}
+		for _, condition := range pods.Items[0].Status.Conditions {
+			if condition.Type == corev1.PodReady {
+				return condition.Status == corev1.ConditionTrue, nil
+			}
+		}
+		return false, nil
+	})
+	require.NoError(t, err, "antrea-controller was not scaled to %d replicas", replicas)
+}
+
+// testPodStartWaitsForController validates that, by default, a new Pod does not start while
+// antrea-controller is unavailable, as antrea-agent cannot know which NetworkPolicies apply to the
+// Pod, and that antrea-agent reports it with an event. The Pod starts once antrea-controller is
+// available again.
+func testPodStartWaitsForController(t *testing.T, data *TestData) {
+	// On Windows Nodes, the Pod starts but has no network connectivity instead.
+	skipIfHasWindowsNodes(t)
+	workerNode := workerNodeName(1)
+
+	// The server is created while antrea-controller is still up.
+	_, serverIPs, cleanupServer := createAndWaitForPod(t, data, data.createNginxPodOnNode, "test-controller-wait-server", workerNode, data.testNamespace, false)
+	t.Cleanup(cleanupServer)
+
+	scaleAntreaController(t, data, 0)
+	controllerRestored := false
+	restoreController := func() {
+		if controllerRestored {
+			return
+		}
+		controllerRestored = true
+		scaleAntreaController(t, data, 1)
+	}
+	t.Cleanup(restoreController)
+
+	// No NetworkPolicy applies to this Pod, but antrea-agent cannot know that while
+	// antrea-controller is unavailable.
+	podName := "test-controller-wait-client"
+	require.NoError(t, data.createToolboxPodOnNode(podName, data.testNamespace, workerNode, false))
+	t.Cleanup(func() { data.DeletePod(data.testNamespace, podName) })
+
+	eventSelector := fields.Set{"involvedObject.name": podName, "reason": "NetworkPolicyNotRealized"}.AsSelector().String()
+	err := wait.PollUntilContextTimeout(context.TODO(), defaultInterval, defaultTimeout, true, func(ctx context.Context) (bool, error) {
+		pod, err := data.clientset.CoreV1().Pods(data.testNamespace).Get(ctx, podName, metav1.GetOptions{})
+		if err != nil {
+			return false, nil
+		}
+		if pod.Status.Phase != corev1.PodPending {
+			return false, fmt.Errorf("Pod %s reached phase %s while antrea-controller was unavailable", podName, pod.Status.Phase)
+		}
+		events, err := data.clientset.CoreV1().Events(data.testNamespace).List(ctx, metav1.ListOptions{FieldSelector: eventSelector})
+		if err != nil {
+			return false, nil
+		}
+		return len(events.Items) > 0, nil
+	})
+	require.NoError(t, err, "antrea-agent did not report that Pod %s is waiting for its NetworkPolicies", podName)
+
+	// Once antrea-controller is available again, antrea-agent learns that no NetworkPolicy
+	// applies to the Pod, and the Pod starts.
+	restoreController()
+	require.NoError(t, data.podWaitForRunning(2*defaultTimeout, podName, data.testNamespace),
+		"Pod %s did not start after antrea-controller became available again", podName)
+	assert.NoError(t, data.runNetcatCommandFromTestPod(podName, data.testNamespace, serverIPs.IPStrings[0], 80),
+		"Pod %s cannot reach the server after antrea-controller became available again", podName)
 }
