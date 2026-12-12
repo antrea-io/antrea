@@ -1125,9 +1125,10 @@ func (n *NetworkPolicyController) processNextInternalNetworkPolicyWorkItem() boo
 	// example, we do not call Forget if a transient error occurs, instead the item is put back
 	// on the workqueue and attempted again after a back-off period.
 	defer n.internalNetworkPolicyQueue.Done(networkPolicyRef)
+	n.initialPolicySync.policyDequeued(networkPolicyRef)
 	// A policy that fails to be synced is considered processed: its internal NetworkPolicy is in
 	// the state it would be in on an antrea-controller that has not restarted.
-	defer n.initialPolicySync.policyProcessed(networkPolicyRef)
+	defer n.initialPolicySync.processed()
 
 	if err := n.syncInternalNetworkPolicy(&networkPolicyRef); err != nil {
 		// Put the item back on the workqueue to handle any transient errors.

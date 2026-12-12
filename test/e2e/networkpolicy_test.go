@@ -1065,7 +1065,7 @@ func testNetworkPolicyBeforePodStart(t *testing.T, data *TestData) {
 		require.NoError(t, err)
 		defer data.DeletePod(data.testNamespace, name)
 		require.NoError(t, data.podWaitForRunning(defaultTimeout, name, data.testNamespace))
-		log, err := data.GetPodLogs(context.TODO(), data.testNamespace, name, "probe")
+		log, err := data.GetPodLogs(t.Context(), data.testNamespace, name, "probe")
 		require.NoError(t, err)
 		return log
 	}
@@ -1096,15 +1096,18 @@ func testNetworkPolicyBeforePodStart(t *testing.T, data *TestData) {
 // for the antrea-controller Pods to be gone (replicas is 0), or for the antrea-controller Pod to be
 // ready (replicas is 1).
 func scaleAntreaController(t *testing.T, data *TestData, replicas int32) {
+	// Not t.Context(): this is also called from a cleanup function, when t.Context() is canceled
+	// already.
+	ctx := context.Background()
 	if replicas == 0 && testOptions.enableCoverage {
 		data.gracefulExitAntreaController(testOptions.coverageDir)
 	}
-	scale, err := data.clientset.AppsV1().Deployments(antreaNamespace).GetScale(context.TODO(), antreaDeployment, metav1.GetOptions{})
+	scale, err := data.clientset.AppsV1().Deployments(antreaNamespace).GetScale(ctx, antreaDeployment, metav1.GetOptions{})
 	require.NoError(t, err)
 	scale.Spec.Replicas = replicas
-	_, err = data.clientset.AppsV1().Deployments(antreaNamespace).UpdateScale(context.TODO(), antreaDeployment, scale, metav1.UpdateOptions{})
+	_, err = data.clientset.AppsV1().Deployments(antreaNamespace).UpdateScale(ctx, antreaDeployment, scale, metav1.UpdateOptions{})
 	require.NoError(t, err)
-	err = wait.PollUntilContextTimeout(context.TODO(), defaultInterval, defaultTimeout, true, func(ctx context.Context) (bool, error) {
+	err = wait.PollUntilContextTimeout(ctx, defaultInterval, defaultTimeout, true, func(ctx context.Context) (bool, error) {
 		pods, err := data.clientset.CoreV1().Pods(antreaNamespace).List(ctx, metav1.ListOptions{LabelSelector: "app=antrea,component=antrea-controller"})
 		if err != nil {
 			return false, nil
@@ -1156,7 +1159,7 @@ func testPodStartWaitsForController(t *testing.T, data *TestData) {
 	t.Cleanup(func() { data.DeletePod(data.testNamespace, podName) })
 
 	eventSelector := fields.Set{"involvedObject.name": podName, "reason": "NetworkPolicyNotRealized"}.AsSelector().String()
-	err := wait.PollUntilContextTimeout(context.TODO(), defaultInterval, defaultTimeout, true, func(ctx context.Context) (bool, error) {
+	err := wait.PollUntilContextTimeout(t.Context(), defaultInterval, defaultTimeout, true, func(ctx context.Context) (bool, error) {
 		pod, err := data.clientset.CoreV1().Pods(data.testNamespace).Get(ctx, podName, metav1.GetOptions{})
 		if err != nil {
 			return false, nil

@@ -550,7 +550,7 @@ func TestRecordPodPolicyNotRealizedEvent(t *testing.T) {
 			configurator.recordPodPolicyNotRealizedEvent(pod.Namespace, pod.Name, errors.New(reason))
 		}
 		synctest.Wait()
-		events, err := testClients.kubeClient.CoreV1().Events(pod.Namespace).List(context.TODO(), metav1.ListOptions{})
+		events, err := testClients.kubeClient.CoreV1().Events(pod.Namespace).List(t.Context(), metav1.ListOptions{})
 		require.NoError(t, err)
 		var messages []string
 		for _, event := range events.Items {

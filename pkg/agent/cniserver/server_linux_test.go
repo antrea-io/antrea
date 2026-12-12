@@ -425,7 +425,6 @@ func newTestPodLister(t *testing.T, pods ...*v1.Pod) corelisters.PodLister {
 }
 
 func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
-	ctx := context.TODO()
 	const podUIDFromRuntime = k8stypes.UID("pod-uid-from-runtime")
 	const podUIDFromLister = k8stypes.UID("pod-uid-from-lister")
 	notReceivedErr := errors.New("waiting for antrea-controller to report the NetworkPolicies of the Pod")
@@ -550,7 +549,7 @@ func TestCmdAddWaitForPodPolicyRealization(t *testing.T) {
 				}
 			}
 
-			resp, err := cniserver.CmdAdd(ctx, requestMsg)
+			resp, err := cniserver.CmdAdd(t.Context(), requestMsg)
 			require.NoError(t, err)
 			containerID := requestMsg.CniArgs.ContainerId
 			waitCall := func(method string) podPolicyWaitCall {

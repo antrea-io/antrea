@@ -15,7 +15,6 @@
 package networkpolicy
 
 import (
-	"context"
 	"fmt"
 	"testing"
 	"testing/synctest"
@@ -142,7 +141,7 @@ func TestGetPodPolicyRealizationUnscheduledPod(t *testing.T) {
 		// The same Pod is reported once it has a Node.
 		pod = pod.DeepCopy()
 		pod.Spec.NodeName = "nodeA"
-		_, err := c.kubeClient.CoreV1().Pods("nsA").Update(context.TODO(), pod, metav1.UpdateOptions{})
+		_, err := c.kubeClient.CoreV1().Pods("nsA").Update(t.Context(), pod, metav1.UpdateOptions{})
 		require.NoError(t, err)
 		waitForProcessing()
 		_, _, processed = getPodPolicyRealization(c, "nsA", "podA")
@@ -191,7 +190,7 @@ func TestGetPodPolicyRealizationWithK8sNetworkPolicy(t *testing.T) {
 		c := newSynctestController(t, []runtime.Object{selectedPod, otherPod, hostNetworkPod}, nil)
 		startInformers(t, c, true)
 
-		_, err := c.kubeClient.NetworkingV1().NetworkPolicies("nsA").Create(context.TODO(), &networkingv1.NetworkPolicy{
+		_, err := c.kubeClient.NetworkingV1().NetworkPolicies("nsA").Create(t.Context(), &networkingv1.NetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "npA", Namespace: "nsA", UID: "uidA"},
 			Spec: networkingv1.NetworkPolicySpec{
 				PodSelector: metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
@@ -277,7 +276,7 @@ func TestGetPodPolicyRealizationWithClusterGroupAppliedTo(t *testing.T) {
 		c := newSynctestController(t, []runtime.Object{selectedPod}, []runtime.Object{childGroup, parentGroup})
 		startInformers(t, c, true)
 
-		_, err := c.crdClient.CrdV1beta1().ClusterNetworkPolicies().Create(context.TODO(), &crdv1beta1.ClusterNetworkPolicy{
+		_, err := c.crdClient.CrdV1beta1().ClusterNetworkPolicies().Create(t.Context(), &crdv1beta1.ClusterNetworkPolicy{
 			ObjectMeta: metav1.ObjectMeta{Name: "acnpA", UID: "acnpUIDA"},
 			Spec: crdv1beta1.ClusterNetworkPolicySpec{
 				AppliedTo: []crdv1beta1.AppliedTo{{Group: "parentGroup"}},
@@ -294,6 +293,74 @@ func TestGetPodPolicyRealizationWithClusterGroupAppliedTo(t *testing.T) {
 		assert.Equal(t, []string{"parentGroup"}, groups)
 		require.Len(t, policies, 1)
 		assert.Equal(t, []string{"parentGroup"}, policies[0].AppliedToGroups)
+	})
+}
+
+// TestGetPodPolicyRealizationInitialSyncPolicyBeforeGroup verifies that the initial sync waits for an
+// internal NetworkPolicy which is enqueued again after the initial keys have been enqueued. After a
+// restart, a policy applied to a ClusterGroup can be processed before the event handler of the
+// ClusterGroup informer creates the internal Group. The policy then has no AppliedToGroup for the
+// ClusterGroup until the sync of the Group enqueues it again, and the Pods selected by the
+// ClusterGroup must not be reported until then.
+func TestGetPodPolicyRealizationInitialSyncPolicyBeforeGroup(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pod := newLabeledPod("podA", "nsA", "nodeA", map[string]string{"app": "web"}, false)
+		cg := &crdv1beta1.ClusterGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "cgA", UID: "cgUIDA"},
+			Spec: crdv1beta1.GroupSpec{
+				PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}},
+			},
+			// The status reported before the restart, which the sync of the Group leaves as is.
+			Status: crdv1beta1.GroupStatus{
+				Conditions: []crdv1beta1.GroupCondition{groupMembersComputedCondition(corev1.ConditionTrue)},
+			},
+		}
+		acnp := &crdv1beta1.ClusterNetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "acnpA", UID: "acnpUIDA"},
+			Spec: crdv1beta1.ClusterNetworkPolicySpec{
+				AppliedTo: []crdv1beta1.AppliedTo{{Group: "cgA"}},
+				Ingress:   []crdv1beta1.Rule{{Action: &dropAction}},
+			},
+		}
+		c := newSynctestController(t, []runtime.Object{pod}, nil)
+		startInformers(t, c, false)
+		waitForProcessing()
+		// The test calls the event handlers and processes the keys itself, in the order that
+		// matters. The informer caches have the objects, but their handlers are not notified.
+		require.NoError(t, c.acnpInformer.Informer().GetIndexer().Add(acnp))
+		require.NoError(t, c.cgInformer.Informer().GetIndexer().Add(cg))
+		tracker := newInitialSyncTracker()
+		registration := &fakeHandlerRegistration{synced: make(chan struct{})}
+		tracker.addHandler(registration, nil)
+		c.initialPolicySync = tracker
+		stopCh := make(chan struct{})
+		defer close(stopCh)
+		go tracker.run(stopCh)
+
+		// The policy is processed before the internal Group is created.
+		c.addACNP(acnp)
+		c.processNextInternalNetworkPolicyWorkItem()
+		c.addClusterGroup(cg)
+		// All the initial keys have been enqueued. The tracker must have noticed it, otherwise
+		// the Pod would not be reported anyway.
+		close(registration.synced)
+		waitForProcessing()
+		tracker.mutex.Lock()
+		listed := tracker.listed
+		tracker.mutex.Unlock()
+		require.True(t, listed)
+		// The sync of the Group registers it with the grouping interface, and enqueues the
+		// policy again.
+		c.processNextInternalGroupWorkItem()
+		_, _, processed := getPodPolicyRealization(c, "nsA", "podA")
+		assert.False(t, processed, "the Pod must not be reported before the policy is processed again")
+
+		c.processNextInternalNetworkPolicyWorkItem()
+		groups, policies, processed := getPodPolicyRealization(c, "nsA", "podA")
+		require.True(t, processed)
+		assert.Equal(t, []string{"cgA"}, groups)
+		require.Len(t, policies, 1)
+		assert.Equal(t, types.UID("acnpUIDA"), policies[0].UID)
 	})
 }
 
@@ -415,7 +482,8 @@ func TestInitialSyncTracker(t *testing.T) {
 		tracker.policyEnqueued(policy)
 		tracker.groupEnqueued("groupA")
 		// A key can be processed before the handlers have synced.
-		tracker.groupProcessed("groupA")
+		tracker.groupDequeued("groupA")
+		tracker.processed()
 		waitForProcessing()
 		assert.False(t, tracker.hasSynced())
 
@@ -423,9 +491,32 @@ func TestInitialSyncTracker(t *testing.T) {
 		close(registration.synced)
 		waitForProcessing()
 		assert.False(t, tracker.hasSynced())
-		// A key enqueued once the initial list has been enqueued is not waited for.
+
+		// A key enqueued while another one is processed, e.g. a parent Group or a policy that
+		// the sync of a Group enqueues, is waited for.
+		tracker.policyDequeued(policy)
 		tracker.groupEnqueued("groupB")
-		tracker.policyProcessed(policy)
+		tracker.processed()
+		assert.False(t, tracker.hasSynced())
+
+		// A key enqueued again while it is processed is waited for, as that processing may have
+		// missed the change.
+		tracker.groupDequeued("groupB")
+		tracker.groupEnqueued("groupB")
+		tracker.processed()
+		assert.False(t, tracker.hasSynced())
+
+		// A key added back to its queue after its processing failed, here groupC, is not
+		// recorded as pending, but it is waited for while it is processed.
+		tracker.groupDequeued("groupB")
+		tracker.groupDequeued("groupC")
+		tracker.processed()
+		assert.False(t, tracker.hasSynced())
+		tracker.processed()
+		assert.True(t, tracker.hasSynced())
+
+		// Nothing is waited for once the initial sync is done.
+		tracker.policyEnqueued(policy)
 		assert.True(t, tracker.hasSynced())
 	})
 }

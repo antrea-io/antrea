@@ -278,10 +278,12 @@ func (w *podPolicyWaiter) register(podNamespace, podName string, podUID types.UI
 	}
 	iface, exists := w.waiting[containerID]
 	// The rules that apply to the Pod must be reconciled again, with the interface registered,
-	// when it is registered for the first time with the interface created: they may have been
-	// reconciled for the interface before, in which case they were not recorded as realized for
-	// it.
-	markRulesDirty := created && (!exists || iface.preCreation)
+	// when it is registered for the first time after it was created, as on Windows: they may
+	// have been reconciled for the interface before, in which case they were not recorded as
+	// realized for it. An interface registered before it was created, as on Linux, does not need
+	// this: the CNI server publishes a Pod update event once it has added the interface to the
+	// interface store, which makes the rules reconciled again with the interface registered.
+	markRulesDirty := created && !exists
 	if !exists {
 		// Forget the interfaces that have been deleted without a Pod update event being
 		// received for them, as a safety net.

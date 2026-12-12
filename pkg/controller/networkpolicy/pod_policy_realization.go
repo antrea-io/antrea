@@ -186,9 +186,15 @@ func (n *NetworkPolicyController) dropUnrealizableAppliedToGroups(appliedToGroup
 }
 
 // initialSyncTracker tracks whether the internal NetworkPolicies and Groups that exist when
-// antrea-controller starts have all been processed once. The keys enqueued before the event handlers
-// of the policy and group informers have been notified of the initial list of their informers are
-// recorded, and the initial sync is done once every one of them has been processed.
+// antrea-controller starts have been processed. Processing them once is not enough: the result of
+// processing a key can depend on the order in which the keys are processed, and the key is then
+// enqueued again. For example, a policy applied to a Group whose internal Group does not exist yet
+// gets no AppliedToGroup for it, until the sync of the Group enqueues the policy again. The initial
+// sync is done once the event handlers of the policy and group informers have been notified of the
+// initial list of their informers, and none of the keys enqueued until then is waiting to be
+// processed or being processed. Keys enqueued for other reasons in the meantime, e.g. by a
+// NetworkPolicy update, are waited for as well: they can only delay the initial sync until the
+// queues are idle.
 type initialSyncTracker struct {
 	// handlers are the registrations of the event handlers that enqueue the initial internal
 	// NetworkPolicies and Groups.
@@ -197,9 +203,13 @@ type initialSyncTracker struct {
 
 	mutex sync.Mutex
 	// listed is set once all the initial keys have been enqueued.
-	listed          bool
+	listed bool
+	// pendingPolicies and pendingGroups hold the keys that have been enqueued, and have not been
+	// taken from their queue since.
 	pendingPolicies sets.Set[controlplane.NetworkPolicyReference]
 	pendingGroups   sets.Set[string]
+	// processing is the number of keys taken from their queue and not processed yet.
+	processing int
 }
 
 func newInitialSyncTracker() *initialSyncTracker {
@@ -238,7 +248,7 @@ func (t *initialSyncTracker) run(stopCh <-chan struct{}) {
 }
 
 func (t *initialSyncTracker) updateSyncedLocked() {
-	if t.listed && t.pendingPolicies.Len() == 0 && t.pendingGroups.Len() == 0 && !t.synced.Load() {
+	if t.listed && t.pendingPolicies.Len() == 0 && t.pendingGroups.Len() == 0 && t.processing == 0 && !t.synced.Load() {
 		klog.InfoS("Processed the initial internal NetworkPolicies and Groups")
 		t.synced.Store(true)
 	}
@@ -248,45 +258,62 @@ func (t *initialSyncTracker) hasSynced() bool {
 	return t.synced.Load()
 }
 
+// policyEnqueued records an internal NetworkPolicy key. It must be called before the key is added
+// to the queue, so that it cannot be processed first.
 func (t *initialSyncTracker) policyEnqueued(key controlplane.NetworkPolicyReference) {
 	if t.synced.Load() {
 		return
 	}
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	if !t.listed {
-		t.pendingPolicies.Insert(key)
-	}
+	t.pendingPolicies.Insert(key)
 }
 
-func (t *initialSyncTracker) policyProcessed(key controlplane.NetworkPolicyReference) {
+// policyDequeued records that an internal NetworkPolicy key has been taken from the queue. It must
+// be called before the key is processed, and processed must be called once it has been. If the key
+// is enqueued again before it has been processed, it is pending again: the queue hands it out again
+// once it has been processed, and the processing in progress may have missed what enqueued it.
+func (t *initialSyncTracker) policyDequeued(key controlplane.NetworkPolicyReference) {
 	if t.synced.Load() {
 		return
 	}
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	t.pendingPolicies.Delete(key)
-	t.updateSyncedLocked()
+	t.processing++
 }
 
+// groupEnqueued is the equivalent of policyEnqueued for an internal Group key.
 func (t *initialSyncTracker) groupEnqueued(key string) {
 	if t.synced.Load() {
 		return
 	}
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
-	if !t.listed {
-		t.pendingGroups.Insert(key)
-	}
+	t.pendingGroups.Insert(key)
 }
 
-func (t *initialSyncTracker) groupProcessed(key string) {
+// groupDequeued is the equivalent of policyDequeued for an internal Group key.
+func (t *initialSyncTracker) groupDequeued(key string) {
 	if t.synced.Load() {
 		return
 	}
 	t.mutex.Lock()
 	defer t.mutex.Unlock()
 	t.pendingGroups.Delete(key)
+	t.processing++
+}
+
+// processed records that a key taken from its queue has been processed. A key whose processing
+// fails and which is added back to the queue with a delay is considered processed.
+func (t *initialSyncTracker) processed() {
+	// Once the initial sync is done, which is final, nothing is recorded anymore.
+	if t.synced.Load() {
+		return
+	}
+	t.mutex.Lock()
+	defer t.mutex.Unlock()
+	t.processing--
 	t.updateSyncedLocked()
 }
 

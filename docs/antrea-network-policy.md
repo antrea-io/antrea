@@ -2024,9 +2024,39 @@ network has been set up. For K8s NetworkPolicies, which can only allow traffic,
 the traffic of the new Pod that such a rule would allow is denied until the rule
 includes the Pod. For Antrea-native policies, the traffic of the new Pod that
 such a rule would drop or reject may be allowed until then, if no other rule
-drops it. This mechanism is also unrelated to policies created or updated, or
-Pod labels changed, while a Pod is already running: those are inherently
-asynchronous, and Kubernetes only specifies the behavior at Pod creation time.
+drops it.
+
+To keep a new Pod out of this gap, deny with rules that do not depend on Pod
+selectors, and use selectors only to allow:
+
+- Drop or Reject with an Antrea-native policy rule that has no `from` or `to`
+  peer, applied to the Pods to protect: such a rule matches any address. The
+  [default zero-trust](#acnp-for-default-zero-trust-cluster-security-posture)
+  example does this for the whole cluster. An egress rule with no `to` peer
+  that uses named ports is an exception: named ports are resolved from Pods,
+  so it behaves like a rule whose peer is a selector.
+- Allow the expected traffic with rules that select the peers. The traffic of
+  a new Pod is then denied until such a rule includes the Pod.
+
+K8s NetworkPolicies already work this way: the Pods they select are isolated in
+the directions listed in their `policyTypes`, and their rules can only allow.
+
+A Drop or Reject rule whose peer is a selector may not match a new Pod for a
+short time after it starts. This includes `namespaceSelector: {}`, which
+selects all Pods and not all addresses, and the ingress rules of the
+AdminNetworkPolicy and ClusterNetworkPolicy features, whose peers are always
+Pods or Namespaces. Writing the rule in both directions, as the
+[strict Namespace isolation](#acnp-for-strict-namespace-isolation) example
+does, covers a new Pod selected by the policy's `appliedTo` whose peers were
+already running, because the rule applied to the new Pod is enforced before it
+starts. It does not cover two Pods created within a short time of each other,
+or a new Pod outside the `appliedTo`, such as a `kube-system` Pod in that
+example. A connection opened in the meantime is not closed when the rule later
+matches it, see [Notes and constraints](#notes-and-constraints).
+
+This mechanism is also unrelated to policies created or updated, or Pod labels
+changed, while a Pod is already running: those are inherently asynchronous, and
+Kubernetes only specifies the behavior at Pod creation time.
 
 `hostNetwork` Pods are not affected, as Antrea-native policies and K8s
 NetworkPolicies do not apply to them.
