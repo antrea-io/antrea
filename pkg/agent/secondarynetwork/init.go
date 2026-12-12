@@ -15,6 +15,7 @@
 package secondarynetwork
 
 import (
+	"errors"
 	"sync"
 	"sync/atomic"
 
@@ -26,6 +27,8 @@ import (
 	agentconfig "antrea.io/antrea/v2/pkg/config/agent"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 )
+
+var errStaleBridgeInUse = errors.New("secondary OVS bridge is in use")
 
 // podControllerInterface is the subset of podwatch.PodController used by Controller.
 // Defined as an interface to allow test injection.
@@ -39,6 +42,10 @@ type podControllerInterface interface {
 
 // Controller manages secondary network resources for a Node.
 type Controller struct {
+	statusMutex            sync.RWMutex
+	secondaryNetworkStatus *agenttypes.SecondaryNetworkStatus
+	statusUpdates          chan struct{}
+
 	ovsBridgeClient ovsconfig.OVSBridgeClient           //nolint:unused // Used by Linux-only secondary bridge reconciliation.
 	secNetConfig    *agentconfig.SecondaryNetworkConfig //nolint:unused // Used by Linux-only secondary bridge reconciliation.
 	podController   podControllerInterface
@@ -61,7 +68,7 @@ type Controller struct {
 
 	// effectiveBridgeCfg is nil until the current bridge has been reconciled
 	// successfully. A non-nil client with a nil config represents a bridge
-	// discovered at Agent startup whose desired configuration is still pending.
+	// whose desired configuration is still pending.
 	// A non-nil config always requires a non-nil client.
 	effectiveBridgeCfg *agenttypes.OVSBridgeConfig                  //nolint:unused // Used by Linux-only secondary bridge reconciliation.
 	queue              workqueue.TypedRateLimitingInterface[string] //nolint:unused // Used by Linux-only secondary bridge reconciliation.

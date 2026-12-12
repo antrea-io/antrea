@@ -16,6 +16,95 @@ spec:
         openAPIV3Schema:
           type: object
           properties:
+            antreaNodeConfig:
+              type: object
+              required:
+              - name
+              - uid
+              - conditions
+              properties:
+                name:
+                  type: string
+                uid:
+                  type: string
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                  - type
+                  items:
+                    type: object
+                    required:
+                    - type
+                    - status
+                    - reason
+                    - message
+                    - lastTransitionTime
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum:
+                        - 'True'
+                        - 'False'
+                        - Unknown
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+            secondaryNetwork:
+              type: object
+              required:
+              - conditions
+              properties:
+                configSource:
+                  type: string
+                  enum:
+                  - AgentConfig
+                  - AntreaNodeConfig
+                currentBridge:
+                  type: string
+                desiredBridge:
+                  type: string
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                  - type
+                  items:
+                    type: object
+                    required:
+                    - type
+                    - status
+                    - reason
+                    - message
+                    - lastTransitionTime
+                    properties:
+                      type:
+                        type: string
+                      status:
+                        type: string
+                        enum:
+                        - 'True'
+                        - 'False'
+                        - Unknown
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      reason:
+                        type: string
+                      message:
+                        type: string
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
             version:
               type: string
             agentConditions:
@@ -432,7 +521,67 @@ spec:
                               interested receivers. Defaults to false.
                             type: boolean
                             default: false
+            status:
+              type: object
+              properties:
+                observedGeneration:
+                  type: integer
+                  format: int64
+                desiredNodes:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                realizedNodes:
+                  type: integer
+                  format: int32
+                  minimum: 0
+                conditions:
+                  type: array
+                  x-kubernetes-list-type: map
+                  x-kubernetes-list-map-keys:
+                  - type
+                  items:
+                    type: object
+                    required:
+                    - type
+                    - status
+                    - reason
+                    - message
+                    - lastTransitionTime
+                    properties:
+                      type:
+                        type: string
+                        maxLength: 128
+                      status:
+                        type: string
+                        enum:
+                        - 'True'
+                        - 'False'
+                        - Unknown
+                      observedGeneration:
+                        type: integer
+                        format: int64
+                      reason:
+                        type: string
+                        maxLength: 128
+                      message:
+                        type: string
+                        maxLength: 512
+                      lastTransitionTime:
+                        type: string
+                        format: date-time
+      subresources:
+        status: {}
       additionalPrinterColumns:
+        - jsonPath: .status.conditions[?(@.type=="Ready")].status
+          name: Ready
+          type: string
+        - jsonPath: .status.desiredNodes
+          name: Desired
+          type: integer
+        - jsonPath: .status.realizedNodes
+          name: Realized
+          type: integer
         - jsonPath: .metadata.creationTimestamp
           name: Age
           type: date
@@ -5428,6 +5577,9 @@ data:
     # This feature requires the AntreaPolicy feature gate to be enabled.
     #  ClusterNetworkPolicy: false
 
+    # Aggregate Antrea Agent reports into AntreaNodeConfig status.
+    #  AntreaNodeConfig: true
+
     # The port for the antrea-controller APIServer to serve on.
     # Note that if it's set to another value, the `containerPort` of the `api` port of the
     # `antrea-controller` container must be set to the same value.
@@ -6073,6 +6225,7 @@ rules:
     resources:
       - antreaagentinfos
     verbs:
+      - watch
       - list
       - create
       - delete
@@ -6218,6 +6371,20 @@ rules:
       - get
       - list
       - watch
+  - apiGroups:
+      - crd.antrea.io
+    resources:
+      - antreanodeconfigs
+    verbs:
+      - get
+      - list
+      - watch
+  - apiGroups:
+      - crd.antrea.io
+    resources:
+      - antreanodeconfigs/status
+    verbs:
+      - update
 ---
 # Source: antrea/templates/crds-rbac/clusterroles.yaml
 apiVersion: rbac.authorization.k8s.io/v1
@@ -6395,7 +6562,7 @@ spec:
         kubectl.kubernetes.io/default-container: antrea-agent
         # Automatically restart Pods with a RollingUpdate if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: 1222b20c1ffcc94b768711d678b6df45b75a4d85e17c2a34a46405ba0176abff
+        checksum/config: 7ac6492ae9e8a1a13b7617b6053bc4000e2db32b73628f5305bac4abf635a572
         checksum/ipsec-secret: d0eb9c52d0cd4311b6d252a951126bf9bea27ec05590bed8a394f0f792dcb2a4
       labels:
         app: antrea
@@ -6687,7 +6854,7 @@ spec:
       annotations:
         # Automatically restart Pod if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: 1222b20c1ffcc94b768711d678b6df45b75a4d85e17c2a34a46405ba0176abff
+        checksum/config: 7ac6492ae9e8a1a13b7617b6053bc4000e2db32b73628f5305bac4abf635a572
       labels:
         app: antrea
         component: antrea-controller

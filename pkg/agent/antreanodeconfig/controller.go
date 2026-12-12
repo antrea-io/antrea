@@ -20,15 +20,13 @@
 package antreanodeconfig
 
 import (
-	"cmp"
 	"fmt"
 	"reflect"
-	"slices"
+	"sync/atomic"
 	"time"
 
 	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/wait"
 	coreinformers "k8s.io/client-go/informers/core/v1"
@@ -40,6 +38,7 @@ import (
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions/crd/v1alpha1"
 	crdv1alpha1listers "antrea.io/antrea/v2/pkg/client/listers/crd/v1alpha1"
+	nodeconfigutil "antrea.io/antrea/v2/pkg/util/antreanodeconfig"
 	"antrea.io/antrea/v2/pkg/util/channel"
 )
 
@@ -54,8 +53,8 @@ const (
 )
 
 // Controller watches AntreaNodeConfig and the local Node, builds snapshots of
-// the effective AntreaNodeConfig for this Node (plus list errors), and notifies
-// subscribers when that snapshot changes.
+// the effective AntreaNodeConfig for this Node, and notifies subscribers when
+// that snapshot changes.
 type Controller struct {
 	nodeName   string
 	ancLister  crdv1alpha1listers.AntreaNodeConfigLister
@@ -68,7 +67,9 @@ type Controller struct {
 	queue workqueue.TypedRateLimitingInterface[string]
 
 	// lastNotified is only read/written by the snapshot worker goroutine(s).
-	lastNotified *Snapshot
+	lastNotified    *Snapshot
+	currentSnapshot atomic.Pointer[Snapshot]
+	snapshotUpdates chan struct{}
 }
 
 // NewController constructs a Controller and registers informer handlers.
@@ -81,6 +82,7 @@ func NewController(
 	notifier channel.Notifier,
 ) *Controller {
 	c := &Controller{
+		snapshotUpdates:  make(chan struct{}, 1),
 		nodeName:         nodeName,
 		ancLister:        ancInformer.Lister(),
 		nodeLister:       nodeInformer.Lister(),
@@ -110,6 +112,16 @@ func NewController(
 	)
 
 	return c
+}
+
+// GetAntreaNodeConfigSnapshot returns an independent copy of the current selection.
+func (c *Controller) GetAntreaNodeConfigSnapshot() *Snapshot {
+	return c.currentSnapshot.Load().DeepCopy()
+}
+
+// AntreaNodeConfigSnapshotUpdates signals a change in the current selection.
+func (c *Controller) AntreaNodeConfigSnapshotUpdates() <-chan struct{} {
+	return c.snapshotUpdates
 }
 
 func (c *Controller) enqueueSnapshot() {
@@ -186,22 +198,34 @@ func (c *Controller) syncSnapshot() error {
 	}
 
 	all, listErr := c.ancLister.List(labels.Everything())
-	effective := antreaNodeConfigForSnapshot(node, all, listErr)
-	next := NewSnapshot(effective, listErr)
+	var effective *crdv1alpha1.AntreaNodeConfig
+	if listErr != nil {
+		klog.ErrorS(listErr, "Failed to list AntreaNodeConfigs")
+	} else {
+		effective = nodeconfigutil.SelectConfig(node, all)
+	}
+	next := NewSnapshot(effective, listErr == nil)
 
 	// Deep-copy before notify so subscriber mutations cannot corrupt lastNotified,
 	// which is reused for deduplication on the next reconciliation.
 	payload := next.DeepCopy()
 	if c.lastNotified != nil && reflect.DeepEqual(c.lastNotified, payload) {
-		return nil
+		return listErr
 	}
 
+	previous := c.currentSnapshot.Load()
+	c.currentSnapshot.Store(next)
 	if !c.notifier.Notify(payload) {
+		c.currentSnapshot.Store(previous)
 		return fmt.Errorf("notifier rejected AntreaNodeConfig snapshot update")
 	}
 
 	c.lastNotified = payload
-	return nil
+	select {
+	case c.snapshotUpdates <- struct{}{}:
+	default:
+	}
+	return listErr
 }
 
 func (c *Controller) onNodeAdd(obj interface{}) {
@@ -232,55 +256,4 @@ func (c *Controller) onNodeUpdate(oldObj, newObj interface{}) {
 	}
 	klog.V(2).InfoS("Local Node labels changed, recomputing AntreaNodeConfig snapshot")
 	c.enqueueSnapshot()
-}
-
-// antreaNodeConfigForSnapshot returns the oldest AntreaNodeConfig whose
-// nodeSelector matches the given Node's labels. It returns nil when the list
-// failed (so subscribers do not act on a partial cluster view), when node is
-// nil, when no config matches, or when every matching config has an invalid
-// nodeSelector.
-func antreaNodeConfigForSnapshot(node *corev1.Node, all []*crdv1alpha1.AntreaNodeConfig, listErr error) *crdv1alpha1.AntreaNodeConfig {
-	if listErr != nil {
-		return nil
-	}
-	matched := selectAntreaNodeConfigsForNode(node, all)
-	if len(matched) == 0 {
-		return nil
-	}
-	return matched[0]
-}
-
-// selectAntreaNodeConfigsForNode returns AntreaNodeConfig objects whose nodeSelector
-// matches the given Node's labels, sorted by creationTimestamp ascending (oldest
-// first; name is used as a stable tiebreaker when timestamps are equal).
-// Configs with an invalid nodeSelector are skipped with a log line.
-func selectAntreaNodeConfigsForNode(node *corev1.Node, configs []*crdv1alpha1.AntreaNodeConfig) []*crdv1alpha1.AntreaNodeConfig {
-	if node == nil {
-		return nil
-	}
-	nodeLabels := labels.Set(node.Labels)
-	var matching []*crdv1alpha1.AntreaNodeConfig
-	for _, cfg := range configs {
-		if cfg == nil {
-			continue
-		}
-		sel, err := metav1.LabelSelectorAsSelector(&cfg.Spec.NodeSelector)
-		if err != nil {
-			klog.ErrorS(err, "Skipping AntreaNodeConfig with invalid nodeSelector", "config", cfg.Name)
-			continue
-		}
-		if sel.Matches(nodeLabels) {
-			matching = append(matching, cfg)
-		}
-	}
-	slices.SortFunc(matching, func(a, b *crdv1alpha1.AntreaNodeConfig) int {
-		if a.CreationTimestamp.Before(&b.CreationTimestamp) {
-			return -1
-		}
-		if b.CreationTimestamp.Before(&a.CreationTimestamp) {
-			return 1
-		}
-		return cmp.Compare(a.Name, b.Name)
-	})
-	return matching
 }
