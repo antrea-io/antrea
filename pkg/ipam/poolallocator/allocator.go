@@ -97,16 +97,29 @@ func (a *IPPoolAllocator) getPool() (*v1beta1.IPPool, error) {
 
 // retryPoolStatusUpdate retries IPPool status updates on conflicts.
 func (a *IPPoolAllocator) retryPoolStatusUpdate(update func(*v1beta1.IPPool) error) error {
+	return a.retryPoolStatusUpdateWithValidation(nil, update)
+}
+
+// retryPoolStatusUpdateWithValidation retries IPPool status updates on conflicts. needsLiveRead
+// checks the initial cached snapshot before passing it to update; conflict retries always read
+// from the API server. A nil needsLiveRead permits using the initial cached snapshot directly.
+func (a *IPPoolAllocator) retryPoolStatusUpdateWithValidation(
+	needsLiveRead func(*v1beta1.IPPool) bool, update func(*v1beta1.IPPool) error,
+) error {
 	isRetry := false
 	return retry.RetryOnConflict(ipPoolStatusRetry, func() error {
 		var pool *v1beta1.IPPool
 		var err error
-		if isRetry {
-			// Fetch the IPPool from the API server after a conflict to avoid stale cached status.
-			pool, err = a.crdClient.CrdV1beta1().IPPools().Get(context.TODO(), a.ipPoolName, metav1.GetOptions{})
-		} else {
-			// Read the IPPool from the informer cache on the first attempt.
+		if !isRetry {
 			pool, err = a.getPool()
+			if err != nil {
+				return err
+			}
+		}
+		if isRetry || (needsLiveRead != nil && needsLiveRead(pool)) {
+			// Fetch the IPPool from the API server after a conflict, or when the caller
+			// needs to validate potentially stale cached state.
+			pool, err = a.crdClient.CrdV1beta1().IPPools().Get(context.TODO(), a.ipPoolName, metav1.GetOptions{})
 		}
 		isRetry = true
 		if err != nil {
@@ -291,35 +304,6 @@ func (a *IPPoolAllocator) removeIPAddressState(ipPool *v1beta1.IPPool, ip net.IP
 
 }
 
-// getExistingAllocation looks up the existing IP allocation for a Pod network interface, and
-// returns the IP address and SubnetInfo if found.
-func (a *IPPoolAllocator) getExistingAllocation(podOwner *v1beta1.PodOwner) (net.IP, *v1beta1.SubnetInfo, error) {
-	ip, err := a.GetContainerIP(podOwner.ContainerID, podOwner.IFName)
-	if err != nil {
-		return nil, nil, err
-	}
-	if ip == nil {
-		return nil, nil, nil
-	}
-
-	ipPool, allocators, err := a.getPoolAndInitIPAllocators()
-	if err != nil {
-		return nil, nil, err
-	}
-
-	index := -1
-	for i, allocator := range allocators {
-		if allocator.Has(ip) {
-			index = i
-			break
-		}
-	}
-	if index == -1 {
-		return nil, nil, fmt.Errorf("IP %v does not belong to IPPool %s", ip, a.ipPoolName)
-	}
-	return ip, &ipPool.Spec.SubnetInfo, nil
-}
-
 // AllocateIP allocates the specified IP. It returns error if the IP is not in the range or already
 // allocated, or in case CRD failed to update its state.
 // In case of success, IP pool CRD status is updated with allocated IP/state/resource/container.
@@ -368,32 +352,28 @@ func (a *IPPoolAllocator) AllocateIP(ip net.IP, state v1beta1.IPAddressPhase, ow
 // AllocateIP returns subnet details for the requested IP, as defined in IP pool spec.
 func (a *IPPoolAllocator) AllocateNext(state v1beta1.IPAddressPhase, owner v1beta1.IPAddressOwner) (net.IP, *v1beta1.SubnetInfo, error) {
 	podOwner := owner.Pod
-	// Same resource can not ask for allocation twice without release.
-	// This needs to be verified even at the expense of another API call.
-	ip, subnetInfo, err := a.getExistingAllocation(podOwner)
-	if err != nil {
-		return nil, nil, err
-	}
-	if ip != nil {
-		// This can happen when the container requests IPs from multiple pools, and after an
-		// allocation failure, not all allocated IPs were successfully released, and then
-		// CNI ADD is retried.
-		klog.InfoS("Container already has an IP allocated", "container", podOwner.ContainerID, "interface", podOwner.IFName, "IPPool", a.ipPoolName)
-		return ip, subnetInfo, err
+	var ip net.IP
+	var subnetInfo *v1beta1.SubnetInfo
+	// A cached allocation may have been released before the informer observed the update.
+	// Validate it against the API server and use the same authoritative snapshot to reserve
+	// the address again if it is no longer allocated.
+	needsLiveRead := func(ipPool *v1beta1.IPPool) bool {
+		return findPodAllocation(ipPool, podOwner.ContainerID, podOwner.IFName) != nil
 	}
 
 	// Retry on CRD update conflict which is caused by multiple agents updating a pool at same time.
-	err = a.retryPoolStatusUpdate(func(ipPool *v1beta1.IPPool) error {
+	err := a.retryPoolStatusUpdateWithValidation(needsLiveRead, func(ipPool *v1beta1.IPPool) error {
 		allocators, err := a.initIPAllocators(ipPool)
 		if err != nil {
 			return err
 		}
 
-		// An earlier CNI ADD may have committed this interface's allocation before the informer cache caught up.
-		// The cached precheck can miss it, so recheck this snapshot to avoid allocating another IP after a conflict.
+		// Reuse this interface's allocation from the selected snapshot, including live
+		// snapshots fetched for stale-state validation or after a conflict.
 		if entry := findPodAllocation(ipPool, podOwner.ContainerID, podOwner.IFName); entry != nil {
 			ip = net.ParseIP(entry.IPAddress)
 			subnetInfo = &ipPool.Spec.SubnetInfo
+			klog.InfoS("Container already has an IP allocated", "container", podOwner.ContainerID, "interface", podOwner.IFName, "IPPool", a.ipPoolName)
 			return nil
 		}
 
@@ -435,23 +415,27 @@ func (a *IPPoolAllocator) AllocateReservedOrNext(state v1beta1.IPAddressPhase, o
 		return a.AllocateNext(state, owner)
 	}
 
-	var prevIP net.IP
 	var subnetInfo *v1beta1.SubnetInfo
 	podOwner := owner.Pod
-	prevIP, subnetInfo, err = a.getExistingAllocation(podOwner)
-	if err != nil {
-		return nil, nil, err
+	// A cached allocation may have been released before the informer observed the update.
+	// Validate it against the API server before returning it or updating the reservation.
+	needsLiveRead := func(ipPool *v1beta1.IPPool) bool {
+		return findPodAllocation(ipPool, podOwner.ContainerID, podOwner.IFName) != nil
 	}
-	if prevIP != nil {
-		klog.InfoS("Container already has an IP allocated", "container", podOwner.ContainerID, "interface", podOwner.IFName, "IPPool", a.ipPoolName)
-		return prevIP, subnetInfo, err
-	}
+	allocatedIP := ip
 
 	// Retry on CRD update conflict which is caused by multiple agents updating a pool at same time.
-	err = a.retryPoolStatusUpdate(func(ipPool *v1beta1.IPPool) error {
+	err = a.retryPoolStatusUpdateWithValidation(needsLiveRead, func(ipPool *v1beta1.IPPool) error {
 		allocators, err := a.initIPAllocators(ipPool)
 		if err != nil {
 			return err
+		}
+
+		if entry := findPodAllocation(ipPool, podOwner.ContainerID, podOwner.IFName); entry != nil {
+			allocatedIP = net.ParseIP(entry.IPAddress)
+			subnetInfo = &ipPool.Spec.SubnetInfo
+			klog.InfoS("Container already has an IP allocated", "container", podOwner.ContainerID, "interface", podOwner.IFName, "IPPool", a.ipPoolName)
+			return nil
 		}
 
 		index := -1
@@ -467,6 +451,22 @@ func (a *IPPoolAllocator) AllocateReservedOrNext(state v1beta1.IPAddressPhase, o
 			return fmt.Errorf("IP %v does not belong to IPPool %s", ip, a.ipPoolName)
 		}
 
+		// The reservation may have changed since the cached read. Do not overwrite an
+		// allocation owned by another resource after a conflict retry.
+		reserved := false
+		ipStr := ip.String()
+		for i := range ipPool.Status.IPAddresses {
+			entry := &ipPool.Status.IPAddresses[i]
+			if entry.IPAddress == ipStr && reflect.DeepEqual(entry.Owner.StatefulSet, owner.StatefulSet) {
+				reserved = true
+				break
+			}
+		}
+		if !reserved {
+			return fmt.Errorf("IP %v is not reserved for StatefulSet %s/%s[%d] in IPPool %s",
+				ip, owner.StatefulSet.Namespace, owner.StatefulSet.Name, owner.StatefulSet.Index, a.ipPoolName)
+		}
+
 		subnetInfo = &ipPool.Spec.SubnetInfo
 		return a.updateIPAddressState(ipPool, ip, state, owner)
 	})
@@ -474,7 +474,7 @@ func (a *IPPoolAllocator) AllocateReservedOrNext(state v1beta1.IPAddressPhase, o
 	if err != nil {
 		klog.ErrorS(err, "Failed to allocate IP address", "ip", ip, "IPPool", a.ipPoolName)
 	}
-	return ip, subnetInfo, err
+	return allocatedIP, subnetInfo, err
 }
 
 // AllocateStatefulSet pre-allocates continuous range of IPs for StatefulSet.
@@ -520,9 +520,20 @@ func (a *IPPoolAllocator) AllocateStatefulSet(namespace, name string, size int, 
 // or in case CRD failed to update its state.
 // In case of success, IP pool CRD status is updated with released IP/state/resource.
 func (a *IPPoolAllocator) Release(ip net.IP) error {
+	ipStr := ip.String()
+	// The cache may not have observed a recent allocation yet. Read from the API
+	// server when the address is absent from the cached status.
+	needsLiveRead := func(ipPool *v1beta1.IPPool) bool {
+		for i := range ipPool.Status.IPAddresses {
+			if ipPool.Status.IPAddresses[i].IPAddress == ipStr {
+				return false
+			}
+		}
+		return true
+	}
 
 	// Retry on CRD update conflict which is caused by multiple agents updating a pool at same time.
-	err := a.retryPoolStatusUpdate(func(ipPool *v1beta1.IPPool) error {
+	err := a.retryPoolStatusUpdateWithValidation(needsLiveRead, func(ipPool *v1beta1.IPPool) error {
 		allocators, err := a.initIPAllocators(ipPool)
 		if err != nil {
 			return err
@@ -587,8 +598,14 @@ func (a *IPPoolAllocator) ReleaseStatefulSet(namespace, name string) error {
 // If no IP is allocated to the Pod according to the IPPool CR status, the func just returns with no
 // change.
 func (a *IPPoolAllocator) ReleaseContainer(containerID, ifName string) error {
+	// The cache may not have observed a recent allocation yet. Read from the API
+	// server when the container interface is absent from the cached status.
+	needsLiveRead := func(ipPool *v1beta1.IPPool) bool {
+		return findPodAllocation(ipPool, containerID, ifName) == nil
+	}
+
 	// Retry on CRD update conflict which is caused by multiple agents updating a pool at same time.
-	err := a.retryPoolStatusUpdate(func(ipPool *v1beta1.IPPool) error {
+	err := a.retryPoolStatusUpdateWithValidation(needsLiveRead, func(ipPool *v1beta1.IPPool) error {
 		// Mark the released IPs as available in the IPPool status.
 		if entry := findPodAllocation(ipPool, containerID, ifName); entry != nil {
 			allocators, err := a.initIPAllocators(ipPool)

@@ -571,6 +571,16 @@ section for more details.
   configure the secondary network interfaces accordingly, and no change is
   possible after that, until the Pod is deleted. Removing the annotation is
   supported and will delete the secondary interfaces.
+* If an Agent restarts while a Pod's secondary interfaces are only partially
+  configured, the restored interfaces can make the setup appear complete. Missing
+  interfaces are not automatically retried in this case. Recreate the Pod to
+  recover its secondary networks.
+* Invalid or unsupported network attachments are skipped. Missing network
+  definitions or SR-IOV resource annotations cause configuration to be retried
+  before any interfaces are created. Runtime failures roll back interfaces
+  configured during the attempt and retry; persistent failures can cause repeated
+  interface creation and deletion. Retryable validation and configuration failures
+  are reported through Pod events.
 * Antrea does not support K8s Nodes with multi-path routes.
   > A multi-path route is a route with multiple possible next hops. When listing the
   > rules (e.g., with `ip route list`), a multi-path route may appear as multiple individual
