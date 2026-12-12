@@ -293,7 +293,6 @@ func TestPodControllerRun(t *testing.T) {
 	crdClient := fakecrd.NewSimpleClientset(pool)
 	crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
 	poolInformer := crdInformerFactory.Crd().V1beta1().IPPools()
-	poolLister := poolInformer.Lister()
 	netdefclient := netdefclientfake.NewSimpleClientset().K8sCniCncfIoV1()
 	mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 	mockOVSBridgeClient.EXPECT().GetPortList().Return(nil, nil).AnyTimes()
@@ -307,7 +306,7 @@ func TestPodControllerRun(t *testing.T) {
 		client,
 		netdefclient,
 		informerFactory.Core().V1().Pods().Informer(),
-		nil, primaryInterfaceStore, nodeConfig, poolLister)
+		nil, primaryInterfaceStore, nodeConfig, poolInformer)
 	podController.ovsBridgeClient = mockOVSBridgeClient
 	podController.interfaceConfigurator = interfaceConfigurator
 	podController.ipamAllocator = mockIPAM
@@ -1841,4 +1840,376 @@ func TestInitializeSRIOVSecondaryInterfaceStore(t *testing.T) {
 	require.Equal(t, 1, pc.interfaceStore.Len())
 	_, ok := pc.vfDeviceIDUsageMap.Load(podKeyGet(pod1.Name, pod1.Namespace))
 	require.Equal(t, true, ok)
+}
+
+func TestPodControllerRunCleansUpStaleIPsBeforeWorkers(t *testing.T) {
+	pod1, cniInfo1 := testPod(podName, containerID, podIP, netdefv1.NetworkSelectionElement{
+		Name:             networkName,
+		InterfaceRequest: interfaceName,
+	})
+	pod2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "pod-stale",
+			Namespace: testNamespace,
+		},
+		Spec: corev1.PodSpec{NodeName: testNode},
+	}
+	stalePod2Owner := &crdv1beta1.PodOwner{
+		Name:        pod2.Name,
+		Namespace:   pod2.Namespace,
+		ContainerID: "stale-container-id",
+		IFName:      interfaceName,
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Spec: crdv1beta1.IPPoolSpec{
+			IPRanges: []crdv1beta1.IPRange{{Start: "10.2.2.10", End: "10.2.2.10"}},
+			SubnetInfo: crdv1beta1.SubnetInfo{
+				Gateway:      "10.2.2.1",
+				PrefixLength: 24,
+			},
+		},
+		Status: crdv1beta1.IPPoolStatus{
+			IPAddresses: []crdv1beta1.IPAddressState{
+				{
+					IPAddress: "10.2.2.10",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner:     crdv1beta1.IPAddressOwner{Pod: stalePod2Owner},
+				},
+			},
+		},
+	}
+
+	ctrl := gomock.NewController(t)
+	client := fake.NewSimpleClientset(pod1, pod2)
+	crdClient := fakecrd.NewSimpleClientset(pool)
+	crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+	poolInformer := crdInformerFactory.Crd().V1beta1().IPPools()
+	netdefclient := netdefclientfake.NewSimpleClientset().K8sCniCncfIoV1()
+	network := testNetwork(networkName, vlanNetworkType)
+	_, err := netdefclient.NetworkAttachmentDefinitions(testNamespace).Create(context.Background(), network, metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	primaryInterfaceStore := interfacestore.NewInterfaceStore()
+	informerFactory := informers.NewSharedInformerFactory(client, resyncPeriod)
+	interfaceConfigurator := podwatchtesting.NewMockInterfaceConfigurator(ctrl)
+	mockIPAM := podwatchtesting.NewMockIPAMAllocator(ctrl)
+	nodeConfig := &config.NodeConfig{
+		Name:          testNode,
+		GatewayConfig: &config.GatewayConfig{IPv4: net.ParseIP(gatewayIP)},
+	}
+	podController, err := NewPodController(
+		client,
+		netdefclient,
+		informerFactory.Core().V1().Pods().Informer(),
+		nil,
+		primaryInterfaceStore,
+		nodeConfig,
+		poolInformer,
+	)
+	require.NoError(t, err)
+	podController.ovsBridgeClient = mockOVSBridgeClient
+	podController.interfaceConfigurator = interfaceConfigurator
+	podController.ipamAllocator = mockIPAM
+
+	// Simulate CNI ADD arriving before PodController.Run starts workers (e.g., right after Node reboot).
+	podController.processCNIUpdate(types.PodUpdate{
+		IsAdd:        true,
+		PodName:      pod1.Name,
+		PodNamespace: pod1.Namespace,
+		ContainerID:  cniInfo1.containerID,
+		NetNS:        cniInfo1.netNS,
+	})
+
+	var staleReleased atomic.Bool
+	var configured atomic.Bool
+	var allocatedAfterRelease atomic.Bool
+	pod1Owner := &crdv1beta1.PodOwner{
+		Name:        pod1.Name,
+		Namespace:   pod1.Namespace,
+		ContainerID: cniInfo1.containerID,
+		IFName:      interfaceName,
+	}
+	ipamResult := testIPAMResult("10.2.2.10/24", 0)
+	mockIPAM.EXPECT().SecondaryNetworkRelease(stalePod2Owner).DoAndReturn(func(*crdv1beta1.PodOwner) error {
+		// Delay briefly so an async cleanup would lose the race to a worker.
+		time.Sleep(50 * time.Millisecond)
+		staleReleased.Store(true)
+		return nil
+	}).Times(1)
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(pod1Owner, gomock.Any()).DoAndReturn(
+		func(*crdv1beta1.PodOwner, *cnitypes.NetworkConfig) (*ipam.IPAMResult, error) {
+			allocatedAfterRelease.Store(staleReleased.Load())
+			return ipamResult, nil
+		}).Times(1)
+	interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+		pod1.Name, pod1.Namespace, cniInfo1.containerID, cniInfo1.netNS,
+		interfaceName, defaultMTU, ipamResult, nil,
+	).Do(func(string, string, string, string, string, int, *ipam.IPAMResult, net.HardwareAddr) {
+		podController.interfaceStore.AddInterface(interfacestore.NewContainerInterface(
+			interfaceName, cniInfo1.containerID, pod1.Name, pod1.Namespace, interfaceName, cniInfo1.netNS, nil, nil, 0))
+		configured.Store(true)
+	}).Times(1)
+
+	stopCh := make(chan struct{})
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		podController.Run(stopCh)
+	}()
+
+	// Start the IPPool informer slightly after Run starts to verify Run waits for
+	// ipPoolInformer cache sync before running startup stale IP cleanup.
+	time.Sleep(20 * time.Millisecond)
+	crdInformerFactory.Start(stopCh)
+
+	require.Eventually(t, configured.Load, 2*time.Second, 10*time.Millisecond)
+	assert.True(t, staleReleased.Load(), "stale IP should be released at startup")
+	assert.True(t, allocatedAfterRelease.Load(), "stale IP cleanup must complete before workers allocate new IPs")
+
+	close(stopCh)
+	wg.Wait()
+}
+
+func TestCleanUpStaleIPAddresses(t *testing.T) {
+	podWithSecNet, activeCNIInfo := testPod("pod-active", "active-cid", podIP, netdefv1.NetworkSelectionElement{
+		Name:             networkName,
+		InterfaceRequest: interfaceName,
+	})
+	podRebuilt, rebuiltCNIInfo := testPod("pod-rebuilt", "new-cid", podIP, netdefv1.NetworkSelectionElement{
+		Name:             networkName,
+		InterfaceRequest: interfaceName,
+	})
+	podNoAnnot, noAnnotCNIInfo := testPod("pod-no-annot", "no-annot-cid", podIP)
+	podConfigured, configuredCNIInfo := testPod("pod-configured", "configured-cid", podIP, netdefv1.NetworkSelectionElement{
+		Name:             networkName,
+		InterfaceRequest: interfaceName,
+	})
+	podWithoutCNICache, _ := testPod("pod-no-cni", "old-cid-no-cni", podIP, netdefv1.NetworkSelectionElement{
+		Name:             networkName,
+		InterfaceRequest: interfaceName,
+	})
+
+	staleRebuiltOwner := &crdv1beta1.PodOwner{
+		Name: podRebuilt.Name, Namespace: podRebuilt.Namespace, ContainerID: "old-cid", IFName: interfaceName,
+	}
+	staleNoAnnotOwner := &crdv1beta1.PodOwner{
+		Name: podNoAnnot.Name, Namespace: podNoAnnot.Namespace, ContainerID: noAnnotCNIInfo.containerID, IFName: interfaceName,
+	}
+	staleNoCNICacheOwner := &crdv1beta1.PodOwner{
+		Name: podWithoutCNICache.Name, Namespace: podWithoutCNICache.Namespace, ContainerID: "old-cid-no-cni", IFName: interfaceName,
+	}
+
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Spec: crdv1beta1.IPPoolSpec{
+			IPRanges: []crdv1beta1.IPRange{{Start: "10.2.2.10", End: "10.2.2.30"}},
+			SubnetInfo: crdv1beta1.SubnetInfo{
+				Gateway:      "10.2.2.1",
+				PrefixLength: 24,
+			},
+		},
+		Status: crdv1beta1.IPPoolStatus{
+			IPAddresses: []crdv1beta1.IPAddressState{
+				// In-flight allocation for active container in cniCache: must NOT be released.
+				{
+					IPAddress: "10.2.2.10",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner: crdv1beta1.IPAddressOwner{
+						Pod: &crdv1beta1.PodOwner{
+							Name: podWithSecNet.Name, Namespace: podWithSecNet.Namespace,
+							ContainerID: activeCNIInfo.containerID, IFName: interfaceName,
+						},
+					},
+				},
+				// Old containerID for rebuilt Pod whose cniCache has new-cid: MUST be released.
+				{
+					IPAddress: "10.2.2.11",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner:     crdv1beta1.IPAddressOwner{Pod: staleRebuiltOwner},
+				},
+				// Pod whose secondary network annotation was removed: MUST be released.
+				{
+					IPAddress: "10.2.2.12",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner:     crdv1beta1.IPAddressOwner{Pod: staleNoAnnotOwner},
+				},
+				// Interface already in interfaceStore: must NOT be released.
+				{
+					IPAddress: "10.2.2.13",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner: crdv1beta1.IPAddressOwner{
+						Pod: &crdv1beta1.PodOwner{
+							Name: podConfigured.Name, Namespace: podConfigured.Namespace,
+							ContainerID: configuredCNIInfo.containerID, IFName: interfaceName,
+						},
+					},
+				},
+				// Local Pod not in cniCache (e.g., before kubelet recreates sandbox): MUST be released.
+				{
+					IPAddress: "10.2.2.14",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner:     crdv1beta1.IPAddressOwner{Pod: staleNoCNICacheOwner},
+				},
+				// Primary network allocation (empty IFName): must NOT be released.
+				{
+					IPAddress: "10.2.2.15",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner: crdv1beta1.IPAddressOwner{
+						Pod: &crdv1beta1.PodOwner{
+							Name: podWithoutCNICache.Name, Namespace: podWithoutCNICache.Namespace,
+							ContainerID: "old-cid-no-cni", IFName: "",
+						},
+					},
+				},
+				// Pod on another Node (not in local podLister): must NOT be released.
+				{
+					IPAddress: "10.2.2.16",
+					Phase:     crdv1beta1.IPAddressPhaseAllocated,
+					Owner: crdv1beta1.IPAddressOwner{
+						Pod: &crdv1beta1.PodOwner{
+							Name: "other-node-pod", Namespace: testNamespace,
+							ContainerID: "other-cid", IFName: interfaceName,
+						},
+					},
+				},
+				// Allocation with no Pod owner (e.g., StatefulSet reservation): must NOT be released.
+				{
+					IPAddress: "10.2.2.17",
+					Phase:     crdv1beta1.IPAddressPhaseReserved,
+					Owner:     crdv1beta1.IPAddressOwner{},
+				},
+			},
+		},
+	}
+
+	ctrl := gomock.NewController(t)
+	client := fake.NewSimpleClientset(podWithSecNet, podRebuilt, podNoAnnot, podConfigured, podWithoutCNICache)
+	crdClient := fakecrd.NewSimpleClientset(pool)
+	informerFactory := informers.NewSharedInformerFactory(client, resyncPeriod)
+	crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+	poolInformer := crdInformerFactory.Crd().V1beta1().IPPools()
+	mockIPAM := podwatchtesting.NewMockIPAMAllocator(ctrl)
+
+	pc, err := NewPodController(
+		client,
+		netdefclientfake.NewSimpleClientset().K8sCniCncfIoV1(),
+		informerFactory.Core().V1().Pods().Informer(),
+		nil,
+		interfacestore.NewInterfaceStore(),
+		&config.NodeConfig{Name: testNode},
+		poolInformer,
+	)
+	require.NoError(t, err)
+	pc.ipamAllocator = mockIPAM
+
+	pc.cniCache.Store(podKeyGet(podWithSecNet.Name, podWithSecNet.Namespace), activeCNIInfo)
+	pc.cniCache.Store(podKeyGet(podRebuilt.Name, podRebuilt.Namespace), rebuiltCNIInfo)
+	pc.cniCache.Store(podKeyGet(podNoAnnot.Name, podNoAnnot.Namespace), noAnnotCNIInfo)
+	pc.cniCache.Store(podKeyGet(podConfigured.Name, podConfigured.Namespace), configuredCNIInfo)
+	pc.interfaceStore.AddInterface(interfacestore.NewContainerInterface(
+		interfaceName, configuredCNIInfo.containerID, podConfigured.Name, podConfigured.Namespace,
+		interfaceName, configuredCNIInfo.netNS, nil, nil, 0))
+
+	stopCh := make(chan struct{})
+	defer close(stopCh)
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+	crdInformerFactory.Start(stopCh)
+	crdInformerFactory.WaitForCacheSync(stopCh)
+
+	mockIPAM.EXPECT().SecondaryNetworkRelease(staleRebuiltOwner).Return(nil).Times(1)
+	mockIPAM.EXPECT().SecondaryNetworkRelease(staleNoAnnotOwner).Return(nil).Times(1)
+	mockIPAM.EXPECT().SecondaryNetworkRelease(staleNoCNICacheOwner).Return(nil).Times(1)
+
+	pc.cleanUpStaleIPAddresses()
+}
+
+func TestCleanUpStaleIPAddressesForPod(t *testing.T) {
+	staleOwner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: "old-cid", IFName: interfaceName,
+	}
+	activeOwner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: interfaceName,
+	}
+	otherPodOwner := &crdv1beta1.PodOwner{
+		Name: "other-pod", Namespace: testNamespace, ContainerID: "other-cid", IFName: interfaceName,
+	}
+	primaryOwner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: "old-cid", IFName: "",
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Spec: crdv1beta1.IPPoolSpec{
+			IPRanges: []crdv1beta1.IPRange{{Start: "10.2.2.10", End: "10.2.2.20"}},
+			SubnetInfo: crdv1beta1.SubnetInfo{
+				Gateway:      "10.2.2.1",
+				PrefixLength: 24,
+			},
+		},
+		Status: crdv1beta1.IPPoolStatus{
+			IPAddresses: []crdv1beta1.IPAddressState{
+				{IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: staleOwner}},
+				{IPAddress: "10.2.2.11", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: activeOwner}},
+				{IPAddress: "10.2.2.12", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: otherPodOwner}},
+				{IPAddress: "10.2.2.13", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: primaryOwner}},
+			},
+		},
+	}
+
+	tests := []struct {
+		name       string
+		releaseErr error
+	}{
+		{
+			name: "releases stale secondary IP for Pod",
+		},
+		{
+			name:       "returns error when stale IP release fails",
+			releaseErr: errors.New("api error"),
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			client := fake.NewSimpleClientset()
+			crdClient := fakecrd.NewSimpleClientset(pool)
+			informerFactory := informers.NewSharedInformerFactory(client, resyncPeriod)
+			crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+			poolInformer := crdInformerFactory.Crd().V1beta1().IPPools()
+			mockIPAM := podwatchtesting.NewMockIPAMAllocator(ctrl)
+
+			pc, err := NewPodController(
+				client,
+				netdefclientfake.NewSimpleClientset().K8sCniCncfIoV1(),
+				informerFactory.Core().V1().Pods().Informer(),
+				nil,
+				interfacestore.NewInterfaceStore(),
+				&config.NodeConfig{Name: testNode},
+				poolInformer,
+			)
+			require.NoError(t, err)
+			pc.ipamAllocator = mockIPAM
+
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			crdInformerFactory.Start(stopCh)
+			crdInformerFactory.WaitForCacheSync(stopCh)
+
+			mockIPAM.EXPECT().SecondaryNetworkRelease(staleOwner).Return(tt.releaseErr).Times(1)
+
+			err = pc.cleanUpStaleIPAddressesForPod(testNamespace, podName, containerID)
+			if tt.releaseErr != nil {
+				require.ErrorIs(t, err, tt.releaseErr)
+			} else {
+				require.NoError(t, err)
+			}
+		})
+	}
 }
