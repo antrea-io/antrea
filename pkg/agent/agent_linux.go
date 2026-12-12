@@ -196,7 +196,9 @@ func (i *Initializer) setInterfaceMTU(iface string, mtu int) error {
 
 func (i *Initializer) setVMNodeConfig(en *v1alpha1.ExternalNode, nodeName string) error {
 	i.nodeConfig = &config.NodeConfig{
+		UID:       en.UID,
 		Name:      nodeName,
+		Namespace: en.Namespace,
 		Type:      config.ExternalNode,
 		OVSBridge: i.ovsBridge,
 	}

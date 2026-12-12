@@ -394,6 +394,7 @@ func TestInitK8sNodeLocalConfig(t *testing.T) {
 			node := &corev1.Node{
 				ObjectMeta: metav1.ObjectMeta{
 					Name: nodeName,
+					UID:  "test-node-uid",
 				},
 				Spec: corev1.NodeSpec{
 					PodCIDR: tt.podCIDR,
@@ -415,6 +416,7 @@ func TestInitK8sNodeLocalConfig(t *testing.T) {
 			ifaceStore := interfacestore.NewInterfaceStore()
 			_, podCIDR, _ := net.ParseCIDR(tt.podCIDR)
 			expectedNodeConfig := config.NodeConfig{
+				UID:                        "test-node-uid",
 				Name:                       nodeName,
 				Type:                       config.K8sNode,
 				OVSBridge:                  ovsBridge,
@@ -950,7 +952,11 @@ func TestInitVMLocalConfig(t *testing.T) {
 		Name: "fakeUplinkInterface",
 	}
 	testNode := &crdv1alpha1.ExternalNode{
-		ObjectMeta: metav1.ObjectMeta{Name: "testNode", Namespace: "external"},
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      "testNode",
+			Namespace: "external",
+			UID:       "test-external-node-uid",
+		},
 		Spec: crdv1alpha1.ExternalNodeSpec{
 			Interfaces: []crdv1alpha1.NetworkInterface{
 				{
@@ -997,6 +1003,10 @@ func TestInitVMLocalConfig(t *testing.T) {
 				assert.ErrorContains(t, err, tt.expectedErr)
 			} else {
 				require.NoError(t, err)
+				assert.Equal(t, testNode.UID, initializer.nodeConfig.UID)
+				assert.Equal(t, testNode.Name, initializer.nodeConfig.Name)
+				assert.Equal(t, testNode.Namespace, initializer.nodeConfig.Namespace)
+				assert.Equal(t, config.ExternalNode, initializer.nodeConfig.Type)
 			}
 		})
 	}

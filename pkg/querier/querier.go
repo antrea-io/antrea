@@ -83,21 +83,6 @@ func GetSelfPod() v1.ObjectReference {
 	return v1.ObjectReference{Kind: "Pod", Name: podName, Namespace: podNamespace}
 }
 
-// GetSelfNode gets current node.
-func GetSelfNode(isAgent bool, node string) v1.ObjectReference {
-	if isAgent {
-		if node == "" {
-			return v1.ObjectReference{}
-		}
-		return v1.ObjectReference{Kind: "Node", Name: node}
-	}
-	nodeName, _ := env.GetNodeName()
-	if nodeName == "" {
-		return v1.ObjectReference{}
-	}
-	return v1.ObjectReference{Kind: "Node", Name: nodeName}
-}
-
 // GetVersion gets current version.
 func GetVersion() string {
 	return version.GetFullVersion()
