@@ -28,11 +28,33 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/util/retry"
 
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 	crdv1beta1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
+	crdv1alpha1client "antrea.io/antrea/v2/pkg/client/clientset/versioned/typed/crd/v1alpha1"
 	antreae2e "antrea.io/antrea/v2/test/e2e"
 )
+
+var webhookRetryBackoff = wait.Backoff{
+	Steps:    5,
+	Duration: 2 * time.Second,
+	Factor:   1.5,
+}
+
+func isTransientWebhookError(err error) bool {
+	return errors.IsInternalError(err) && strings.Contains(err.Error(), "failed calling webhook")
+}
+
+func createAntreaNodeConfig(ctx context.Context, client crdv1alpha1client.AntreaNodeConfigInterface, cfg *crdv1alpha1.AntreaNodeConfig) (*crdv1alpha1.AntreaNodeConfig, error) {
+	var created *crdv1alpha1.AntreaNodeConfig
+	err := retry.OnError(webhookRetryBackoff, isTransientWebhookError, func() error {
+		var createErr error
+		created, createErr = client.Create(ctx, cfg.DeepCopy(), metav1.CreateOptions{})
+		return createErr
+	})
+	return created, err
+}
 
 // TestAntreaNodeConfigStatus verifies realization, generation changes, failures,
 // draining with a retained empty ANC, selector migration, and asynchronous deletion.
@@ -56,7 +78,7 @@ func TestAntreaNodeConfigStatus(t *testing.T) {
 			SecondaryNetwork: &crdv1alpha1.SecondaryNetworkConfig{OVSBridges: []crdv1alpha1.OVSBridgeConfig{{BridgeName: bridge}}},
 		},
 	}
-	cfg, err = client.Create(ctx, cfg, metav1.CreateOptions{})
+	cfg, err = createAntreaNodeConfig(ctx, client, cfg)
 	require.NoError(t, err)
 	defer func() {
 		if err := client.Delete(ctx, name, metav1.DeleteOptions{}); err != nil && !errors.IsNotFound(err) {
@@ -81,12 +103,20 @@ func TestAntreaNodeConfigStatus(t *testing.T) {
 	}
 	update := func(t *testing.T, change func(*crdv1alpha1.AntreaNodeConfig)) *crdv1alpha1.AntreaNodeConfig {
 		t.Helper()
-		current, err := client.Get(ctx, name, metav1.GetOptions{})
+		var updated *crdv1alpha1.AntreaNodeConfig
+		err := retry.OnError(webhookRetryBackoff, func(err error) bool {
+			return errors.IsConflict(err) || isTransientWebhookError(err)
+		}, func() error {
+			current, err := client.Get(ctx, name, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			change(current)
+			updated, err = client.Update(ctx, current, metav1.UpdateOptions{})
+			return err
+		})
 		require.NoError(t, err)
-		change(current)
-		current, err = client.Update(ctx, current, metav1.UpdateOptions{})
-		require.NoError(t, err)
-		return current
+		return updated
 	}
 	verifyReport := func(t *testing.T, node string, current *crdv1alpha1.AntreaNodeConfig) {
 		t.Helper()
@@ -356,13 +386,13 @@ func TestAntreaNodeConfigDisabledStatus(t *testing.T) {
 	defer antreae2e.TeardownTest(t, data)
 	ctx := context.Background()
 	client := data.CRDClient.CrdV1alpha1().AntreaNodeConfigs()
-	cfg, err := client.Create(ctx, &crdv1alpha1.AntreaNodeConfig{
+	cfg, err := createAntreaNodeConfig(ctx, client, &crdv1alpha1.AntreaNodeConfig{
 		ObjectMeta: metav1.ObjectMeta{Name: "status-disabled"},
 		Spec: crdv1alpha1.AntreaNodeConfigSpec{
 			NodeSelector:     metav1.LabelSelector{MatchLabels: map[string]string{"kubernetes.io/os": "linux"}},
 			SecondaryNetwork: &crdv1alpha1.SecondaryNetworkConfig{OVSBridges: []crdv1alpha1.OVSBridgeConfig{{BridgeName: "br-disabled"}}},
 		},
-	}, metav1.CreateOptions{})
+	})
 	require.NoError(t, err)
 	defer func() {
 		if err := client.Delete(ctx, cfg.Name, metav1.DeleteOptions{}); err != nil && !errors.IsNotFound(err) {

@@ -90,6 +90,7 @@ func isNetlinkLinkNotFoundError(err error) bool {
 	var linkNotFoundErr netlink.LinkNotFoundError
 	return errors.As(err, &linkNotFoundErr)
 }
+
 // enqueue adds the single reconciliation key to the work queue.
 func (c *Controller) enqueue() {
 	c.queue.Add(reconcileKey)

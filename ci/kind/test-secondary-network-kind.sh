@@ -228,10 +228,12 @@ function set_secondary_network_static_bridge_config {
 
   # AntreaNodeConfig is intentionally used only when the static bridge
   # configuration is empty: static agent configuration has higher precedence.
-  # Updating the Helm value rolls antrea-agent Pods, so wait for the new config
-  # to be observed before applying or removing an AntreaNodeConfig.
+  # Updating the Helm value rolls both antrea-controller (via ConfigMap
+  # checksum) and antrea-agent Pods, so wait for both rollouts before applying
+  # or removing an AntreaNodeConfig.
   helm upgrade antrea "$ANTREA_CHART" --namespace kube-system --reuse-values \
     --set-json secondaryNetwork.ovsBridges="$ovs_bridges_json"
+  kubectl rollout status --timeout=5m deployment.apps/antrea-controller -n kube-system
   kubectl rollout status --timeout=5m daemonset.apps/antrea-agent -n kube-system
 }
 
