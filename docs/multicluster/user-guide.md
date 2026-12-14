@@ -744,7 +744,7 @@ spec:
   priority: 1
   tier: securityops
   ingress:
-  - action: Deny
+  - action: Drop
     from:
     # Select all Pods in role=tenant Namespaces in the ClusterSet
     - scope: ClusterSet
@@ -775,7 +775,7 @@ spec:
       podSelector:
         matchLabels:
           app: client
-  - action: Deny
+  - action: Drop
 ```
 
 As shown in the examples above, setting `scope` to `ClusterSet` expands the
