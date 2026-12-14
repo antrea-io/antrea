@@ -921,6 +921,106 @@ func TestRenameInterface(t *testing.T) {
 	}
 }
 
+func TestRestoreHostInterfaceConfigurationRetainsConfigAcrossRenameRetry(t *testing.T) {
+	originalExecCommand := execCommand
+	originalNetInterfaceByName := netInterfaceByName
+	originalNetInterfaceAddrs := netInterfaceAddrs
+	t.Cleanup(func() {
+		execCommand = originalExecCommand
+		netInterfaceByName = originalNetInterfaceByName
+		netInterfaceAddrs = originalNetInterfaceAddrs
+		clearPendingHostInterfaceRestore("eth1")
+	})
+
+	var internalPortPresent = true
+	execCommand = func(string, ...string) *exec.Cmd {
+		internalPortPresent = false
+		return exec.Command("true")
+	}
+	netInterfaceByName = func(name string) (*net.Interface, error) {
+		if name == "eth1" && internalPortPresent {
+			return &net.Interface{Index: 10, Name: "eth1"}, nil
+		}
+		return nil, errors.New("no such interface")
+	}
+	savedIP := &net.IPNet{IP: ipv4PublicIPNet.IP, Mask: ipv4PublicIPNet.Mask}
+	netInterfaceAddrs = func(*net.Interface) ([]net.Addr, error) {
+		return []net.Addr{savedIP}, nil
+	}
+
+	savedRoute := netlink.Route{
+		LinkIndex: 10,
+		Dst:       &net.IPNet{IP: net.ParseIP("10.20.0.0"), Mask: net.CIDRMask(16, 32)},
+		Gw:        net.ParseIP("192.168.1.1"),
+	}
+	internalLink := mockLink{index: 10, name: "eth1"}
+	uplink := mockLink{index: 20, name: "eth1~"}
+	restoredLink := mockLink{index: 20, name: "eth1"}
+	var renamed bool
+	failRename := true
+	var addedAddrs []*net.IPNet
+	var addedRoutes []netlink.Route
+
+	ctrl := gomock.NewController(t)
+	defer mockUtilNetlink(ctrl, func(mockNetlink *netlinktest.MockInterfaceMockRecorder) {
+		mockNetlink.LinkByName("eth1~").DoAndReturn(func(string) (netlink.Link, error) {
+			if renamed {
+				return nil, netlink.LinkNotFoundError{}
+			}
+			return uplink, nil
+		}).AnyTimes()
+		mockNetlink.LinkByName("eth1").DoAndReturn(func(string) (netlink.Link, error) {
+			if renamed {
+				return restoredLink, nil
+			}
+			if internalPortPresent {
+				return internalLink, nil
+			}
+			return nil, netlink.LinkNotFoundError{}
+		}).AnyTimes()
+		mockNetlink.LinkByIndex(10).Return(internalLink, nil).AnyTimes()
+		mockNetlink.LinkByIndex(20).Return(restoredLink, nil).AnyTimes()
+		mockNetlink.RouteList(internalLink, netlink.FAMILY_ALL).Return([]netlink.Route{savedRoute}, nil)
+		mockNetlink.LinkSetDown(uplink).Return(nil).AnyTimes()
+		mockNetlink.LinkSetUp(uplink).Return(nil).AnyTimes()
+		mockNetlink.LinkSetName(uplink, "eth1").DoAndReturn(func(netlink.Link, string) error {
+			if failRename {
+				return errTestInvalid
+			}
+			renamed = true
+			return nil
+		}).AnyTimes()
+		mockNetlink.AddrList(restoredLink, netlink.FAMILY_ALL).Return(nil, nil).Times(1)
+		mockNetlink.AddrAdd(restoredLink, gomock.Any()).DoAndReturn(func(_ netlink.Link, addr *netlink.Addr) error {
+			addedAddrs = append(addedAddrs, addr.IPNet)
+			return nil
+		}).Times(1)
+		mockNetlink.RouteAdd(gomock.Any()).DoAndReturn(func(rt *netlink.Route) error {
+			addedRoutes = append(addedRoutes, *rt)
+			return nil
+		}).Times(1)
+	})()
+
+	// Attempt 1: OVS ports are deleted, then rename fails. Saved config must be retained.
+	err := RestoreHostInterfaceConfiguration("br-secondary", "eth1")
+	require.ErrorIs(t, err, errTestInvalid)
+	assert.False(t, internalPortPresent)
+	assert.False(t, renamed)
+
+	// Attempt 2: internal port eth1 is already gone, but retry renames eth1~ -> eth1
+	// and restores the saved IP and route.
+	failRename = false
+	require.NoError(t, RestoreHostInterfaceConfiguration("br-secondary", "eth1"))
+	assert.True(t, renamed)
+	assert.Equal(t, []*net.IPNet{savedIP}, addedAddrs)
+	expectedRoute := savedRoute
+	expectedRoute.LinkIndex = restoredLink.index
+	assert.Equal(t, []netlink.Route{expectedRoute}, addedRoutes)
+	ips, routes := loadPendingHostInterfaceRestore("eth1")
+	assert.Empty(t, ips)
+	assert.Empty(t, routes)
+}
+
 func TestRemoveLinkIPs(t *testing.T) {
 	testLink := mockLink{name: "test"}
 	testAddrList := []netlink.Addr{{IPNet: &ipv4PublicIPNet}}

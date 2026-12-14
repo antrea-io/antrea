@@ -18,10 +18,10 @@
 package secondarynetwork
 
 import (
-	"errors"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 
 	"antrea.io/antrea/v2/pkg/agent/antreanodeconfig"
@@ -77,27 +77,28 @@ func TestEffectiveSecondaryOVSBridge(t *testing.T) {
 		snapshot   *antreanodeconfig.Snapshot
 		staticCfg  *agentconfig.SecondaryNetworkConfig
 		wantBridge *agenttypes.OVSBridgeConfig
+		wantError  string
 	}{
 		{
 			name:      "empty static config and no ANC in snapshot",
-			snapshot:  antreanodeconfig.NewSnapshot(nil, nil),
+			snapshot:  antreanodeconfig.NewSnapshot(nil, true),
 			staticCfg: emptyCfg,
 		},
 		{
 			name:       "no ANC in snapshot falls back to static config",
-			snapshot:   antreanodeconfig.NewSnapshot(nil, nil),
+			snapshot:   antreanodeconfig.NewSnapshot(nil, true),
 			staticCfg:  staticCfg,
 			wantBridge: wantStaticBridge,
 		},
 		{
 			name:       "matching ANC ignored when static config is present",
-			snapshot:   antreanodeconfig.NewSnapshot(ancMatchingWithBridge, nil),
+			snapshot:   antreanodeconfig.NewSnapshot(ancMatchingWithBridge, true),
 			staticCfg:  staticCfg,
 			wantBridge: wantStaticBridge, // Static config now takes precedence
 		},
 		{
 			name:      "matching ANC is used when static config is empty",
-			snapshot:  antreanodeconfig.NewSnapshot(ancMatchingWithBridge, nil),
+			snapshot:  antreanodeconfig.NewSnapshot(ancMatchingWithBridge, true),
 			staticCfg: emptyCfg,
 			wantBridge: &agenttypes.OVSBridgeConfig{
 				BridgeName: "br-anc",
@@ -107,26 +108,32 @@ func TestEffectiveSecondaryOVSBridge(t *testing.T) {
 			},
 		},
 		{
-			name:       "list error falls back to static config",
-			snapshot:   antreanodeconfig.NewSnapshot(nil, errors.New("informer list failed")),
+			name:       "unready snapshot falls back to static config",
+			snapshot:   antreanodeconfig.NewSnapshot(nil, false),
 			staticCfg:  staticCfg,
 			wantBridge: wantStaticBridge,
 		},
 		{
 			name:      "ANC without SecondaryNetwork is ignored",
-			snapshot:  antreanodeconfig.NewSnapshot(ancNoSecondaryNetwork, nil),
+			snapshot:  antreanodeconfig.NewSnapshot(ancNoSecondaryNetwork, true),
 			staticCfg: emptyCfg,
 		},
 		{
-			name:      "ANC bridge conflicting with primary OVS bridge is ignored",
-			snapshot:  antreanodeconfig.NewSnapshot(ancConflictingBridge, nil),
+			name:      "ANC bridge conflicting with primary OVS bridge is rejected",
+			wantError: "conflicts with primary OVS bridge",
+			snapshot:  antreanodeconfig.NewSnapshot(ancConflictingBridge, true),
 			staticCfg: emptyCfg,
 		},
 	}
 
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
-			got := effectiveSecondaryOVSBridgeFromSnapshot(tc.snapshot, tc.staticCfg, "br-int")
+			got, err := effectiveSecondaryOVSBridgeFromSnapshot(tc.snapshot, tc.staticCfg, "br-int")
+			if tc.wantError != "" {
+				require.ErrorContains(t, err, tc.wantError)
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tc.wantBridge, got)
 		})
 	}
@@ -223,7 +230,12 @@ func TestConvertCRDSecondaryNetwork(t *testing.T) {
 					SecondaryNetwork: tc.in,
 				},
 			}
-			got := convertCRDSecondaryNetwork(cfg.Spec.SecondaryNetwork, cfg.ObjectMeta.Name)
+			got, err := convertCRDSecondaryNetwork(cfg.Spec.SecondaryNetwork, cfg.ObjectMeta.Name)
+			if len(tc.in.OVSBridges) > 0 && tc.in.OVSBridges[0].BridgeName == "" {
+				require.ErrorContains(t, err, "spec.secondaryNetwork.ovsBridges[0].bridgeName is empty")
+			} else {
+				require.NoError(t, err)
+			}
 			assert.Equal(t, tc.want, got)
 		})
 	}
