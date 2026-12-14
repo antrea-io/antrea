@@ -24,5 +24,8 @@ import (
 )
 
 type PacketCapturer interface {
+	// Capture starts capturing packets on device and returns the channel on which they are
+	// delivered. It only returns once the capture is ready, i.e., once any matching packet
+	// sent afterwards will be captured.
 	Capture(ctx context.Context, device string, snapLen int, srcIP, dstIP net.IP, packet *crdv1alpha1.Packet, direction crdv1alpha1.CaptureDirection) (chan gopacket.Packet, error)
 }

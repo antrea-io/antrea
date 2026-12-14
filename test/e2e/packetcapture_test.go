@@ -298,9 +298,10 @@ func testPacketCaptureBasic(t *testing.T, data *TestData, sftpServerIP string, p
 			expectedStatus: crdv1alpha1.PacketCaptureStatus{
 				Conditions: []crdv1alpha1.PacketCaptureCondition{
 					{
-						Type:   crdv1alpha1.PacketCaptureStarted,
-						Status: metav1.ConditionStatus(v1.ConditionTrue),
-						Reason: "Started",
+						Type:    crdv1alpha1.PacketCaptureStarted,
+						Status:  metav1.ConditionStatus(v1.ConditionFalse),
+						Reason:  "NotStarted",
+						Message: fmt.Sprintf("failed to get Pod %s/%s: pods \"%s\" not found", data.testNamespace, nonExistingPodName, nonExistingPodName),
 					},
 					{
 						Type:    crdv1alpha1.PacketCaptureComplete,
@@ -1046,26 +1047,32 @@ func runPacketCaptureTest(t *testing.T, data *TestData, tc pcTestCase) {
 		}
 	}()
 
-	// wait for CR running.
-	_, err := data.waitForPacketCapture(t, tc.pc.Name, 0, isPacketCaptureRunning)
-	require.NoError(t, err, "Waiting PacketCapture to Running failed")
-
 	var srcPodIPs, dstPodIPs *PodIPs
 
 	if tc.invalidDestination {
-		return
+		// The capture fails before starting, and no traffic can be sent to an invalid
+		// destination: only the status is checked.
+		_, err := data.waitForPacketCapture(t, tc.pc.Name, 0, isPacketCaptureComplete)
+		require.NoError(t, err, "Waiting PacketCapture to Complete failed")
+	} else {
+		// Also stop waiting if the capture is Complete: it may have failed before starting
+		// (with Started=False), or ended before any test traffic was sent (with
+		// Started=True). Either way, it is pointless to send traffic.
+		pc, err := data.waitForPacketCapture(t, tc.pc.Name, 0, isPacketCaptureStartedOrComplete)
+		require.NoError(t, err, "Waiting PacketCapture to Start failed")
+		require.False(t, isPacketCaptureComplete(pc), "PacketCapture completed (or failed) before traffic was generated, status: %+v", pc.Status)
+
+		// Load the source and destination IPs from the Pod or IP specified in the CR
+		srcPodIPs = resolveEndpointToPodIPs(t, data, tc.pc.Spec.Source.Pod, tc.pc.Spec.Source.IP)
+		dstPodIPs = resolveEndpointToPodIPs(t, data, tc.pc.Spec.Destination.Pod, tc.pc.Spec.Destination.IP)
+
+		// For single-endpoint captures, it determines the source Pod and destination Pod
+		// for traffic generation by falling back to default Pods to ensure that
+		// traffic can be sent to validate the capture.
+		srcPod := determineSrcPod(tc)
+		dstPodIPs = determineDstPodIPs(t, data, tc, dstPodIPs)
+		generateTraffic(t, data, tc, srcPod, dstPodIPs)
 	}
-
-	// Load the source and destination IPs from the Pod or IP specified in the CR
-	srcPodIPs = resolveEndpointToPodIPs(t, data, tc.pc.Spec.Source.Pod, tc.pc.Spec.Source.IP)
-	dstPodIPs = resolveEndpointToPodIPs(t, data, tc.pc.Spec.Destination.Pod, tc.pc.Spec.Destination.IP)
-
-	// For single-endpoint captures, it determines the source Pod and destination Pod
-	// for traffic generation by falling back to default Pods to ensure that
-	// traffic can be sent to validate the capture.
-	srcPod := determineSrcPod(tc)
-	dstPodIPs = determineDstPodIPs(t, data, tc, dstPodIPs)
-	generateTraffic(t, data, tc, srcPod, dstPodIPs)
 
 	const defaultTimeoutSeconds = 15
 	timeoutSeconds := tc.timeoutSeconds
@@ -1163,14 +1170,13 @@ func isPacketCaptureComplete(pc *crdv1alpha1.PacketCapture) bool {
 
 }
 
-func isPacketCaptureRunning(pc *crdv1alpha1.PacketCapture) bool {
+func isPacketCaptureStartedOrComplete(pc *crdv1alpha1.PacketCapture) bool {
 	for _, cond := range pc.Status.Conditions {
-		if cond.Type == crdv1alpha1.PacketCaptureStarted && cond.Status == metav1.ConditionTrue {
+		if (cond.Type == crdv1alpha1.PacketCaptureStarted || cond.Type == crdv1alpha1.PacketCaptureComplete) && cond.Status == metav1.ConditionTrue {
 			return true
 		}
 	}
 	return false
-
 }
 
 // verifyPacketFile will read the packets file and check if packet count and packet data match with CR.

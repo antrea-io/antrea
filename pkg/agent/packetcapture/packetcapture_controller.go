@@ -84,7 +84,10 @@ const (
 type packetCapturePhase string
 
 const (
-	packetCapturePhasePending  packetCapturePhase = "Pending"
+	packetCapturePhasePending packetCapturePhase = "Pending"
+	// packetCapturePhaseStarting means the capture goroutine has been started, but the
+	// capture socket and its BPF filter are not ready yet. It is reported as Pending.
+	packetCapturePhaseStarting packetCapturePhase = "Starting"
 	packetCapturePhaseStarted  packetCapturePhase = "Started"
 	packetCapturePhaseComplete packetCapturePhase = "Complete"
 )
@@ -103,6 +106,9 @@ type packetCaptureState struct {
 	targetCapturedPacketsNum int32
 	// phase is the phase of the PacketCapture.
 	phase packetCapturePhase
+	// captureStarted records whether the capture became ready, i.e., packets could be
+	// captured. It stays true once the phase moves to Complete.
+	captureStarted bool
 	// filePath is the final path shown in PacketCapture's status.
 	filePath string
 	// captureErr is the error observed during the capturing phase.
@@ -300,7 +306,12 @@ func (c *Controller) syncPacketCapture(pcName string) error {
 		timeout := time.Duration(*pc.Spec.Timeout) * time.Second
 		ctx, cancel := context.WithTimeout(context.Background(), timeout)
 		state.cancel = cancel
-		state.phase = packetCapturePhaseStarted
+		// The phase will be set to Started by the capture goroutine once packets can be
+		// captured, so that the Started condition is not reported too early.
+		state.phase = packetCapturePhaseStarting
+		// Clear any error from a previous attempt (e.g., too many running captures), as it
+		// would otherwise be reported while the capture is starting.
+		state.captureErr = nil
 		// Start the capture goroutine in a separate goroutine. The goroutine will decrease numRunningCaptures on exit.
 		c.numRunningCaptures += 1
 		go c.startCapture(ctx, pc, state, device)
@@ -507,6 +518,15 @@ func (c *Controller) performCapture(
 	if err != nil {
 		return false, err
 	}
+	// Capture only returns once the capture is ready: report the Started condition, as any
+	// matching packet sent from now on will be captured.
+	func() {
+		c.mutex.Lock()
+		defer c.mutex.Unlock()
+		captureState.phase = packetCapturePhaseStarted
+		captureState.captureStarted = true
+	}()
+	c.enqueuePacketCapture(pc)
 	// Track whether any packet is captured.
 	capturedAny := false
 	for {
@@ -662,7 +682,7 @@ func (c *Controller) updateStatus(ctx context.Context, pc *crdv1alpha1.PacketCap
 
 	var conditionStarted, conditionComplete, conditionUploaded crdv1alpha1.PacketCaptureCondition
 	switch state.phase {
-	case packetCapturePhasePending:
+	case packetCapturePhasePending, packetCapturePhaseStarting:
 		if state.captureErr != nil {
 			conditionStarted = crdv1alpha1.PacketCaptureCondition{
 				Type:               crdv1alpha1.PacketCaptureStarted,
@@ -695,12 +715,6 @@ func (c *Controller) updateStatus(ctx context.Context, pc *crdv1alpha1.PacketCap
 		}
 		conditions = append(conditions, conditionStarted, conditionComplete)
 	case packetCapturePhaseComplete:
-		conditionStarted = crdv1alpha1.PacketCaptureCondition{
-			Type:               crdv1alpha1.PacketCaptureStarted,
-			Status:             metav1.ConditionStatus(v1.ConditionTrue),
-			LastTransitionTime: t,
-			Reason:             "Started",
-		}
 		reason := "Succeed"
 		message := ""
 		if state.captureErr != nil {
@@ -710,6 +724,23 @@ func (c *Controller) updateStatus(ctx context.Context, pc *crdv1alpha1.PacketCap
 				reason = "Failed"
 			}
 			message = state.captureErr.Error()
+		}
+		if state.captureStarted {
+			conditionStarted = crdv1alpha1.PacketCaptureCondition{
+				Type:               crdv1alpha1.PacketCaptureStarted,
+				Status:             metav1.ConditionStatus(v1.ConditionTrue),
+				LastTransitionTime: t,
+				Reason:             "Started",
+			}
+		} else {
+			// The capture failed before it was ready, so no packet was ever captured.
+			conditionStarted = crdv1alpha1.PacketCaptureCondition{
+				Type:               crdv1alpha1.PacketCaptureStarted,
+				Status:             metav1.ConditionStatus(v1.ConditionFalse),
+				LastTransitionTime: t,
+				Reason:             "NotStarted",
+				Message:            message,
+			}
 		}
 		conditionComplete = crdv1alpha1.PacketCaptureCondition{
 			Type:               crdv1alpha1.PacketCaptureComplete,
