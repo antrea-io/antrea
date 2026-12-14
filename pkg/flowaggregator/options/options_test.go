@@ -15,6 +15,7 @@
 package options
 
 import (
+	"fmt"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -22,6 +23,58 @@ import (
 
 	flowaggregatorconfig "antrea.io/antrea/v2/pkg/config/flowaggregator"
 )
+
+func TestLoadConfigFlowCollectorTLS(t *testing.T) {
+	tests := []struct {
+		name       string
+		address    string
+		tlsEnabled bool
+		wantProto  string
+		wantErr    string
+	}{
+		{
+			name:       "UDP with TLS is rejected",
+			address:    "collector.example.com:4739:udp",
+			tlsEnabled: true,
+			wantErr:    `flowCollector.tls.enable requires TCP transport, got "udp"`,
+		},
+		{
+			name:      "UDP without TLS is accepted",
+			address:   "collector.example.com:4739:udp",
+			wantProto: "udp",
+		},
+		{
+			name:       "explicit TCP with TLS is accepted",
+			address:    "collector.example.com:4739:tcp",
+			tlsEnabled: true,
+			wantProto:  "tcp",
+		},
+		{
+			name:       "default TCP with TLS is accepted",
+			address:    "collector.example.com:4739",
+			tlsEnabled: true,
+			wantProto:  "tcp",
+		},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			config := fmt.Sprintf(`
+flowCollector:
+  enable: true
+  address: %q
+  tls:
+    enable: %t
+`, tc.address, tc.tlsEnabled)
+			opt, err := LoadConfig([]byte(config))
+			if tc.wantErr != "" {
+				assert.ErrorContains(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantProto, opt.ExternalFlowCollectorProto)
+		})
+	}
+}
 
 // TestLoadConfigFlowStreamService covers the stream concurrency limits, which are the two
 // flowStreamService settings an operator can get wrong in a way the server cannot report at runtime:

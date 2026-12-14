@@ -146,6 +146,7 @@ data:
       maxIPFIXMsgSize: 0
 
       # TLS / mTLS configuration when exporting to the flowCollector.
+      # This is only available when using TCP as the protocol.
       tls:
         # Enable TLS.
         enable: false
@@ -594,7 +595,7 @@ spec:
       annotations:
         # Automatically restart Pod if the ConfigMap changes
         # See https://helm.sh/docs/howto/charts_tips_and_tricks/#automatically-roll-deployments
-        checksum/config: cb68a1f66d111eb05fa38a58fb7d8a796045b9e5415caa0efdb2a18f1282d08a
+        checksum/config: 46c8e0fa6e14f0117a3cab8d55006983081df8bbe18d15d2fbbe3762c9bdced8
       labels:
         app: flow-aggregator
     spec:

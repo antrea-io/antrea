@@ -574,6 +574,9 @@ func (e *IPFIXExporter) initExportingProcess() error {
 }
 
 func (e *IPFIXExporter) initExportingProcessImpl() error {
+	if e.tls.enable && e.externalFlowCollectorProto != "tcp" {
+		return fmt.Errorf("flowCollector.tls.enable requires TCP transport, got %q", e.externalFlowCollectorProto)
+	}
 	// We reload the certificate data every time, in case the files have been updated.
 	tlsClientConfig, err := e.prepareExportingProcessTLSClientConfig()
 	if err != nil {
@@ -601,7 +604,6 @@ func (e *IPFIXExporter) initExportingProcessImpl() error {
 			CollectorProtocol:   e.externalFlowCollectorProto,
 			ObservationDomainID: e.observationDomainID,
 			TempRefTimeout:      uint32(e.templateRefreshTimeout.Seconds()),
-			TLSClientConfig:     tlsClientConfig,
 			SendJSONRecord:      e.sendJSONRecord,
 		}
 		if inPod() {

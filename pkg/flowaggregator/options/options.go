@@ -137,6 +137,9 @@ func LoadConfig(configBytes []byte) (*Options, error) {
 			}
 		}
 		if opt.Config.FlowCollector.TLS.Enable {
+			if proto != "tcp" {
+				return nil, fmt.Errorf("flowCollector.tls.enable requires TCP transport, got %q", proto)
+			}
 			if _, err := TLSVersion(opt.Config.FlowCollector.TLS.MinVersion); err != nil {
 				return nil, err
 			}

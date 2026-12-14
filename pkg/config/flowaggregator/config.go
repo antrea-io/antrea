@@ -130,6 +130,7 @@ type FlowCollectorConfig struct {
 	// Min valid value is 512 and max valid value is 65535.
 	MaxIPFIXMsgSize int32 `yaml:"maxIPFIXMsgSize,omitempty"`
 	// TLS / mTLS configuration when exporting to the flowCollector.
+	// This is only available when using TCP as the protocol.
 	TLS FlowCollectorTLSConfig `yaml:"tls,omitempty"`
 	// Include the names of K8s objects (Pods, Nodes, ...) as information elements in exported records.
 	// Defaults to true.
