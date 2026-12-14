@@ -1267,6 +1267,8 @@ COMMIT
 				mockIPTables.AppendRule(iptables.ProtocolDual, iptables.FilterTable, iptables.InputChain, []string{"-j", antreaInputChain, "-m", "comment", "--comment", "Antrea: jump to Antrea input rules"})
 				mockIPTables.EnsureChain(iptables.ProtocolDual, iptables.FilterTable, antreaOutputChain)
 				mockIPTables.AppendRule(iptables.ProtocolDual, iptables.FilterTable, iptables.OutputChain, []string{"-j", antreaOutputChain, "-m", "comment", "--comment", "Antrea: jump to Antrea output rules"})
+				mockIPTables.ChainExists(iptables.ProtocolIPv4, iptables.NATTable, awsConnmarkChain).Return(true, nil)
+				mockIPTables.ListRules(iptables.ProtocolIPv4, iptables.NATTable, awsConnmarkChain).Return(map[iptables.Protocol][]string{iptables.ProtocolIPv4: awsConnmarkChainRules}, nil)
 				mockIPTables.Restore(`*raw
 :ANTREA-PREROUTING - [0:0]
 :ANTREA-OUTPUT - [0:0]
@@ -1452,11 +1454,13 @@ COMMIT
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
 			mockIPTables := iptablestest.NewMockInterface(ctrl)
+			fakeAWSCNISNATMarkChain(t, "", false, nil)
 			c := &Client{iptables: mockIPTables,
 				networkConfig:            tt.networkConfig,
 				nodeConfig:               tt.nodeConfig,
 				proxyAll:                 tt.proxyAll,
 				isCloudEKS:               tt.isCloudEKS,
+				eksNFTables:              knftables.NewFake(knftables.IPv4Family, eksNFTablesTable),
 				multicastEnabled:         tt.multicastEnabled,
 				connectUplinkToBridge:    tt.connectUplinkToBridge,
 				nodeNetworkPolicyEnabled: tt.nodeNetworkPolicyEnabled,
