@@ -32,11 +32,13 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/fields"
+	"k8s.io/apimachinery/pkg/runtime"
 	k8suuid "k8s.io/apimachinery/pkg/util/uuid"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes/fake"
+	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/cache"
 
 	cniservertest "antrea.io/antrea/v2/pkg/agent/cniserver/testing"
@@ -1116,6 +1118,81 @@ func TestSecondaryNetworkAdd(t *testing.T) {
 				assert.NoError(t, err)
 			} else {
 				assert.ErrorContains(t, err, tt.expectedRes.Error())
+			}
+		})
+	}
+}
+
+func TestSecondaryNetworkReleaseWithStaleInformer(t *testing.T) {
+	for _, tc := range []struct {
+		name           string
+		pools          []string
+		otherInterface bool
+	}{
+		{name: "empty owner index", pools: []string{testApple}},
+		{name: "target interface missing", pools: []string{testApple}, otherInterface: true},
+		{name: "multiple pools", pools: []string{testApple, testOrange}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			client := fakepoolclient.NewIPPoolClient()
+			createIPPools(client)
+			poolInformer := crdinformers.NewSharedInformerFactory(client, 0).Crd().V1beta1().IPPools()
+			indexer := poolInformer.Informer().GetIndexer()
+			require.NoError(t, indexer.AddIndexers(cache.Indexers{podIndex: podIndexFunc}))
+			owner := &crdv1b1.PodOwner{
+				Name: "test-pod", Namespace: "test-ns", ContainerID: "container-id", IFName: "eth1",
+			}
+			for _, name := range tc.pools {
+				pool, err := client.CrdV1beta1().IPPools().Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				if tc.otherInterface {
+					otherOwner := *owner
+					otherOwner.IFName = "eth0"
+					pool.Status.IPAddresses = []crdv1b1.IPAddressState{{
+						IPAddress: "10.2.2.100", Phase: crdv1b1.IPAddressPhaseAllocated,
+						Owner: crdv1b1.IPAddressOwner{Pod: &otherOwner},
+					}}
+					pool, err = client.CrdV1beta1().IPPools().UpdateStatus(ctx, pool, metav1.UpdateOptions{})
+					require.NoError(t, err)
+				}
+				require.NoError(t, indexer.Add(pool))
+			}
+			d := &AntreaIPAM{controller: &AntreaIPAMController{
+				crdClient: client, ipPoolInformer: poolInformer, ipPoolLister: poolInformer.Lister(),
+			}}
+			_, err := d.SecondaryNetworkAllocate(owner, &argtypes.NetworkConfig{
+				IPAM: &argtypes.IPAMConfig{IPPools: tc.pools},
+			})
+			require.NoError(t, err)
+			// Do not run the informer: ownership discovery cannot see the new allocation.
+			allocators, err := d.controller.getPoolAllocatorsByOwner(owner)
+			require.NoError(t, err)
+			require.Empty(t, allocators)
+
+			// A failed release must retain the known pools so that it can be retried.
+			failRelease := true
+			client.PrependReactor("update", "ippools", func(action k8stesting.Action) (bool, runtime.Object, error) {
+				pool := action.(k8stesting.UpdateAction).GetObject().(*crdv1b1.IPPool)
+				if failRelease && pool.Name == tc.pools[len(tc.pools)-1] {
+					return true, nil, fmt.Errorf("release failed")
+				}
+				return false, nil, nil
+			})
+			require.ErrorContains(t, d.SecondaryNetworkRelease(owner), "release failed")
+			_, retained := d.secondaryAllocators.Load(*owner)
+			require.True(t, retained)
+			failRelease = false
+			require.NoError(t, d.SecondaryNetworkRelease(owner))
+			_, retained = d.secondaryAllocators.Load(*owner)
+			assert.False(t, retained)
+			for _, name := range tc.pools {
+				pool, err := client.CrdV1beta1().IPPools().Get(ctx, name, metav1.GetOptions{})
+				require.NoError(t, err)
+				cachedPool, err := poolInformer.Lister().Get(name)
+				require.NoError(t, err)
+				assert.Equal(t, cachedPool.Status.IPAddresses, pool.Status.IPAddresses,
+					"release must remove only the new allocation and preserve other interfaces")
 			}
 		})
 	}

@@ -17,7 +17,9 @@ package podwatch
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
+	"math/rand/v2"
 	"net"
 	"strings"
 	"sync"
@@ -28,13 +30,17 @@ import (
 	netdefclient "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/client/clientset/versioned/typed/k8s.cni.cncf.io/v1"
 	netdefutils "github.com/k8snetworkplumbingwg/network-attachment-definition-client/pkg/utils"
 	corev1 "k8s.io/api/core/v1"
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	k8stypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	clientset "k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/kubernetes/scheme"
 	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
+	"k8s.io/client-go/tools/events"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
 	"k8s.io/klog/v2"
@@ -45,6 +51,7 @@ import (
 	"antrea.io/antrea/v2/pkg/agent/config"
 	"antrea.io/antrea/v2/pkg/agent/interfacestore"
 	"antrea.io/antrea/v2/pkg/agent/types"
+	agentutil "antrea.io/antrea/v2/pkg/agent/util"
 	crdv1b1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
 	crdlisters "antrea.io/antrea/v2/pkg/client/listers/crd/v1beta1"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
@@ -58,6 +65,9 @@ const (
 	numWorkers     = 4
 	// Set resyncPeriod to 0 to disable resyncing.
 	resyncPeriod = 0 * time.Minute
+	// cleanupInterval is the period between two stale IPAM allocation cleanup
+	// passes.
+	cleanupInterval = 5 * time.Minute
 )
 
 const (
@@ -87,6 +97,20 @@ type podCNIInfo struct {
 	netNS       string
 }
 
+type secondaryNetworkRollbackState struct {
+	podUID      k8stypes.UID
+	containerID string
+}
+
+// staleAllocationKey identifies an IPPool address entry that was found stale in
+// a cleanup pass.
+type staleAllocationKey struct {
+	poolName    string
+	ip          string
+	containerID string
+	ifName      string
+}
+
 type PodController struct {
 	kubeClient          clientset.Interface
 	netAttachDefClient  netdefclient.K8sCniCncfIoV1Interface
@@ -109,7 +133,26 @@ type PodController struct {
 	// Map from "namespace/pod" to podCNIInfo.
 	cniCache           sync.Map
 	vfDeviceIDUsageMap sync.Map
-	nodeConfig         *config.NodeConfig
+	// Map from "namespace/pod" to secondaryNetworkRollbackState. Only failed
+	// rollbacks are retained; status annotations are not configuration state.
+	// Known limitation: this state is in-memory only. If the agent restarts
+	// while a Pod is partially configured (e.g. a crash between two interfaces,
+	// or after a failed rollback), the restored interfaces make the Pod look
+	// configured and the missing networks are never retried until the Pod is
+	// recreated.
+	pendingRollbacks sync.Map
+	// staleIPAllocations records the IPPool allocations that looked stale in the
+	// previous cleanup pass. Only written and read by the cleanup goroutine.
+	staleIPAllocations map[staleAllocationKey]struct{}
+	// secondaryNetworkMutex coordinates stale IP cleanup with interface configuration.
+	// Configurations hold a read lock so that different Pods can proceed concurrently.
+	secondaryNetworkMutex sync.RWMutex
+	// cleanupInitialDelay delays the first cleanup pass so that all agents do
+	// not hit the API server at the same time after a rollout.
+	cleanupInitialDelay time.Duration
+	eventBroadcaster    events.EventBroadcaster
+	recorder            events.EventRecorder
+	nodeConfig          *config.NodeConfig
 }
 
 func NewPodController(
@@ -127,6 +170,7 @@ func NewPodController(
 		return nil, fmt.Errorf("failed to create SecondaryInterfaceConfigurator: %v", err)
 	}
 	podLister := corelisters.NewPodLister(podInformer.GetIndexer())
+	eventBroadcaster := events.NewBroadcaster(&events.EventSinkImpl{Interface: kubeClient.EventsV1()})
 	pc := PodController{
 		kubeClient:         kubeClient,
 		netAttachDefClient: netAttachDefClient,
@@ -144,7 +188,11 @@ func NewPodController(
 		primaryInterfaceStore: primaryInterfaceStore,
 		interfaceConfigurator: interfaceConfigurator,
 		ipamAllocator:         ipam.GetSecondaryNetworkAllocator(),
-		nodeConfig:            nodeConfig,
+		// #nosec G404: randomness only staggers cleanup requests to the API server; it is not used for security.
+		cleanupInitialDelay: time.Duration(rand.Float64() * float64(cleanupInterval)),
+		eventBroadcaster:    eventBroadcaster,
+		recorder:            eventBroadcaster.NewRecorder(scheme.Scheme, controllerName),
+		nodeConfig:          nodeConfig,
 	}
 	podInformer.AddEventHandlerWithResyncPeriod(
 		cache.ResourceEventHandlerFuncs{
@@ -220,6 +268,18 @@ func (pc *PodController) handleAddUpdatePod(pod *corev1.Pod, podCNIInfo *podCNII
 		return nil
 	}
 
+	podKey := podKeyGet(pod.Name, pod.Namespace)
+	if state, pending := pc.pendingRollbacks.Load(podKey); pending {
+		if state == (secondaryNetworkRollbackState{podUID: pod.UID, containerID: podCNIInfo.containerID}) {
+			if err := pc.removeInterfaces(storedSecondaryInterfaces); err != nil {
+				return fmt.Errorf("failed to finish secondary interface rollback for Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+			}
+			storedSecondaryInterfaces = nil
+		}
+		// A new Pod or sandbox must not inherit a previous rollback request.
+		pc.pendingRollbacks.Delete(podKey)
+	}
+
 	var networkList []*netdefv1.NetworkSelectionElement
 	secondaryNetwork, ok := checkForPodSecondaryNetworkAttachment(pod)
 	if !ok {
@@ -238,12 +298,14 @@ func (pc *PodController) handleAddUpdatePod(pod *corev1.Pod, podCNIInfo *podCNII
 
 	if len(storedSecondaryInterfaces) > 0 {
 		if len(networkList) > 0 {
-			// We do not support secondary network update at the moment. Return as long as one
-			// secondary interface has been created for the Pod.
+			// Annotation entries may be ignored during configuration, and secondary network
+			// updates are not supported. A difference in interface counts does not prove
+			// incomplete setup, so only an explicit pending rollback permits rebuilding.
 			klog.V(1).InfoS("Secondary network already configured on this Pod. Changes to secondary network configuration are not supported, skipping update",
 				"Pod", klog.KObj(pod))
 			return nil
 		}
+		// Removing the network attachment annotation explicitly requests interface cleanup.
 		if err := pc.removeInterfaces(storedSecondaryInterfaces); err != nil {
 			return err
 		}
@@ -409,6 +471,7 @@ func (pc *PodController) syncPod(key string) error {
 	}
 
 	if !podExists {
+		pc.pendingRollbacks.Delete(key)
 		pc.deleteVFDeviceIDListPerPod(podName, podNamespace)
 		return nil
 	}
@@ -444,6 +507,9 @@ func (pc *PodController) configureSecondaryInterface(
 	networkConfig *SecondaryNetworkConfig,
 	mac net.HardwareAddr,
 ) (*current.Result, error) {
+	pc.secondaryNetworkMutex.RLock()
+	defer pc.secondaryNetworkMutex.RUnlock()
+
 	var ipamResult *ipam.IPAMResult
 	var ifConfigErr error
 	if networkConfig.IPAM != nil {
@@ -501,8 +567,25 @@ func (pc *PodController) configureSecondaryInterface(
 	return &ipamResult.Result, ifConfigErr
 }
 
-func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkList []*netdefv1.NetworkSelectionElement, podCNIInfo *podCNIInfo) ([]netdefv1.NetworkStatus, error) {
+// validatedSecondaryNetwork holds the validated configuration of one requested
+// secondary network, ready for interface configuration.
+type validatedSecondaryNetwork struct {
+	network       *netdefv1.NetworkSelectionElement
+	networkConfig *SecondaryNetworkConfig
+	resourceName  string
+	mac           net.HardwareAddr
+}
+
+// validatePodSecondaryNetworks resolves and validates all requested networks
+// without allocating any resource. Networks with deterministic configuration
+// errors (invalid CNI config, unsupported network type, duplicate MAC, ...)
+// are skipped and never retried. A retryable error (a missing or incomplete
+// NetworkAttachmentDefinition which may be created or fixed later) fails the
+// whole validation, so that no interface is configured until all networks which
+// are not skipped have passed validation.
+func (pc *PodController) validatePodSecondaryNetworks(pod *corev1.Pod, networkList []*netdefv1.NetworkSelectionElement) ([]*validatedSecondaryNetwork, error) {
 	usedIFNames := sets.New[string]()
+	validatedIFNames := sets.New[string]()
 	usedIFMAC := sets.New[string]()
 	for _, network := range networkList {
 		if network.InterfaceRequest != "" {
@@ -511,14 +594,14 @@ func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkLi
 	}
 
 	var savedErr error
-	interfacesConfigured := 0
-	var netStatus []netdefv1.NetworkStatus
-
+	validated := make([]*validatedSecondaryNetwork, 0, len(networkList))
 	for _, network := range networkList {
 		klog.V(2).InfoS("Secondary Network attached to Pod", "network", network, "Pod", klog.KObj(pod))
 		netAttachDef, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(network.Namespace).Get(context.TODO(), network.Name, metav1.GetOptions{})
 		if err != nil {
 			klog.ErrorS(err, "Failed to get NetworkAttachmentDefinition", "network", network, "Pod", klog.KObj(pod))
+			// Retry as the NetworkAttachmentDefinition may not have been created yet.
+			// Note that NetworkAttachmentDefinition events do not requeue the Pod.
 			savedErr = err
 			continue
 		}
@@ -546,7 +629,7 @@ func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkLi
 		var resourceName string
 		if networkConfig.NetworkType == sriovNetworkType {
 			v, ok := netAttachDef.Annotations[resourceNameAnnotationKey]
-			if !ok {
+			if !ok || v == "" {
 				// This annotation is required for SRIOV devices, otherwise there is
 				// no way to make sure that we allocate the "right" type of device.
 				err := fmt.Errorf("missing annotation: %s", resourceNameAnnotationKey)
@@ -569,6 +652,11 @@ func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkLi
 				continue
 			}
 		}
+		if validatedIFNames.Has(network.InterfaceRequest) {
+			klog.ErrorS(fmt.Errorf("duplicate interface name: %s", network.InterfaceRequest),
+				"Invalid secondary network interface name", "Pod", klog.KObj(pod), "network", network.Name)
+			continue
+		}
 
 		// Get and validate the MAC from annotation, ignore for SR-IOV
 		getRequestedMAC := func() (net.HardwareAddr, error) {
@@ -582,16 +670,15 @@ func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkLi
 				return nil, nil
 			}
 
-			if usedIFMAC.Has(network.MacRequest) {
-				return nil, fmt.Errorf("duplicate MAC address: %s", network.MacRequest)
-			}
-
 			mac, err := net.ParseMAC(network.MacRequest)
 			if err != nil {
 				return nil, fmt.Errorf("invalid MAC address: %w", err)
 			}
 
-			usedIFMAC.Insert(network.MacRequest)
+			if usedIFMAC.Has(mac.String()) {
+				return nil, fmt.Errorf("duplicate MAC address: %s", network.MacRequest)
+			}
+			usedIFMAC.Insert(mac.String())
 			return mac, nil
 		}
 
@@ -602,14 +689,42 @@ func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkLi
 			continue
 		}
 
+		validatedIFNames.Insert(network.InterfaceRequest)
+		validated = append(validated, &validatedSecondaryNetwork{
+			network:       network,
+			networkConfig: networkConfig,
+			resourceName:  resourceName,
+			mac:           mac,
+		})
+	}
+	return validated, savedErr
+}
+
+func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkList []*netdefv1.NetworkSelectionElement, podCNIInfo *podCNIInfo) ([]netdefv1.NetworkStatus, error) {
+	// Validate every requested network before configuring anything, so that
+	// configuration errors fail fast without create/delete churn and retries
+	// after a validation failure require no rollback.
+	validated, err := pc.validatePodSecondaryNetworks(pod, networkList)
+	if err != nil {
+		pc.recorder.Eventf(pod, nil, corev1.EventTypeWarning, "SecondaryNetworkNotReady", "SecondaryNetworkConfiguration",
+			"Secondary network validation failed, will retry: %v", err)
+		return nil, err
+	}
+
+	var savedErr error
+	interfacesConfigured := 0
+	var netStatus []netdefv1.NetworkStatus
+
+	for _, vn := range validated {
+		network, networkConfig := vn.network, vn.networkConfig
 		// Secondary network information retrieved from API server. Proceed to configure secondary interface now.
-		res, err := pc.configureSecondaryInterface(pod, network, resourceName, podCNIInfo, networkConfig, mac)
+		res, err := pc.configureSecondaryInterface(pod, network, vn.resourceName, podCNIInfo, networkConfig, vn.mac)
 		if err != nil {
 			klog.ErrorS(err, "Secondary interface configuration failed",
 				"Pod", klog.KObj(pod), "interface", network.InterfaceRequest,
 				"networkType", networkConfig.NetworkType)
 			savedErr = err
-			continue
+			break
 		}
 		status := &netdefv1.NetworkStatus{
 			Name:    network.Name,
@@ -638,9 +753,32 @@ func (pc *PodController) configurePodSecondaryNetwork(pod *corev1.Pod, networkLi
 		interfacesConfigured++
 	}
 
-	if savedErr != nil && interfacesConfigured == 0 {
-		// As we do not support secondary network update, do not return error to
-		// retry, if at least one secondary network is configured.
+	if savedErr != nil {
+		if interfacesConfigured == 0 {
+			pc.recorder.Eventf(pod, nil, corev1.EventTypeWarning, "SecondaryNetworkNotReady", "SecondaryNetworkConfiguration",
+				"Failed to configure secondary interface, will retry: %v", savedErr)
+		} else {
+			// Roll back any partially configured secondary interfaces so that the Pod
+			// does not end up running with missing interfaces and can be cleanly reconciled
+			// on retry.
+			klog.InfoS("Rolling back partially configured secondary interfaces due to configuration failure",
+				"Pod", klog.KObj(pod), "interfacesConfigured", interfacesConfigured)
+			pc.recorder.Eventf(pod, nil, corev1.EventTypeWarning, "SecondaryNetworkNotReady", "SecondaryNetworkConfiguration",
+				"Rolling back %d partially configured secondary interfaces after a failure, will retry: %v", interfacesConfigured, savedErr)
+			var storedInterfaces []*interfacestore.InterfaceConfig
+			for _, iface := range pc.interfaceStore.GetContainerInterfacesByPod(pod.Name, pod.Namespace) {
+				if iface.ContainerID == podCNIInfo.containerID {
+					storedInterfaces = append(storedInterfaces, iface)
+				}
+			}
+			if err := pc.removeInterfaces(storedInterfaces); err != nil {
+				pc.pendingRollbacks.Store(podKeyGet(pod.Name, pod.Namespace), secondaryNetworkRollbackState{
+					podUID: pod.UID, containerID: podCNIInfo.containerID,
+				})
+				klog.ErrorS(err, "Failed to remove partially configured secondary interfaces", "Pod", klog.KObj(pod))
+				return nil, errors.Join(savedErr, fmt.Errorf("failed to roll back partially configured secondary interfaces: %w", err))
+			}
+		}
 		return nil, savedErr
 	}
 
@@ -691,6 +829,9 @@ func (pc *PodController) Run(stopCh <-chan struct{}) {
 	if !cache.WaitForNamedCacheSync(controllerName, stopCh, pc.podInformer.HasSynced) {
 		return
 	}
+	pc.eventBroadcaster.StartStructuredLogging(0)
+	pc.eventBroadcaster.StartRecordingToSink(stopCh)
+	defer pc.eventBroadcaster.Shutdown()
 
 	// Failure of initializeSRIOVSecondaryInterfaceStore() won't stop agent from starting.
 	if err := pc.initializeSRIOVSecondaryInterfaceStore(); err != nil {
@@ -698,7 +839,18 @@ func (pc *PodController) Run(stopCh <-chan struct{}) {
 		return
 	}
 
-	go wait.NonSlidingUntil(pc.cleanUpStaleIPAddresses, 5*time.Minute, stopCh)
+	go func() {
+		if pc.cleanupInitialDelay > 0 {
+			timer := time.NewTimer(pc.cleanupInitialDelay)
+			defer timer.Stop()
+			select {
+			case <-stopCh:
+				return
+			case <-timer.C:
+			}
+		}
+		wait.NonSlidingUntil(pc.cleanUpStaleIPAddresses, cleanupInterval, stopCh)
+	}()
 
 	pc.reconcileSecondaryInterfaces()
 
@@ -726,34 +878,88 @@ func checkForPodSecondaryNetworkAttachment(pod *corev1.Pod) (string, bool) {
 // primary InterfaceStore is empty, preventing the secondary InterfaceStore from
 // initializing correctly. Consequently, secondary IPs assigned to old Pods (with
 // previous container IDs) are not deleted. To resolve this, all IPPool allocations
-// must be checked, and any IPs associated with non-existing container IDs should be
-// released. Otherwise, stale secondary IPs remain in the IPPool and cannot be reused.
-// We run it periodically to cover the case where a Pod is recreated with
-// the same name on another Node and has any secondary IP as well.
+// must be checked, and any IPs associated with non-existing secondary interfaces
+// must be released for Pods on this Node. The Antrea Controller's IPAM garbage
+// collector reclaims allocations belonging to deleted Pods using its global
+// Pod cache.
+// Otherwise, stale secondary IPs remain in the IPPool and cannot be reused.
+// An allocation is released only after it has looked stale in two consecutive
+// passes. Releases also synchronize with configuration, as a retry can reuse
+// an allocation which was already a candidate in the previous pass.
 func (pc *PodController) cleanUpStaleIPAddresses() {
-	pools, _ := pc.ipPoolLister.List(labels.Everything())
+	pools, err := pc.ipPoolLister.List(labels.Everything())
+	if err != nil {
+		klog.ErrorS(err, "Failed to list IPPools for stale IPAM allocation cleanup")
+		return
+	}
+	staleAllocations := make(map[staleAllocationKey]struct{})
 	for _, ipPool := range pools {
 		for _, address := range ipPool.Status.IPAddresses {
-			if address.Owner.Pod == nil {
+			stalePodOwner := address.Owner.Pod
+			if stalePodOwner == nil {
 				klog.InfoS("IPAM allocation found with no Pod owner", "IPPool", ipPool.Name)
 				continue
 			}
-			if _, err := pc.podLister.Pods(address.Owner.Pod.Namespace).Get(address.Owner.Pod.Name); err == nil {
-				if _, found := pc.interfaceStore.GetContainerInterface(address.Owner.Pod.ContainerID); !found {
-					stalePodOwner := address.Owner.Pod
-					// Only consider SecondaryNetwork interfaces
-					if stalePodOwner.IFName == "" {
-						continue
-					}
-					klog.V(2).InfoS("Releasing stale IPAM allocation", "Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "containerID", stalePodOwner.ContainerID, "interface", stalePodOwner.IFName)
-					if err := pc.ipamAllocator.SecondaryNetworkRelease(stalePodOwner); err != nil {
-						klog.ErrorS(err, "Error when releasing IPAM allocation",
-							"Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "interface", stalePodOwner.IFName)
-					}
+			// Only consider SecondaryNetwork interfaces.
+			if stalePodOwner.IFName == "" {
+				continue
+			}
+			interfaceKey := agentutil.GenerateContainerInterfaceKey(stalePodOwner.ContainerID, stalePodOwner.IFName)
+			if _, found := pc.interfaceStore.GetInterface(interfaceKey); found {
+				continue
+			}
+			// The IPPool cache is cluster-wide, but the Pod informer and interface
+			// store are local to this Node. Leave remote and deleted Pod allocations
+			// to their owning Agent and the Antrea Controller, respectively. Do not
+			// issue a live GET for every remote Pod on every Node.
+			pod, err := pc.podLister.Pods(stalePodOwner.Namespace).Get(stalePodOwner.Name)
+			if err != nil {
+				if !apierrors.IsNotFound(err) {
+					klog.ErrorS(err, "Failed to get local Pod before releasing stale IPAM allocation",
+						"Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "interface", stalePodOwner.IFName)
 				}
+				continue
+			}
+			if pod.Spec.NodeName != pc.nodeConfig.Name {
+				continue
+			}
+			key := staleAllocationKey{
+				poolName:    ipPool.Name,
+				ip:          address.IPAddress,
+				containerID: stalePodOwner.ContainerID,
+				ifName:      stalePodOwner.IFName,
+			}
+			staleAllocations[key] = struct{}{}
+			if _, stale := pc.staleIPAllocations[key]; !stale {
+				// First time this allocation looks stale. It may belong to an
+				// interface which is still being configured; wait for the next
+				// pass to confirm.
+				continue
+			}
+			if err := pc.releaseStaleIPAllocation(stalePodOwner); err != nil {
+				klog.ErrorS(err, "Error when releasing IPAM allocation",
+					"Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "interface", stalePodOwner.IFName)
 			}
 		}
 	}
+	pc.staleIPAllocations = staleAllocations
+}
+
+// releaseStaleIPAllocation rechecks interface state while excluding configuration.
+func (pc *PodController) releaseStaleIPAllocation(owner *crdv1b1.PodOwner) error {
+	// Do not wait for in-flight configuration, which may still fail and leave
+	// an allocation to retry. Cleanup can reconsider it on the next pass.
+	if !pc.secondaryNetworkMutex.TryLock() {
+		return nil
+	}
+	defer pc.secondaryNetworkMutex.Unlock()
+	key := agentutil.GenerateContainerInterfaceKey(owner.ContainerID, owner.IFName)
+	if _, found := pc.interfaceStore.GetInterface(key); found {
+		return nil
+	}
+	klog.V(2).InfoS("Releasing stale IPAM allocation", "Pod", klog.KRef(owner.Namespace, owner.Name),
+		"containerID", owner.ContainerID, "interface", owner.IFName)
+	return pc.ipamAllocator.SecondaryNetworkRelease(owner)
 }
 
 func (pc *PodController) initializeCNICache() {

@@ -44,6 +44,9 @@ const (
 type AntreaIPAM struct {
 	controller      *AntreaIPAMController
 	controllerMutex sync.RWMutex
+	// secondaryAllocators maps PodOwner to []*poolallocator.IPPoolAllocator so
+	// releasing successful secondary allocations does not depend on informer convergence.
+	secondaryAllocators sync.Map
 }
 
 // Global variable is needed to work around order of initialization
@@ -394,9 +397,7 @@ func (d *AntreaIPAM) SecondaryNetworkAllocate(podOwner *crdv1b1.PodOwner, networ
 				}
 				return nil, err
 			}
-			if numPools > 1 {
-				allocatorsToRelease = append(allocatorsToRelease, allocator)
-			}
+			allocatorsToRelease = append(allocatorsToRelease, allocator)
 
 			if allocator.IPVersion == utilnet.IPv4 {
 				allocatedIPv4 = true
@@ -428,6 +429,7 @@ func (d *AntreaIPAM) SecondaryNetworkAllocate(podOwner *crdv1b1.PodOwner, networ
 			return nil, errors.Join(allocErrs...)
 		}
 		// No failed allocation, so do not release allocated IPs.
+		d.secondaryAllocators.Store(*podOwner, allocatorsToRelease)
 		allocatorsToRelease = nil
 	}
 
@@ -446,6 +448,16 @@ func (d *AntreaIPAM) SecondaryNetworkAllocate(podOwner *crdv1b1.PodOwner, networ
 
 // SecondaryNetworkRelease releases the IP addresses allocated for a Pod secondary network interface.
 func (d *AntreaIPAM) SecondaryNetworkRelease(owner *crdv1b1.PodOwner) error {
+	if value, ok := d.secondaryAllocators.Load(*owner); ok {
+		for _, allocator := range value.([]*poolallocator.IPPoolAllocator) {
+			if err := allocator.ReleaseContainer(owner.ContainerID, owner.IFName); err != nil {
+				return err
+			}
+		}
+		d.secondaryAllocators.Delete(*owner)
+		return nil
+	}
+	// After a restart, discover allocations through the informer as before.
 	_, err := d.del(owner)
 	return err
 }
