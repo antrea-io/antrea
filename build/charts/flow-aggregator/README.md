@@ -52,7 +52,7 @@ Kubernetes: `>= 1.23.0-0`
 | flowCollector.templateRefreshTimeout | string | `"600s"` | Template retransmission interval when using the udp protocol to export records. The value must be provided as a duration string. Valid time units are "ns", "us" (or "µs"), "ms", "s", "m", "h". |
 | flowCollector.tls.caSecretName | string | `""` | Name of the Secret containing the CA certificate used to authenticate the flowCollector. Default root CAs will be used if this field is empty. The Secret must be created in the Namespace in which the Flow Aggregator is deployed, and it must contain the ca.crt key. |
 | flowCollector.tls.clientSecretName | string | `""` | Name of the Secret containing the client's certificate and private key for mTLS. If omitted, client authentication will be disabled. The Secret must be created in Namespace in which the Flow Aggregator is deployed, and it must be of type kubernetes.io/tls and contain the tls.crt and tls.key keys. |
-| flowCollector.tls.enable | bool | `false` | Enable TLS. |
+| flowCollector.tls.enable | bool | `false` | Enable TLS. This is only available when using TCP as the protocol. |
 | flowCollector.tls.minVersion | string | VersionTLS12 | Minimum TLS version from: VersionTLS12, VersionTLS13. |
 | flowCollector.tls.serverName | string | `""` | ServerName is used to verify the hostname on the returned certificates. It is also included in the client's handshake (SNI) to support virtual hosting unless it is an IP address. If this field is omitted, the hostname used for certificate verification will default to the provided server address (flowCollector.address). |
 | flowLogger.compress | bool | `true` | Compress enables gzip compression on rotated files. |

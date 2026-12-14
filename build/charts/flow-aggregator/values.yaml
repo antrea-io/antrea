@@ -91,9 +91,9 @@ flowCollector:
   # Min valid value is 512 and max valid value is 65535.
   maxIPFIXMsgSize: 0
   # TLS / mTLS configuration when exporting to the flowCollector.
-  # This is only available when using tcp as the protocol.
+  # This is only available when using TCP as the protocol.
   tls:
-    # -- Enable TLS.
+    # -- Enable TLS. This is only available when using TCP as the protocol.
     enable: false
     # -- Name of the Secret containing the CA certificate used to authenticate the
     # flowCollector. Default root CAs will be used if this field is empty. The Secret must be

@@ -656,6 +656,18 @@ func TestInitExportingProcess(t *testing.T) {
 		err = exp.initExportingProcess()
 		assert.NoError(t, err)
 	})
+	t.Run("UDP with TLS is rejected", func(t *testing.T) {
+		opt := &options.Options{
+			Config:                     &flowaggregatorconfig.FlowAggregatorConfig{},
+			ExternalFlowCollectorAddr:  "127.0.0.1:4739",
+			ExternalFlowCollectorProto: "udp",
+		}
+		flowaggregatorconfig.SetConfigDefaults(opt.Config)
+		opt.Config.FlowCollector.TLS.Enable = true
+		exp := NewIPFIXExporter(clusterUUID, clusterUUID.String(), opt, nil)
+		require.ErrorContains(t, exp.initExportingProcess(), `flowCollector.tls.enable requires TCP transport, got "udp"`)
+		assert.Nil(t, exp.exportingProcess)
+	})
 	t.Run("tcp failure", func(t *testing.T) {
 		ctrl := gomock.NewController(t)
 		mockIPFIXRegistry := ipfixtesting.NewMockIPFIXRegistry(ctrl)
