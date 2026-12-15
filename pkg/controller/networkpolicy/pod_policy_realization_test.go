@@ -364,9 +364,10 @@ func TestGetPodPolicyRealizationInitialSyncServiceReference(t *testing.T) {
 			ObjectMeta: metav1.ObjectMeta{Name: "svcA", Namespace: "nsA"},
 			Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "web"}},
 		}
-		// No policy is applied to the ClusterGroup: the sync of its AppliedToGroup would read the
-		// selector of the internal Group, which processServiceReference sets in place, and the
-		// race detector would report it.
+		// TODO: apply a policy to the ClusterGroup and check the reported policies once
+		// https://github.com/antrea-io/antrea/issues/8755 is fixed. The sync of its AppliedToGroup
+		// would read the selector of the internal Group, which processServiceReference sets in
+		// place, and the race detector would report it.
 		cg := &crdv1beta1.ClusterGroup{
 			ObjectMeta: metav1.ObjectMeta{Name: "cgA", UID: "cgUIDA"},
 			Spec: crdv1beta1.GroupSpec{
@@ -392,6 +393,46 @@ func TestGetPodPolicyRealizationInitialSyncServiceReference(t *testing.T) {
 		// applied to the ClusterGroup.
 		groups, _ := c.groupingInterface.GetGroupsForPod("nsA", "podA", AppliedToGroupExcludedPodFilter)
 		assert.Equal(t, []string{"cgA"}, groups[internalGroupType])
+	})
+}
+
+// TestInitialSyncTierPriority verifies that, after a restart, an Antrea-native policy is not
+// processed before the Tier lister has synced. Its priority is read from its Tier, and no Tier event
+// syncs the policy again, so a policy processed before its Tier is in the lister would keep the
+// default Tier priority.
+func TestInitialSyncTierPriority(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		tier := &crdv1beta1.Tier{
+			ObjectMeta: metav1.ObjectMeta{Name: "tierA", UID: "tierUIDA"},
+			Spec:       crdv1beta1.TierSpec{Priority: 10},
+		}
+		acnp := &crdv1beta1.ClusterNetworkPolicy{
+			ObjectMeta: metav1.ObjectMeta{Name: "acnpA", UID: "acnpUIDA"},
+			Spec: crdv1beta1.ClusterNetworkPolicySpec{
+				Tier: "tierA",
+				AppliedTo: []crdv1beta1.AppliedTo{
+					{PodSelector: &metav1.LabelSelector{MatchLabels: map[string]string{"app": "web"}}},
+				},
+				Ingress: []crdv1beta1.Rule{{Action: &dropAction}},
+			},
+		}
+		c := newSynctestController(t, nil, []runtime.Object{acnp})
+		// The Tier lister has not synced yet. The Tier is added to it below, without notifying the
+		// event handlers of the Tier informer.
+		var tierListerSynced atomic.Bool
+		c.tierListerSynced = tierListerSynced.Load
+		startInformers(t, c, true)
+		waitForProcessing()
+		assert.Empty(t, c.internalNetworkPolicyStore.List(), "the policy must not be processed before the Tier lister has synced")
+
+		require.NoError(t, c.tierStore.Add(tier))
+		tierListerSynced.Store(true)
+		waitForProcessing()
+		policies := c.internalNetworkPolicyStore.List()
+		require.Len(t, policies, 1)
+		tierPriority := policies[0].(*antreatypes.NetworkPolicy).TierPriority
+		require.NotNil(t, tierPriority)
+		assert.Equal(t, int32(10), *tierPriority)
 	})
 }
 

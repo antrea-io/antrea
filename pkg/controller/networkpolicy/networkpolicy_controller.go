@@ -1058,15 +1058,15 @@ func (n *NetworkPolicyController) Run(stopCh <-chan struct{}) {
 		// Service (see processServiceReference). A Group synced before the Service is in the
 		// lister would select no Pod until the Service event is processed.
 		cacheSyncs = append(cacheSyncs, n.serviceListerSynced)
-		// The ClusterNetworkPolicy feature gate requires AntreaPolicy to be enabled. We wait for the
-		// Tier cache (an Antrea CRD that is always installed) so that the initial cnpCreationAllowed
-		// sync below observes any existing Tiers. We intentionally do NOT block on cnpListerSynced:
-		// the upstream network-policy-api ClusterNetworkPolicy CRD is not bundled with Antrea and may
-		// be absent even when the feature gate is enabled. Blocking on it would stall the entire
+		// The priority of an ACNP or ANNP is read from its Tier (see getTierPriority), and no Tier
+		// event syncs the policy again: a policy processed before its Tier is in the lister would
+		// keep the default Tier priority. The Tier cache (an Antrea CRD that is always installed)
+		// also lets the initial cnpCreationAllowed sync below observe any existing Tiers. We
+		// intentionally do NOT block on cnpListerSynced: the upstream network-policy-api
+		// ClusterNetworkPolicy CRD is not bundled with Antrea and may be absent even when the
+		// ClusterNetworkPolicy feature gate is enabled. Blocking on it would stall the entire
 		// controller and prevent all NetworkPolicies from being enforced.
-		if features.DefaultFeatureGate.Enabled(features.ClusterNetworkPolicy) {
-			cacheSyncs = append(cacheSyncs, n.tierListerSynced)
-		}
+		cacheSyncs = append(cacheSyncs, n.tierListerSynced)
 	}
 	// No worker may start before the event handlers of the policy and group informers have been
 	// notified of the initial list of their informers. See initialSyncTracker.
