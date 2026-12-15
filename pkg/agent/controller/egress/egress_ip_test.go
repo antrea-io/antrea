@@ -37,6 +37,7 @@ import (
 	k8stesting "k8s.io/client-go/testing"
 	"k8s.io/client-go/tools/events"
 
+	"antrea.io/antrea/v2/pkg/agent/memberlist"
 	cpv1b2 "antrea.io/antrea/v2/pkg/apis/controlplane/v1beta2"
 	crdv1b2 "antrea.io/antrea/v2/pkg/apis/crd/v1beta2"
 )
@@ -202,6 +203,14 @@ func TestSyncEgressStatusVersionAfterConflict(t *testing.T) {
 			stale := &crdv1b2.Egress{
 				ObjectMeta: metav1.ObjectMeta{Name: "egress", ResourceVersion: "1"},
 				Spec:       crdv1b2.EgressSpec{EgressIPs: tt.specIPs, ExternalIPPool: fakeExternalIPPool},
+				Status: crdv1b2.EgressStatus{Conditions: []metav1.Condition{
+					{Type: crdv1b2.IPAllocated, Status: metav1.ConditionTrue},
+				}},
+			}
+			if tt.result.err != nil {
+				// Keep the same owner across the conflict so the retry can exercise the API version change.
+				stale.Status.EgressNode = fakeNode2
+				stale.Status.EgressIPs = tt.specIPs
 			}
 			c := newIPGroupTestController(t, stale, &crdv1b2.ExternalIPPool{ObjectMeta: metav1.ObjectMeta{Name: fakeExternalIPPool}})
 			tt.result.egress = stale
@@ -251,6 +260,7 @@ func TestUpdateEgressStatusConflictPreservesNewAssignment(t *testing.T) {
 		name       string
 		ips        []string
 		assignErr  error
+		noNode     bool
 		change     func(*crdv1b2.Egress)
 		apiVersion string
 	}{
@@ -261,10 +271,25 @@ func TestUpdateEgressStatusConflictPreservesNewAssignment(t *testing.T) {
 			apiVersion: "v1beta2",
 		},
 		{
+			name:       "another Node assigned the IPs after scheduling found no Node",
+			ips:        pair,
+			assignErr:  memberlist.ErrNoNodeAvailable,
+			noNode:     true,
+			apiVersion: "v1beta2",
+		},
+		{
 			name: "dual-stack addresses changed",
 			ips:  pair,
 			change: func(egress *crdv1b2.Egress) {
 				egress.Spec.EgressIPs = []string{fakeLocalEgressIP2, "2001:db8::20"}
+			},
+			apiVersion: "v1beta2",
+		},
+		{
+			name: "allocator rejected the group during assignment",
+			ips:  pair,
+			change: func(egress *crdv1b2.Egress) {
+				egress.Status.Conditions = []metav1.Condition{{Type: crdv1b2.IPAllocated, Status: metav1.ConditionFalse}}
 			},
 			apiVersion: "v1beta2",
 		},
@@ -304,7 +329,8 @@ func TestUpdateEgressStatusConflictPreservesNewAssignment(t *testing.T) {
 			if tt.change != nil {
 				tt.change(latest)
 			}
-			latest.Status = crdv1b2.EgressStatus{EgressIPs: latest.Spec.EgressIPs, EgressNode: fakeNode2}
+			latest.Status.EgressIPs = latest.Spec.EgressIPs
+			latest.Status.EgressNode = fakeNode2
 			c := newIPGroupTestController(t, latest)
 			conflict := apierrors.NewConflict(crdv1b2.Resource("egresses"), stale.Name, fmt.Errorf("concurrent update"))
 			firstWrite := true
@@ -320,7 +346,11 @@ func TestUpdateEgressStatusConflictPreservesNewAssignment(t *testing.T) {
 			if tt.assignErr != nil {
 				assignedIPs = nil
 			}
-			assert.ErrorIs(t, c.updateEgressStatus(stale, assignedIPs, fakeNode, tt.assignErr), conflict)
+			egressNode := fakeNode
+			if tt.noNode {
+				egressNode = ""
+			}
+			assert.ErrorIs(t, c.updateEgressStatus(stale, assignedIPs, egressNode, tt.assignErr), conflict)
 			actions := c.crdClient.Actions()
 			stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), stale.Name, metav1.GetOptions{})
 			require.NoError(t, err)
@@ -1062,6 +1092,141 @@ func TestScheduleRespectsPoolReservation(t *testing.T) {
 			s.schedule()
 			assert.ErrorContains(t, s.getScheduleResult(first.Name).err, "conflict with Egress b")
 			assert.Equal(t, fakeNode, s.getScheduleResult(owner.Name).node)
+		})
+	}
+}
+
+func TestFailedAllocationWithoutEgressOwner(t *testing.T) {
+	// An allocation can fail because a Service already owns one of the addresses.
+	ips := []string{fakeLocalEgressIP1, fakeLocalEgressIPv6}
+	egress := &crdv1b2.Egress{
+		ObjectMeta: metav1.ObjectMeta{Name: "dual"},
+		Spec:       crdv1b2.EgressSpec{EgressIPs: ips, ExternalIPPool: fakeExternalIPPool},
+		Status: crdv1b2.EgressStatus{
+			EgressIPs: ips, EgressNode: fakeNode,
+			Conditions: []metav1.Condition{{Type: crdv1b2.IPAllocated, Status: metav1.ConditionFalse}},
+		},
+	}
+	pool := &crdv1b2.ExternalIPPool{ObjectMeta: metav1.ObjectMeta{Name: fakeExternalIPPool}}
+	c := newIPGroupTestController(t, egress, pool)
+	s := c.egressIPScheduler
+	s.schedule()
+	rejected := s.getScheduleResult(egress.Name)
+	require.ErrorContains(t, rejected.err, "allocation failed")
+	require.Empty(t, rejected.ips)
+	require.Empty(t, rejected.node)
+	c.mockIPAssigner.EXPECT().InitIPs(map[string]*crdv1b2.SubnetInfo{})
+	require.NoError(t, c.replaceEgressIPs())
+	require.NoError(t, c.syncEgress(egress.Name))
+	require.Empty(t, c.egressIPGroups)
+	stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, stored.Status.EgressIPs)
+	require.Empty(t, stored.Status.EgressNode)
+	assigned := meta.FindStatusCondition(stored.Status.Conditions, crdv1b2.IPAssigned)
+	require.NotNil(t, assigned)
+	require.Equal(t, metav1.ConditionFalse, assigned.Status)
+
+	recovered := stored.DeepCopy()
+	allocated := meta.FindStatusCondition(recovered.Status.Conditions, crdv1b2.IPAllocated)
+	require.NotNil(t, allocated)
+	allocated.Status = metav1.ConditionTrue
+	require.NoError(t, c.egressInformer.GetIndexer().Update(recovered))
+	s.updateEgress(egress, recovered)
+	require.Equal(t, 1, s.queue.Len())
+	require.False(t, rejected.matches(recovered))
+	s.schedule()
+	result := s.getScheduleResult(egress.Name)
+	require.NoError(t, result.err)
+	require.Equal(t, ips, result.ips)
+	require.Equal(t, fakeNode, result.node)
+}
+
+func TestEgressClearedBeforeAgentStartup(t *testing.T) {
+	egress := &crdv1b2.Egress{
+		ObjectMeta: metav1.ObjectMeta{Name: "dual"},
+		Spec:       crdv1b2.EgressSpec{ExternalIPPool: fakeExternalIPPool},
+		Status:     crdv1b2.EgressStatus{EgressNode: fakeNode, EgressIPs: []string{fakeLocalEgressIP1, fakeLocalEgressIPv6}},
+	}
+	c := newIPGroupTestController(t, egress)
+	c.addEgress(egress)
+	require.Equal(t, 1, c.queue.Len())
+	require.True(t, c.processNextWorkItem())
+	stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	require.Empty(t, stored.Status.EgressIPs)
+	require.Empty(t, stored.Status.EgressNode)
+	c.addEgress(stored)
+	require.Zero(t, c.queue.Len(), "pending allocations do not need a status update")
+}
+
+func TestFormerEgressNodeWithdrawsAssignment(t *testing.T) {
+	ips := []string{fakeLocalEgressIP1, fakeLocalEgressIPv6}
+	for _, tc := range []struct {
+		name, pool  string
+		takeover    bool
+		unassignErr error
+	}{
+		{name: "both manual IPs removed"},
+		{name: "rescheduled before new owner is ready", pool: fakeExternalIPPool},
+		{name: "another Node publishes its assignment concurrently", pool: fakeExternalIPPool, takeover: true},
+		{name: "handoff fails after rolling back the old datapath", pool: fakeExternalIPPool, unassignErr: fmt.Errorf("unassign failed")},
+		{name: "handoff fails while the new owner publishes its assignment", pool: fakeExternalIPPool, takeover: true, unassignErr: fmt.Errorf("unassign failed")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			egress := &crdv1b2.Egress{
+				ObjectMeta: metav1.ObjectMeta{Name: "dual", ResourceVersion: "1"},
+				Spec:       crdv1b2.EgressSpec{EgressIPs: ips, ExternalIPPool: tc.pool},
+				Status:     crdv1b2.EgressStatus{EgressNode: fakeNode, EgressIPs: ips},
+			}
+			c := newIPGroupTestController(t, egress)
+			c.localIPDetector = &fakeLocalIPDetector{localIPs: sets.New[string]()}
+			c.egressIPScheduler.cluster = &fakeSingleNodeCluster{fakeNode2}
+			c.egressIPScheduler.schedule()
+			if tc.unassignErr != nil {
+				state := c.newEgressState(egress.Name, ips)
+				state.ipDetectionNode = fakeNode
+				state.realizedSubnets = make([]*crdv1b2.SubnetInfo, len(ips))
+				state.ofPorts.Insert(1)
+				c.mockIPAssigner.EXPECT().UnassignIP(ips[0]).Return(false, tc.unassignErr)
+				c.mockOFClient.EXPECT().UninstallPodSNATFlows(uint32(1))
+			} else {
+				for _, ip := range ips {
+					c.mockIPAssigner.EXPECT().UnassignIP(ip)
+				}
+			}
+			if tc.takeover {
+				latest := egress.DeepCopy()
+				latest.ResourceVersion = "2"
+				latest.Status.EgressNode = fakeNode2
+				gvr := crdv1b2.SchemeGroupVersion.WithResource("egresses")
+				require.NoError(t, c.crdClient.Tracker().Update(gvr, latest, ""))
+				c.crdClient.PrependReactor("update", "egresses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+					if action.(k8stesting.UpdateAction).GetObject().(*crdv1b2.Egress).ResourceVersion == "1" {
+						return true, nil, apierrors.NewConflict(crdv1b2.Resource("egresses"), egress.Name, fmt.Errorf("new owner"))
+					}
+					return false, nil, nil
+				})
+			}
+			err := c.syncEgress(egress.Name)
+			if tc.takeover {
+				require.True(t, apierrors.IsConflict(err), "expected a conflict, got %v", err)
+			}
+			if tc.unassignErr != nil {
+				require.ErrorIs(t, err, tc.unassignErr)
+			} else if !tc.takeover {
+				require.NoError(t, err)
+			}
+			stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			if tc.takeover {
+				require.Equal(t, fakeNode2, stored.Status.EgressNode)
+				require.Equal(t, ips, stored.Status.EgressIPs)
+			} else {
+				require.Empty(t, stored.Status.EgressNode)
+				require.Empty(t, stored.Status.EgressIPs)
+				require.Nil(t, meta.FindStatusCondition(stored.Status.Conditions, crdv1b2.IPAssigned))
+			}
 		})
 	}
 }

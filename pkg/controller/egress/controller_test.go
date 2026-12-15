@@ -1296,6 +1296,38 @@ func TestSyncEgressIPs(t *testing.T) {
 	}
 }
 
+func TestSyncEgressIPRetainsAddressDuringUpdate(t *testing.T) {
+	pool := newDualStackExternalIPPool("pool")
+	egress := newDualStackEgress("egress", pool.Name, []string{"10.10.10.1", "2001:db8:10::1"})
+	controller := startEgressIPController(t, pool, egress)
+	controller.restoreIPAllocations([]*v1beta2.Egress{egress})
+
+	retainedIP := net.ParseIP(egress.Spec.EgressIPs[0])
+	oldIP := net.ParseIP(egress.Spec.EgressIPs[1])
+	newIP := net.ParseIP("2001:db8:10::2")
+	require.NoError(t, controller.externalIPAllocator.UpdateIPAllocation(pool.Name, newIP))
+
+	current := egress.DeepCopy()
+	current.Spec.EgressIPs = []string{retainedIP.String(), newIP.String()}
+	_, err := controller.crdClient.CrdV1beta2().Egresses().Update(context.Background(), current, metav1.UpdateOptions{})
+	require.NoError(t, err)
+
+	_, _, err = controller.syncEgressIP(current)
+	require.ErrorContains(t, err, "error allocating IP "+newIP.String())
+	allocation, exists := controller.getIPAllocation(egress.Name)
+	require.True(t, exists)
+	require.Equal(t, []net.IP{retainedIP}, allocation.ips)
+	require.Error(t, controller.externalIPAllocator.UpdateIPAllocation(pool.Name, retainedIP))
+	require.NoError(t, controller.externalIPAllocator.UpdateIPAllocation(pool.Name, oldIP))
+	require.NoError(t, controller.externalIPAllocator.ReleaseIP(pool.Name, oldIP))
+
+	require.NoError(t, controller.externalIPAllocator.ReleaseIP(pool.Name, newIP))
+	ips, _, err := controller.syncEgressIP(current)
+	require.NoError(t, err)
+	require.Equal(t, []net.IP{retainedIP, newIP}, ips)
+	checkExternalIPPoolUsed(t, controller, pool.Name, 2)
+}
+
 func TestSyncEgressRetriesAllocationStatus(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pool := newDualStackExternalIPPool("pool")
@@ -1538,6 +1570,35 @@ func TestSyncEgressIPsRecreatedPool(t *testing.T) {
 		assert.Equal(t, []string{"2001:db8:20::1", "192.0.2.1"}, updated.Spec.EgressIPs)
 		assert.Equal(t, []v1.IPFamily{v1.IPv6Protocol, v1.IPv4Protocol}, updated.Spec.IPFamilies)
 		checkExternalIPPoolUsed(t, controller, pool.Name, 2)
+	})
+}
+
+func TestSyncEgressIPsRecreatedPoolWithUnchangedIPv4Range(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := newDualStackExternalIPPool("pool")
+		pool.UID = "old-pool"
+		egress := newDualStackEgress("egress", pool.Name, []string{"2001:db8:10::2", "10.10.10.2"})
+		controller := startEgressIPController(t, pool, egress)
+		controller.restoreIPAllocations([]*v1beta2.Egress{egress})
+
+		pools := controller.crdClient.CrdV1beta2().ExternalIPPools()
+		require.NoError(t, pools.Delete(context.Background(), pool.Name, metav1.DeleteOptions{}))
+		synctest.Wait()
+		replacement := pool.DeepCopy()
+		replacement.UID = "new-pool"
+		replacement.Spec.IPRanges = []v1beta2.IPRange{{CIDR: "10.10.10.0/24"}, {CIDR: "2001:db8:20::/120"}}
+		_, err := pools.Create(context.Background(), replacement, metav1.CreateOptions{})
+		require.NoError(t, err)
+		synctest.Wait()
+
+		// Another consumer takes the old IPv4 address in the new pool before Egress syncs.
+		occupiedIP := net.ParseIP(egress.Spec.EgressIPs[1])
+		require.NoError(t, controller.externalIPAllocator.UpdateIPAllocation(pool.Name, occupiedIP))
+		_, updated, err := controller.syncEgressIP(egress)
+		require.NoError(t, err)
+		assert.Equal(t, []string{"2001:db8:20::1", "10.10.10.1"}, updated.Spec.EgressIPs)
+		require.Error(t, controller.externalIPAllocator.UpdateIPAllocation(pool.Name, occupiedIP))
+		checkExternalIPPoolUsed(t, controller, pool.Name, 3)
 	})
 }
 

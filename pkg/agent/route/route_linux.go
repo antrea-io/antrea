@@ -255,7 +255,9 @@ type Client struct {
 	iptablesSyncCh chan struct{}
 	// iptablesSyncMutex protects completion registration and collection, never iptables I/O.
 	iptablesSyncMutex sync.Mutex
-	iptablesWaiters   []chan error
+	iptablesWaiters   []iptablesWaiter
+	// pendingSNATUpdates remembers affected families until an update succeeds.
+	pendingSNATUpdates map[uint32]*iptablesFamilies
 	// iptablesStopped releases synchronous callers when the sync worker stops.
 	iptablesStopped chan struct{}
 	// iptablesInitialized is used to notify when iptables initialization is done. It is closed instead
@@ -295,6 +297,9 @@ type Client struct {
 	// clusterNodeIP6s stores the IPv6 address of all other Nodes in the cluster. It is maintained but not consumed
 	// until Multicast supports IPv6.
 	clusterNodeIP6s sync.Map
+	// egressRoutingMutex serializes periodic repairs with Egress route and rule updates.
+	// A repair must not reinstall a deleted entry after its table ID or mark is reused.
+	egressRoutingMutex sync.Mutex
 	// egressRoutes caches ip routes about Egresses.
 	egressRoutes sync.Map
 	// egressRules caches ip rules about Egresses.
@@ -592,11 +597,12 @@ func (c *Client) Run(ctx context.Context) {
 		}
 		c.iptablesSyncMutex.Unlock()
 		c.iptablesMutex.Lock()
-		err := c.restoreIPTables()
+		err4, err6 := c.restoreIPTables()
 		c.iptablesMutex.Unlock()
-		for _, done := range completions {
-			done <- err
+		for _, waiter := range completions {
+			waiter.done <- waiter.families.selectErrors(err4, err6)
 		}
+		err := errors.Join(err4, err6)
 		if err != nil {
 			klog.ErrorS(err, "Failed to sync iptables after a desired-state update", "retryDelay", retryDelay)
 			retryTimer.Reset(retryDelay)
@@ -619,10 +625,37 @@ func (c *Client) triggerIPTablesSync() {
 	}
 }
 
-// waitForIPTablesSync returns only after the desired rules have been applied, or the
-// full restore failed. The restore has one result across tables and families, so callers
-// can publish mark flows only after all their SNAT rules are known to be installed.
-func (c *Client) waitForIPTablesSync() error {
+type iptablesFamilies struct {
+	ipv4, ipv6 bool
+}
+
+func (f *iptablesFamilies) addIPs(ips []net.IP) {
+	for _, ip := range ips {
+		if ip.To4() != nil {
+			f.ipv4 = true
+		} else {
+			f.ipv6 = true
+		}
+	}
+}
+
+func (f iptablesFamilies) selectErrors(err4, err6 error) error {
+	if !f.ipv4 {
+		err4 = nil
+	}
+	if !f.ipv6 {
+		err6 = nil
+	}
+	return errors.Join(err4, err6)
+}
+
+type iptablesWaiter struct {
+	families iptablesFamilies
+	done     chan error
+}
+
+// waitForIPTablesSync updates desired state and waits for the affected families.
+func (c *Client) waitForIPTablesSync(update func() iptablesFamilies) error {
 	done := make(chan error, 1)
 	c.iptablesSyncMutex.Lock()
 	select {
@@ -631,7 +664,12 @@ func (c *Client) waitForIPTablesSync() error {
 		return context.Canceled
 	default:
 	}
-	c.iptablesWaiters = append(c.iptablesWaiters, done)
+	families := update()
+	if !families.ipv4 && !families.ipv6 {
+		c.iptablesSyncMutex.Unlock()
+		return nil
+	}
+	c.iptablesWaiters = append(c.iptablesWaiters, iptablesWaiter{families, done})
 	c.triggerIPTablesSync()
 	c.iptablesSyncMutex.Unlock()
 	select {
@@ -725,6 +763,7 @@ func (c *Client) syncRoute() error {
 			return restoreRoute(route)
 		})
 	}
+	c.egressRoutingMutex.Lock()
 	c.egressRoutes.Range(func(_, v any) bool {
 		for _, route := range v.([]*netlink.Route) {
 			if !restoreRoute(route) {
@@ -733,6 +772,7 @@ func (c *Client) syncRoute() error {
 		}
 		return true
 	})
+	c.egressRoutingMutex.Unlock()
 	// These routes are installed automatically by the kernel when the address is configured on
 	// the interface (with "proto kernel"). If these routes are deleted manually by mistake, we
 	// restore them as part of this sync (without "proto kernel"). An alternative would be to
@@ -848,6 +888,9 @@ func generateRuleKey(rule *netlink.Rule) ruleKey {
 
 // syncIPRule ensures that the necessary ip rules required by Antrea exist.
 func (c *Client) syncIPRule() error {
+	c.egressRoutingMutex.Lock()
+	defer c.egressRoutingMutex.Unlock()
+
 	ruleList, err := c.netlink.RuleList(netlink.FAMILY_ALL)
 	if err != nil {
 		return err
@@ -1327,15 +1370,15 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 		}
 	}
 
-	if err := c.restoreIPTables(); err != nil {
-		return err
+	if err4, err6 := c.restoreIPTables(); err4 != nil || err6 != nil {
+		return errors.Join(err4, err6)
 	}
 	c.cleanupOrphanNodeNetworkPolicyChains()
 	return nil
 }
 
 // restoreIPTables applies the cached rules. The caller must hold iptablesMutex.
-func (c *Client) restoreIPTables() error {
+func (c *Client) restoreIPTables() (err4, err6 error) {
 	snatMarkToIPv4 := map[uint32]net.IP{}
 	snatMarkToIPv6 := map[uint32]net.IP{}
 	c.markToSNATIPs.Range(func(key, value interface{}) bool {
@@ -1382,9 +1425,7 @@ func (c *Client) restoreIPTables() error {
 			false)
 
 		// Setting --noflush to keep the previous contents (i.e. non antrea managed chains) of the tables.
-		if err := c.iptables.Restore(iptablesData.String(), false, false); err != nil {
-			return err
-		}
+		err4 = c.iptables.Restore(iptablesData.String(), false, false)
 	}
 
 	// Use ip6tables-restore to configure IPv6 settings.
@@ -1401,12 +1442,10 @@ func (c *Client) restoreIPTables() error {
 			iptablesFilterRulesByChainV6,
 			true)
 		// Setting --noflush to keep the previous contents (i.e. non antrea managed chains) of the tables.
-		if err := c.iptables.Restore(iptablesData.String(), false, true); err != nil {
-			return err
-		}
+		err6 = c.iptables.Restore(iptablesData.String(), false, true)
 	}
 
-	return nil
+	return err4, err6
 }
 
 func (c *Client) getJumpRuleKeys(ipProtocol iptables.Protocol) sets.Set[jumpRuleKey] {
@@ -2463,7 +2502,12 @@ func (c *Client) listIPRoutesOnGW() ([]netlink.Route, error) {
 // moment because the marks are not permanent and could change upon restart.
 func (c *Client) RestoreEgressRoutesAndRules(minTableID, maxTableID int) error {
 	klog.InfoS("Restoring IP routes and rules for Egress")
-	routes, err := c.netlink.RouteList(nil, netlink.FAMILY_ALL)
+	c.egressRoutingMutex.Lock()
+	defer c.egressRoutingMutex.Unlock()
+
+	// RouteList only returns the main table. Include policy tables for both IP families.
+	filter := &netlink.Route{Table: unix.RT_TABLE_UNSPEC}
+	routes, err := c.netlink.RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE)
 	if err != nil {
 		return err
 	}
@@ -2771,13 +2815,46 @@ func (c *Client) AddSNATRules(snatIPs []net.IP, mark uint32) error {
 	for i, ip := range ips {
 		ips[i] = slices.Clone(ip)
 	}
-	c.markToSNATIPs.Store(mark, ips)
-	return c.waitForIPTablesSync()
+	return c.syncSNATRules(mark, ips)
 }
 
 func (c *Client) DeleteSNATRules(mark uint32) error {
-	c.markToSNATIPs.Delete(mark)
-	return c.waitForIPTablesSync()
+	return c.syncSNATRules(mark, nil)
+}
+
+func (c *Client) syncSNATRules(mark uint32, ips []net.IP) error {
+	var pending *iptablesFamilies
+	err := c.waitForIPTablesSync(func() iptablesFamilies {
+		var families iptablesFamilies
+		if previous := c.pendingSNATUpdates[mark]; previous != nil {
+			families = *previous
+		}
+		if previous, exists := c.markToSNATIPs.Load(mark); exists {
+			families.addIPs(previous.([]net.IP))
+		}
+		if len(ips) == 0 {
+			c.markToSNATIPs.Delete(mark)
+		} else {
+			c.markToSNATIPs.Store(mark, ips)
+			families.addIPs(ips)
+		}
+		if families.ipv4 || families.ipv6 {
+			pending = &families
+			if c.pendingSNATUpdates == nil {
+				c.pendingSNATUpdates = make(map[uint32]*iptablesFamilies)
+			}
+			c.pendingSNATUpdates[mark] = pending
+		}
+		return families
+	})
+	if err == nil && pending != nil {
+		c.iptablesSyncMutex.Lock()
+		if c.pendingSNATUpdates[mark] == pending {
+			delete(c.pendingSNATUpdates, mark)
+		}
+		c.iptablesSyncMutex.Unlock()
+	}
+	return err
 }
 
 func (c *Client) AddEgressRoutes(tableID uint32, dev int, gateway net.IP, prefixLength int) error {
@@ -2811,6 +2888,9 @@ func (c *Client) AddEgressRoutes(tableID uint32, dev int, gateway net.IP, prefix
 		Gw:        gateway,
 		Table:     int(tableID),
 	}
+	c.egressRoutingMutex.Lock()
+	defer c.egressRoutingMutex.Unlock()
+
 	// Keep both desired routes until cleanup succeeds, including when only the subnet route was installed.
 	c.egressRoutes.Store(tableID, []*netlink.Route{localRoute, defaultRoute})
 	if err := c.netlink.RouteReplace(localRoute); err != nil {
@@ -2823,16 +2903,17 @@ func (c *Client) AddEgressRoutes(tableID uint32, dev int, gateway net.IP, prefix
 }
 
 func (c *Client) DeleteEgressRoutes(tableID uint32) error {
+	c.egressRoutingMutex.Lock()
+	defer c.egressRoutingMutex.Unlock()
+
 	value, exists := c.egressRoutes.Load(tableID)
 	if !exists {
 		return nil
 	}
 	routes := value.([]*netlink.Route)
 	for _, route := range routes {
-		if err := c.netlink.RouteDel(route); err != nil {
-			if err.Error() != "no such process" {
-				return err
-			}
+		if err := c.netlink.RouteDel(route); err != nil && !errors.Is(err, unix.ENOENT) && !errors.Is(err, unix.ESRCH) {
+			return err
 		}
 	}
 	c.egressRoutes.Delete(tableID)
@@ -2840,6 +2921,9 @@ func (c *Client) DeleteEgressRoutes(tableID uint32) error {
 }
 
 func (c *Client) AddEgressRule(tableID uint32, mark uint32, isIPv6 bool) error {
+	c.egressRoutingMutex.Lock()
+	defer c.egressRoutingMutex.Unlock()
+
 	family := netlink.FAMILY_V4
 	if isIPv6 {
 		family = netlink.FAMILY_V6
@@ -2854,6 +2938,9 @@ func (c *Client) AddEgressRule(tableID uint32, mark uint32, isIPv6 bool) error {
 }
 
 func (c *Client) DeleteEgressRule(tableID uint32, mark uint32, isIPv6 bool) error {
+	c.egressRoutingMutex.Lock()
+	defer c.egressRoutingMutex.Unlock()
+
 	family := netlink.FAMILY_V4
 	if isIPv6 {
 		family = netlink.FAMILY_V6

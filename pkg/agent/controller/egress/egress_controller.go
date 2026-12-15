@@ -409,7 +409,9 @@ func (c *EgressController) processPodUpdate(e interface{}) {
 // addEgress processes Egress ADD events.
 func (c *EgressController) addEgress(obj interface{}) {
 	egress := obj.(*crdv1b2.Egress)
-	if len(egress.Spec.EgressIPs) == 0 {
+	// An allocation may have been cleared while the Agent was down. Reconcile any
+	// remaining assignment so BGP can withdraw the old addresses.
+	if len(egress.Spec.EgressIPs) == 0 && len(egress.Status.EgressIPs) == 0 {
 		return
 	}
 	c.queue.Add(egress.Name)
@@ -965,13 +967,11 @@ func (c *EgressController) updateEgressStatus(egress *crdv1b2.Egress, egressIPs 
 					return err
 				}
 			}
-			// A local failure must not clear an assignment just published by a new owner.
-			if scheduleErr != nil && egressNode == c.nodeName && toUpdate.Status.EgressNode != egress.Status.EgressNode {
+			// A withdrawal or assignment failure must not clear a new owner's assignment.
+			if len(egressIPs) == 0 && toUpdate.Status.EgressNode != egress.Status.EgressNode {
 				return nil
 			}
-			if toUpdate.UID != egress.UID || toUpdate.Spec.ExternalIPPool != egress.Spec.ExternalIPPool ||
-				!slices.Equal(toUpdate.Spec.EgressIPs, egress.Spec.EgressIPs) ||
-				!slices.Equal(toUpdate.Spec.IPFamilies, egress.Spec.IPFamilies) {
+			if !sameSchedulingInputs(toUpdate, egress) || !slices.Equal(toUpdate.Spec.IPFamilies, egress.Spec.IPFamilies) {
 				// End this retry loop and return the original conflict to the worker.
 				return nil
 			}
@@ -1081,7 +1081,7 @@ func (c *EgressController) syncEgress(egressName string) error {
 	// Do not proceed if EgressIP is empty.
 	if len(desiredEgressIPs) == 0 {
 		if err := c.updateEgressStatus(egress, nil, desiredNode, scheduleErr); err != nil {
-			return fmt.Errorf("update Egress %s status error: %v", egressName, err)
+			return fmt.Errorf("update Egress %s status error: %w", egressName, err)
 		}
 		return nil
 	}
@@ -1114,15 +1114,26 @@ func (c *EgressController) syncEgress(egressName string) error {
 		if desiredNode == c.nodeName && (timedOut || lostAssignment) {
 			return errors.Join(err, c.updateEgressStatus(egress, nil, desiredNode, err))
 		}
+		if lostAssignment {
+			return errors.Join(err, c.updateEgressStatus(egress, nil, c.nodeName, nil))
+		}
 		return err
 	}
 
 	if err := c.realizeEgressFlows(egress, eState, subnetInfos, mark); err != nil {
 		return err
 	}
+	if mark == 0 {
+		// Remote Pod flows do not imply that another Node has taken ownership.
+		// Withdraw our own stale advertisement even if no new owner reports success.
+		if egress.Status.EgressNode != c.nodeName {
+			return nil
+		}
+		desiredEgressIPs, desiredNode = nil, c.nodeName
+	}
 	// Update status after reconciling flows so conversion webhook failures do not interrupt Pod SNAT.
 	if err := c.updateEgressStatus(egress, desiredEgressIPs, desiredNode, nil); err != nil {
-		return fmt.Errorf("update Egress %s status error: %v", egressName, err)
+		return fmt.Errorf("update Egress %s status error: %w", egressName, err)
 	}
 	return nil
 }

@@ -415,6 +415,10 @@ egressesLoop:
 					continue egressesLoop
 				}
 			}
+			// A Service can own an address even when no other Egress claims it.
+			// The allocator rolls back the entire group if either reservation fails.
+			result.err = egressIPClaimError("IP allocation failed in ExternalIPPool " + pool)
+			continue
 		}
 		for _, ip := range canonicalIPs {
 			if prev, ok := claims[ip]; ok && (prev.group != group || prev.pool != pool) {

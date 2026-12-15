@@ -74,6 +74,14 @@ var (
 	}
 )
 
+func assertEgressRoutingMutexHeld(t *testing.T, c *Client) {
+	t.Helper()
+	if c.egressRoutingMutex.TryLock() {
+		c.egressRoutingMutex.Unlock()
+		t.Error("egressRoutingMutex should be held while programming Egress routes and rules")
+	}
+}
+
 func TestSyncRoutes(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockNetlink := netlinktest.NewMockInterface(ctrl)
@@ -84,10 +92,9 @@ func TestSyncRoutes(t *testing.T) {
 	serviceRoute2 := &netlink.Route{Dst: ip.MustParseCIDR("169.254.0.252/32"), Gw: net.ParseIP("169.254.0.253")}
 	egressRoute1 := &netlink.Route{Scope: netlink.SCOPE_LINK, Dst: ip.MustParseCIDR("10.10.10.0/24"), LinkIndex: 10, Table: 101}
 	egressRoute2 := &netlink.Route{Gw: net.ParseIP("10.10.10.1"), LinkIndex: 10, Table: 101}
-	mockNetlink.EXPECT().RouteList(nil, netlink.FAMILY_ALL).Return([]netlink.Route{*nodeRoute1, *serviceRoute1, *egressRoute1}, nil)
+	mockNetlink.EXPECT().RouteList(nil, netlink.FAMILY_ALL).Return([]netlink.Route{*nodeRoute1, *serviceRoute1}, nil)
 	mockNetlink.EXPECT().RouteReplace(nodeRoute2)
 	mockNetlink.EXPECT().RouteReplace(serviceRoute2)
-	mockNetlink.EXPECT().RouteReplace(egressRoute2)
 	mockNetlink.EXPECT().RouteReplace(&netlink.Route{
 		LinkIndex: 10,
 		Dst:       ip.MustParseCIDR("192.168.0.0/24"),
@@ -122,6 +129,9 @@ func TestSyncRoutes(t *testing.T) {
 	c.serviceRoutes.Store("169.254.0.253/32", serviceRoute1)
 	c.serviceRoutes.Store("169.254.0.252/32", serviceRoute2)
 	c.egressRoutes.Store(101, []*netlink.Route{egressRoute1, egressRoute2})
+	checkLock := func(*netlink.Route) { assertEgressRoutingMutexHeld(t, c) }
+	mockNetlink.EXPECT().RouteReplace(egressRoute1).Do(checkLock)
+	mockNetlink.EXPECT().RouteReplace(egressRoute2).Do(checkLock)
 
 	assert.NoError(t, c.syncRoute())
 }
@@ -173,7 +183,9 @@ func TestSyncIPRules(t *testing.T) {
 	rule1 := &netlink.Rule{Family: netlink.FAMILY_V4, Table: 100, Mark: uint32(0xf), Mask: ptr.To(uint32(0xf))}
 	rule2 := &netlink.Rule{Family: netlink.FAMILY_V6, Table: 101, Mark: uint32(0xf), Mask: ptr.To(uint32(0xf))}
 	mockNetlink.EXPECT().RuleList(netlink.FAMILY_ALL).Return([]netlink.Rule{*rule1}, nil)
-	mockNetlink.EXPECT().RuleAdd(rule2)
+	mockNetlink.EXPECT().RuleAdd(rule2).Do(func(*netlink.Rule) {
+		assertEgressRoutingMutexHeld(t, c)
+	})
 
 	c.egressRules.Store(100, rule1)
 	c.egressRules.Store(101, rule2)
@@ -185,11 +197,12 @@ func TestRestoreEgressRoutesAndRules(t *testing.T) {
 	ctrl := gomock.NewController(t)
 	mockNetlink := netlinktest.NewMockInterface(ctrl)
 
-	// route1 and route2 should be removed
+	// Only routes in the reserved Egress table range should be removed.
 	route1 := &netlink.Route{Scope: netlink.SCOPE_LINK, Dst: ip.MustParseCIDR("10.10.10.0/24"), LinkIndex: 10, Table: 101}
 	route2 := &netlink.Route{Gw: net.ParseIP("10.10.10.1"), LinkIndex: 10, Table: 101}
 	route3 := &netlink.Route{Dst: ip.MustParseCIDR("192.168.1.0/24"), Gw: net.ParseIP("1.1.1.1")}
-	route4 := &netlink.Route{Gw: net.ParseIP("192.168.1.1"), LinkIndex: 8}
+	route4 := &netlink.Route{Gw: net.ParseIP("192.168.1.1"), LinkIndex: 8, Table: types.ReplyEgressRouteTable}
+	route6 := &netlink.Route{Gw: net.ParseIP("2001:db8::1"), LinkIndex: 10, Table: 120}
 	// rule1 should be removed
 	rule1 := netlink.NewRule()
 	rule1.Table = 101
@@ -200,10 +213,13 @@ func TestRestoreEgressRoutesAndRules(t *testing.T) {
 	rule2.Mark = 10
 	rule2.Mask = ptr.To(types.SNATIPMarkMask)
 
-	mockNetlink.EXPECT().RouteList(nil, netlink.FAMILY_ALL).Return([]netlink.Route{*route1, *route2, *route3, *route4}, nil)
+	filter := &netlink.Route{Table: unix.RT_TABLE_UNSPEC}
+	mockNetlink.EXPECT().RouteListFiltered(netlink.FAMILY_ALL, filter, netlink.RT_FILTER_TABLE).
+		Return([]netlink.Route{*route1, *route2, *route3, *route4, *route6}, nil)
 	mockNetlink.EXPECT().RuleList(netlink.FAMILY_ALL).Return([]netlink.Rule{*rule1, *rule2}, nil)
 	mockNetlink.EXPECT().RouteDel(route1)
 	mockNetlink.EXPECT().RouteDel(route2)
+	mockNetlink.EXPECT().RouteDel(route6)
 	mockNetlink.EXPECT().RuleDel(rule1)
 	c := &Client{
 		netlink:       mockNetlink,
@@ -2567,6 +2583,38 @@ func TestSNATRuleWaitsForRestore(t *testing.T) {
 	}
 }
 
+func TestSNATUpdateReportsOnlyAffectedFamilyErrors(t *testing.T) {
+	for _, failIPv6 := range []bool{false, true} {
+		t.Run(fmt.Sprintf("failIPv6=%t", failIPv6), func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				c, mockIPTables := newSNATRuleTestClient(t)
+				initial := make(chan struct{})
+				restoreErr := fmt.Errorf("restore failed")
+				gomock.InOrder(
+					mockIPTables.EXPECT().Restore(gomock.Any(), false, false),
+					mockIPTables.EXPECT().Restore(gomock.Any(), false, true).DoAndReturn(func(string, bool, bool) error {
+						close(initial)
+						return nil
+					}),
+				)
+				// A single-stack add and delete succeed, while the same failure blocks a dual-stack add.
+				mockIPTables.EXPECT().Restore(gomock.Any(), false, failIPv6).Return(restoreErr).Times(3)
+				mockIPTables.EXPECT().Restore(gomock.Any(), false, !failIPv6).Times(3)
+				startSNATRuleTestClient(t, c)
+				<-initial
+				ipv4, ipv6 := net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")
+				ip := ipv6
+				if failIPv6 {
+					ip = ipv4
+				}
+				require.NoError(t, c.AddSNATRules([]net.IP{ip}, 10))
+				require.NoError(t, c.DeleteSNATRules(10))
+				require.ErrorIs(t, c.AddSNATRules([]net.IP{ipv4, ipv6}, 10), restoreErr)
+			})
+		})
+	}
+}
+
 func TestSyncIPTablesSharedSNATMark(t *testing.T) {
 	c, mockIPTables := newSNATRuleTestClient(t)
 	c.markToSNATIPs.Store(uint32(10), []net.IP{net.ParseIP("192.0.2.10"), net.ParseIP("2001:db8::10")})
@@ -3707,12 +3755,13 @@ func TestEgressRoutesPartialFailure(t *testing.T) {
 	localRoute := &netlink.Route{Dst: ip.MustParseCIDR("2001:db8::/64"), Scope: netlink.SCOPE_LINK, LinkIndex: 10, Table: int(tableID)}
 	defaultRoute := &netlink.Route{Gw: net.ParseIP("2001:db8::1"), LinkIndex: 10, Table: int(tableID)}
 	addErr, deleteErr := fmt.Errorf("adding default route failed"), fmt.Errorf("deleting subnet route failed")
+	checkLock := func(*netlink.Route) { assertEgressRoutingMutexHeld(t, c) }
 	gomock.InOrder(
-		mockNetlink.EXPECT().RouteReplace(localRoute),
+		mockNetlink.EXPECT().RouteReplace(localRoute).Do(checkLock),
 		mockNetlink.EXPECT().RouteReplace(defaultRoute).Return(addErr),
 		mockNetlink.EXPECT().RouteDel(localRoute).Return(deleteErr),
-		mockNetlink.EXPECT().RouteDel(localRoute),
-		mockNetlink.EXPECT().RouteDel(defaultRoute).Return(unix.ESRCH),
+		mockNetlink.EXPECT().RouteDel(localRoute).Do(checkLock).Return(fmt.Errorf("subnet route: %w", unix.ESRCH)),
+		mockNetlink.EXPECT().RouteDel(defaultRoute).Return(unix.ENOENT),
 	)
 	require.ErrorIs(t, c.AddEgressRoutes(tableID, 10, defaultRoute.Gw, 64), addErr)
 	_, exists := c.egressRoutes.Load(tableID)
@@ -3744,8 +3793,9 @@ func TestEgressRule(t *testing.T) {
 			rule.Mark = mark
 			rule.Mask = ptr.To(types.SNATIPMarkMask)
 			rule.Family = netlink.FAMILY_V4
-			mockNetlink.EXPECT().RuleAdd(rule)
-			mockNetlink.EXPECT().RuleDel(rule).Return(tc.deleteErr)
+			checkLock := func(*netlink.Rule) { assertEgressRoutingMutexHeld(t, c) }
+			mockNetlink.EXPECT().RuleAdd(rule).Do(checkLock)
+			mockNetlink.EXPECT().RuleDel(rule).Do(checkLock).Return(tc.deleteErr)
 			require.NoError(t, c.AddEgressRule(tableID, mark, false))
 			require.NoError(t, c.DeleteEgressRule(tableID, mark, false))
 			_, exists := c.egressRules.Load(generateRuleKey(rule))
