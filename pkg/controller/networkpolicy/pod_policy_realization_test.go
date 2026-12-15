@@ -500,6 +500,21 @@ func TestRuleAppliedToGroups(t *testing.T) {
 			expected: []string{"atg1", "atg3"},
 		},
 		{
+			// The policy-level AppliedToGroups of a policy applied per rule are not sent to the
+			// agent, so a rule without AppliedToGroups does not inherit them: the agent would
+			// never receive a rule for atg3, and would wait for one forever.
+			name: "applied per rule, rules with and without AppliedToGroups",
+			policy: &antreatypes.NetworkPolicy{
+				AppliedToPerRule: true,
+				AppliedToGroups:  []string{"atg1", "atg3"},
+				Rules: []controlplane.NetworkPolicyRule{
+					{AppliedToGroups: []string{"atg1"}},
+					{},
+				},
+			},
+			expected: []string{"atg1"},
+		},
+		{
 			name: "no rule",
 			policy: &antreatypes.NetworkPolicy{
 				AppliedToGroups: []string{"atg1"},

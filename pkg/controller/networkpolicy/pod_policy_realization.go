@@ -147,12 +147,14 @@ func (n *NetworkPolicyController) GetPodPolicyRealization(namespace, name string
 
 // ruleAppliedToGroups returns the AppliedToGroups among the given ones that a rule of the given
 // internal NetworkPolicy applies to. A rule without AppliedToGroups applies to the AppliedToGroups of
-// the policy, as on the agent.
+// the policy, as on the agent, unless the policy is applied per rule: the AppliedToGroups of such a
+// policy are only used for indexing and span calculation, so they are not sent to the agent, and a
+// rule without AppliedToGroups applies to none (see store.ToNetworkPolicyMsg).
 func ruleAppliedToGroups(policy *antreatypes.NetworkPolicy, appliedToGroups sets.Set[string]) []string {
 	used := sets.New[string]()
 	for i := range policy.Rules {
 		ruleGroups := policy.Rules[i].AppliedToGroups
-		if len(ruleGroups) == 0 {
+		if len(ruleGroups) == 0 && !policy.AppliedToPerRule {
 			ruleGroups = policy.AppliedToGroups
 		}
 		for _, group := range ruleGroups {

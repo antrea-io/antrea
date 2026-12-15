@@ -600,12 +600,16 @@ func TestPodPolicyWaiterProcessPodUpdate(t *testing.T) {
 		assert.Contains(t, tc.waiter.waiting, "containerC")
 		assert.Contains(t, tc.waiter.waiting, "containerD")
 
-		// An interface that is not going to be created is forgotten explicitly.
+		// An interface that the CNI server gives up on is forgotten explicitly, whether or not it
+		// has been created: if its deletion fails, no Pod update event is published for it.
 		tc.waiter.Forget("containerD")
 		assert.NotContains(t, tc.waiter.waiting, "containerD")
-		// Forget does nothing for an interface that has been created.
 		tc.waiter.Forget("containerC")
-		assert.Contains(t, tc.waiter.waiting, "containerC")
+		assert.NotContains(t, tc.waiter.waiting, "containerC")
+		// Forget does nothing for an interface that is not tracked.
+		tc.waiter.Forget("containerC")
+		tc.waiter.Forget("unknown")
+		assert.Empty(t, tc.waiter.waiting)
 	})
 }
 

@@ -88,7 +88,8 @@ type PodPolicyRealizationWaiter interface {
 	// another goroutine, when they may have been realized.
 	CheckPodPolicyRealization(podNamespace, podName string, podUID k8stypes.UID, containerID string, onRealized func()) (time.Duration, error)
 	// ForgetPodPolicyWait stops tracking the Pod interface owned by the given container, for
-	// which WaitForPodPoliciesReceived has succeeded, when it is not going to be created.
+	// which WaitForPodPoliciesReceived has succeeded, when the CNI Add request gives up on it,
+	// whether or not the interface has been created.
 	ForgetPodPolicyWait(containerID string)
 }
 

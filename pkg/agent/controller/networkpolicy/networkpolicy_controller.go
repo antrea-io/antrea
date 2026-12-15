@@ -919,7 +919,8 @@ func (c *Controller) CheckPodPolicyRealization(podNamespace, podName string, pod
 }
 
 // ForgetPodPolicyWait stops tracking the interface of the given container, for which
-// WaitForPodPoliciesReceived has been called, when it is not going to be created.
+// WaitForPodPoliciesReceived has been called, when the CNI server gives up on it, whether or not the
+// interface has been created.
 func (c *Controller) ForgetPodPolicyWait(containerID string) {
 	if c.podPolicyWaiter == nil {
 		return

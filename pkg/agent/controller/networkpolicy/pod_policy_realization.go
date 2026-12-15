@@ -243,8 +243,13 @@ func (w *podPolicyWaiter) watch(iface *waitingInterface, onRealized func()) {
 			if w.check(iface, true) == nil {
 				w.mutex.Lock()
 				iface.watching = false
+				// The interface may have been unregistered while it was being checked, in
+				// which case the caller must not be notified, see Check.
+				stillWaiting := w.waiting[iface.containerID] == iface
 				w.mutex.Unlock()
-				onRealized()
+				if stillWaiting {
+					onRealized()
+				}
 				return
 			}
 			select {
@@ -257,13 +262,16 @@ func (w *podPolicyWaiter) watch(iface *waitingInterface, onRealized func()) {
 	}()
 }
 
-// Forget stops tracking the Pod interface owned by containerID, which is not going to be created.
-// The CNI server calls it when it gives up on setting up an interface it has waited for before
-// creating it.
+// Forget stops tracking the Pod interface owned by containerID, whether or not it has been created.
+// The CNI server calls it when it gives up on setting up an interface it has waited for, as the
+// sandbox is not going to be set up again with the same container ID. An interface that has been
+// created is also unregistered when it is deleted, but this is not guaranteed to happen right away:
+// the deletion can fail, in which case no Pod update event is published for it, and the interface
+// would otherwise remain tracked, along with its goroutine fetching from antrea-controller.
 func (w *podPolicyWaiter) Forget(containerID string) {
 	w.mutex.Lock()
 	defer w.mutex.Unlock()
-	if iface, exists := w.waiting[containerID]; exists && iface.preCreation {
+	if iface, exists := w.waiting[containerID]; exists {
 		w.unregisterLocked(iface, false)
 	}
 }
