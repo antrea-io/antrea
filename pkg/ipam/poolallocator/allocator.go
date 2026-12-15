@@ -103,6 +103,8 @@ func (a *IPPoolAllocator) retryPoolStatusUpdate(update func(*v1beta1.IPPool) err
 // retryPoolStatusUpdateWithValidation retries IPPool status updates on conflicts. needsLiveRead
 // checks the initial cached snapshot before passing it to update; conflict retries always read
 // from the API server. A nil needsLiveRead permits using the initial cached snapshot directly.
+// If update returns ErrPoolExhausted on a cached snapshot, it fetches a live snapshot from the
+// API server once to avoid false exhaustion caused by informer cache lag after recent releases.
 func (a *IPPoolAllocator) retryPoolStatusUpdateWithValidation(
 	needsLiveRead func(*v1beta1.IPPool) bool, update func(*v1beta1.IPPool) error,
 ) error {
@@ -110,13 +112,17 @@ func (a *IPPoolAllocator) retryPoolStatusUpdateWithValidation(
 	return retry.RetryOnConflict(ipPoolStatusRetry, func() error {
 		var pool *v1beta1.IPPool
 		var err error
+		liveRead := isRetry
 		if !isRetry {
 			pool, err = a.getPool()
 			if err != nil {
 				return err
 			}
+			if needsLiveRead != nil && needsLiveRead(pool) {
+				liveRead = true
+			}
 		}
-		if isRetry || (needsLiveRead != nil && needsLiveRead(pool)) {
+		if liveRead {
 			// Fetch the IPPool from the API server after a conflict, or when the caller
 			// needs to validate potentially stale cached state.
 			pool, err = a.crdClient.CrdV1beta1().IPPools().Get(context.TODO(), a.ipPoolName, metav1.GetOptions{})
@@ -125,7 +131,15 @@ func (a *IPPoolAllocator) retryPoolStatusUpdateWithValidation(
 		if err != nil {
 			return err
 		}
-		return update(pool)
+		err = update(pool)
+		if !liveRead && errors.Is(err, ErrPoolExhausted) {
+			pool, err = a.crdClient.CrdV1beta1().IPPools().Get(context.TODO(), a.ipPoolName, metav1.GetOptions{})
+			if err != nil {
+				return err
+			}
+			return update(pool)
+		}
+		return err
 	})
 }
 
