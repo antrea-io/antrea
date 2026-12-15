@@ -48,11 +48,6 @@ const (
 	agentInfoResourceKind = "AntreaAgentInfo"
 )
 
-var (
-	keyFunc      = cache.DeletionHandlingMetaNamespaceKeyFunc
-	splitKeyFunc = cache.SplitMetaNamespaceKey
-)
-
 type controllerMonitor struct {
 	client       clientset.Interface
 	nodeInformer coreinformers.NodeInformer
@@ -66,8 +61,7 @@ type controllerMonitor struct {
 
 	externalNodeEnabled bool
 
-	nodeQueue         workqueue.TypedRateLimitingInterface[string]
-	externalNodeQueue workqueue.TypedRateLimitingInterface[string]
+	queue workqueue.TypedRateLimitingInterface[string]
 
 	querier controllerquerier.ControllerQuerier
 	// controllerCRD is the desired state of controller monitoring CRD which controllerMonitor expects.
@@ -87,10 +81,10 @@ func NewControllerMonitor(
 		nodeInformer:     nodeInformer,
 		nodeLister:       nodeInformer.Lister(),
 		nodeListerSynced: nodeInformer.Informer().HasSynced,
-		nodeQueue: workqueue.NewTypedRateLimitingQueueWithConfig(
+		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
 			workqueue.NewTypedItemExponentialFailureRateLimiter[string](minRetryDelay, maxRetryDelay),
 			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "node",
+				Name: "agentInfo",
 			},
 		),
 		querier:             querier,
@@ -107,12 +101,6 @@ func NewControllerMonitor(
 		m.externalNodeInformer = externalNodeInformer
 		m.externalNodeLister = externalNodeInformer.Lister()
 		m.externalNodeListerSynced = externalNodeInformer.Informer().HasSynced
-		m.externalNodeQueue = workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.NewTypedItemExponentialFailureRateLimiter[string](minRetryDelay, maxRetryDelay),
-			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "externalNode",
-			},
-		)
 		externalNodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
 			AddFunc:    m.enqueueExternalNode,
 			UpdateFunc: nil,
@@ -147,10 +135,7 @@ func (monitor *controllerMonitor) Run(stopCh <-chan struct{}) {
 	}
 	monitor.deleteStaleAgentCRDs()
 	for i := 0; i < defaultWorkers; i++ {
-		go wait.Until(monitor.nodeWorker, time.Second, stopCh)
-		if monitor.externalNodeEnabled {
-			go wait.Until(monitor.externalNodeWorker, time.Second, stopCh)
-		}
+		go wait.Until(monitor.worker, time.Second, stopCh)
 	}
 
 	<-stopCh
@@ -216,14 +201,14 @@ func (monitor *controllerMonitor) deleteStaleAgentCRDs() {
 		ResourceVersion: "0",
 	})
 	if err != nil {
-		klog.ErrorS(err, "Failed to list agent monitoring CRDs")
+		klog.ErrorS(err, "Failed to list AntreaAgentInfo CRs")
 		return
 	}
 	existingNames := sets.New[string]()
 	for _, crd := range crds.Items {
 		existingNames.Insert(crd.Name)
 	}
-	// Delete stale agent monitoring CRD based on existing Nodes and ExternalNodes.
+	// Delete stale AntreaAgentInfo CRs based on existing Nodes and ExternalNodes.
 	expectedNames := sets.New[string]()
 	nodes, err := monitor.nodeLister.List(labels.Everything())
 	if err != nil {
@@ -245,7 +230,10 @@ func (monitor *controllerMonitor) deleteStaleAgentCRDs() {
 	}
 	staleSet := existingNames.Difference(expectedNames)
 	for _, name := range sets.List(staleSet) {
-		monitor.deleteAgentCRD(name)
+		if err := monitor.deleteAgentCRD(name); err != nil {
+			klog.ErrorS(err, "Failed to delete stale AntreaAgentInfo CR", "name", name)
+			monitor.queue.AddRateLimited(name)
+		}
 	}
 }
 
@@ -263,9 +251,7 @@ func (monitor *controllerMonitor) enqueueNode(obj interface{}) {
 			return
 		}
 	}
-
-	key, _ := keyFunc(node)
-	monitor.nodeQueue.Add(key)
+	monitor.queue.Add(node.Name)
 }
 
 func (monitor *controllerMonitor) enqueueExternalNode(obj interface{}) {
@@ -282,102 +268,73 @@ func (monitor *controllerMonitor) enqueueExternalNode(obj interface{}) {
 			return
 		}
 	}
-	key, _ := keyFunc(en)
-	monitor.externalNodeQueue.Add(key)
+	monitor.queue.Add(en.Name)
 }
 
-func (n *controllerMonitor) nodeWorker() {
-	for n.processNextNodeWorkItem() {
+func (monitor *controllerMonitor) worker() {
+	for monitor.processNextWorkItem() {
 	}
 }
 
-func (n *controllerMonitor) externalNodeWorker() {
-	for n.processNextExternalNodeWorkItem() {
-	}
-}
-
-func (c *controllerMonitor) processNextNodeWorkItem() bool {
-	key, quit := c.nodeQueue.Get()
+func (monitor *controllerMonitor) processNextWorkItem() bool {
+	name, quit := monitor.queue.Get()
 	if quit {
 		return false
 	}
-	defer c.nodeQueue.Done(key)
+	defer monitor.queue.Done(name)
 
-	if err := c.syncNode(key); err == nil {
+	if err := monitor.syncAgentInfo(name); err == nil {
 		// If no error occurs we Forget this item so it does not get queued again until
 		// another change happens.
-		c.nodeQueue.Forget(key)
+		monitor.queue.Forget(name)
 	} else {
 		// Put the item back on the workqueue to handle any transient errors.
-		c.nodeQueue.AddRateLimited(key)
-		klog.ErrorS(err, "Error syncing Node", "Node", key)
+		monitor.queue.AddRateLimited(name)
+		klog.ErrorS(err, "Error syncing AntreaAgentInfo", "name", name)
 	}
 	return true
 }
 
-func (c *controllerMonitor) processNextExternalNodeWorkItem() bool {
-	key, quit := c.externalNodeQueue.Get()
-	if quit {
-		return false
-	}
-	defer c.externalNodeQueue.Done(key)
-
-	if err := c.syncExternalNode(key); err == nil {
-		// If no error occurs we Forget this item so it does not get queued again until
-		// another change happens.
-		c.externalNodeQueue.Forget(key)
-	} else {
-		// Put the item back on the workqueue to handle any transient errors.
-		c.externalNodeQueue.AddRateLimited(key)
-		klog.ErrorS(err, "Error syncing ExternalNode", "ExternalNode", key)
-	}
-	return true
-}
-
-func (c *controllerMonitor) syncNode(key string) error {
-	_, name, err := splitKeyFunc(key)
+func (monitor *controllerMonitor) syncAgentInfo(name string) error {
+	exists, err := monitor.nodeExists(name)
 	if err != nil {
-		// This err should not occur.
 		return err
 	}
-	_, err = c.nodeLister.Get(name)
-	if err != nil {
-		if errors.IsNotFound(err) {
-			return c.deleteAgentCRD(name)
-		} else {
-			return err
-		}
+	if !exists {
+		return monitor.deleteAgentCRD(name)
 	}
-	return c.createAgentCRD(name)
-
+	return monitor.createAgentCRD(name)
 }
 
-func (c *controllerMonitor) syncExternalNode(key string) error {
-	namespace, name, err := splitKeyFunc(key)
-	if err != nil {
-		// This err should not occur.
-		return err
+func (monitor *controllerMonitor) nodeExists(name string) (bool, error) {
+	if _, err := monitor.nodeLister.Get(name); err == nil {
+		return true, nil
+	} else if !errors.IsNotFound(err) {
+		return false, err
 	}
-	_, err = c.externalNodeLister.ExternalNodes(namespace).Get(name)
+	if !monitor.externalNodeEnabled {
+		return false, nil
+	}
+	externalNodes, err := monitor.externalNodeLister.List(labels.Everything())
 	if err != nil {
-		if errors.IsNotFound(err) {
-			return c.deleteAgentCRD(name)
-		} else {
-			return err
+		return false, err
+	}
+	for _, en := range externalNodes {
+		if en.Name == name {
+			return true, nil
 		}
 	}
-	return c.createAgentCRD(name)
-
+	return false, nil
 }
 
 func (monitor *controllerMonitor) createAgentCRD(name string) error {
-	klog.InfoS("Creating agent monitoring CRD", "name", name)
+	klog.InfoS("Creating AntreaAgentInfo CR", "name", name)
 	agentCRD := new(v1beta1.AntreaAgentInfo)
 	agentCRD.Name = name
 	_, err := monitor.client.CrdV1beta1().AntreaAgentInfos().Create(context.TODO(), agentCRD, metav1.CreateOptions{})
 	if err != nil {
 		if errors.IsAlreadyExists(err) {
-			klog.InfoS("Skipping creating agent monitoring CRD as it already exists", "name", name)
+			klog.InfoS("Skipping creating AntreaAgentInfo CR as it already exists", "name", name)
 		} else {
 			return err
 		}
@@ -386,11 +343,11 @@ func (monitor *controllerMonitor) createAgentCRD(name string) error {
 }
 
 func (monitor *controllerMonitor) deleteAgentCRD(name string) error {
-	klog.InfoS("Deleting agent monitoring CRD", "name", name)
+	klog.InfoS("Deleting AntreaAgentInfo CR", "name", name)
 	err := monitor.client.CrdV1beta1().AntreaAgentInfos().Delete(context.TODO(), name, metav1.DeleteOptions{})
 	if err != nil {
 		if errors.IsNotFound(err) {
-			klog.InfoS("Skipping deleting agent monitoring CRD as it is not found", "name", name)
+			klog.InfoS("Skipping deleting AntreaAgentInfo CR as it is not found", "name", name)
 		} else {
 			return err
 		}
