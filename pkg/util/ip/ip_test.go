@@ -30,6 +30,70 @@ func newCIDR(cidrStr string) *net.IPNet {
 	return tmpIPNet
 }
 
+func TestNormalizeCIDR(t *testing.T) {
+	tests := []struct {
+		input   string
+		want    string
+		wantErr bool
+	}{
+		{
+			input: "1.1.1.1",
+			want:  "1.1.1.1/32",
+		},
+		{
+			input: "fec0:0000::1111",
+			want:  "fec0::1111/128",
+		},
+		{
+			input: "10.0.0.1/24",
+			want:  "10.0.0.0/24",
+		},
+		{
+			input: "2001:db8::1/64",
+			want:  "2001:db8::/64",
+		},
+		{
+			input: "192.168.0.0/16",
+			want:  "192.168.0.0/16",
+		},
+		{
+			input: "2001:db8::/64",
+			want:  "2001:db8::/64",
+		},
+		{
+			input: "10.0.0.1/0",
+			want:  "0.0.0.0/0",
+		},
+		{
+			input: "2001:db8::1/0",
+			want:  "::/0",
+		},
+		{
+			input:   "",
+			wantErr: true,
+		},
+		{
+			input:   "invalid",
+			wantErr: true,
+		},
+		{
+			input:   "10.0.0.1/33",
+			wantErr: true,
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.input, func(t *testing.T) {
+			got, err := NormalizeCIDR(tt.input)
+			if tt.wantErr {
+				assert.Error(t, err)
+			} else {
+				assert.NoError(t, err)
+			}
+			assert.Equal(t, tt.want, got)
+		})
+	}
+}
+
 func TestIPFamilyForAddress(t *testing.T) {
 	tests := []struct {
 		name string

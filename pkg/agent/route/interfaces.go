@@ -111,7 +111,7 @@ type Interface interface {
 	// ClearConntrackEntryForService deletes a conntrack entry for a Service connection.
 	ClearConntrackEntryForService(svcIP net.IP, svcPort uint16, endpointIP net.IP, protocol binding.Protocol) error
 
-	// AddOrUpdateNodeNetworkPolicyIPSet adds or updates ipset created for NodeNetworkPolicy.
+	// AddOrUpdateNodeNetworkPolicyIPSet reconciles a NodeNetworkPolicy ipset. Entries must be canonical CIDRs.
 	AddOrUpdateNodeNetworkPolicyIPSet(ipsetName string, ipsetEntries sets.Set[string], isIPv6 bool) error
 
 	// DeleteNodeNetworkPolicyIPSet deletes ipset created for NodeNetworkPolicy.

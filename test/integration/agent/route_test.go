@@ -1052,3 +1052,31 @@ func TestIPv6RoutesAndNeighbors(t *testing.T) {
 		assert.Equal(t, "", output, "expected no routes to %s", peerCIDR)
 	}
 }
+
+func TestNodeNetworkPolicyIPSetAfterRestart(t *testing.T) {
+	skipIfNotInContainer(t)
+
+	const setName = "ANTREA-POL-RESTARTTEST-4"
+	ipsetClient := ipset.NewClient()
+	require.NoError(t, ipsetClient.DestroyIPSet(setName))
+	t.Cleanup(func() {
+		assert.NoError(t, ipsetClient.DestroyIPSet(setName))
+	})
+	networkConfig := &config.NetworkConfig{TrafficEncapMode: config.TrafficEncapModeNetworkPolicyOnly, IPv4Enabled: true}
+
+	// The previous Agent instance realized the ipset with members {A, B}.
+	prevRouteClient, err := newTestRouteClient(networkConfig, routeClientOptions{})
+	require.NoError(t, err)
+	require.NoError(t, prevRouteClient.AddOrUpdateNodeNetworkPolicyIPSet(setName, sets.New[string]("10.3.0.1/32", "10.2.0.0/24"), false))
+	entries, err := ipsetClient.ListEntries(setName)
+	require.NoError(t, err)
+	require.ElementsMatch(t, []string{"10.3.0.1", "10.2.0.0/24"}, entries)
+
+	// The new Agent instance starts with an empty cache, and the same rule now has members {A}.
+	routeClient, err := newTestRouteClient(networkConfig, routeClientOptions{})
+	require.NoError(t, err)
+	require.NoError(t, routeClient.AddOrUpdateNodeNetworkPolicyIPSet(setName, sets.New[string]("10.3.0.1/32"), false))
+	entries, err = ipsetClient.ListEntries(setName)
+	require.NoError(t, err)
+	assert.ElementsMatch(t, []string{"10.3.0.1"}, entries, "ipset should only contain the desired members after restart")
+}
