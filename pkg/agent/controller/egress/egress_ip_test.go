@@ -255,6 +255,12 @@ func TestUpdateEgressStatusConflictPreservesNewAssignment(t *testing.T) {
 		apiVersion string
 	}{
 		{
+			name:       "another Node took over after a local failure",
+			ips:        pair,
+			assignErr:  fmt.Errorf("replacement failed"),
+			apiVersion: "v1beta2",
+		},
+		{
 			name: "dual-stack addresses changed",
 			ips:  pair,
 			change: func(egress *crdv1b2.Egress) {
@@ -295,7 +301,9 @@ func TestUpdateEgressStatusConflictPreservesNewAssignment(t *testing.T) {
 			}
 			latest := stale.DeepCopy()
 			latest.ResourceVersion = "2"
-			tt.change(latest)
+			if tt.change != nil {
+				tt.change(latest)
+			}
 			latest.Status = crdv1b2.EgressStatus{EgressIPs: latest.Spec.EgressIPs, EgressNode: fakeNode2}
 			c := newIPGroupTestController(t, latest)
 			conflict := apierrors.NewConflict(crdv1b2.Resource("egresses"), stale.Name, fmt.Errorf("concurrent update"))
@@ -431,6 +439,11 @@ func TestReplaceEgressIPGroup(t *testing.T) {
 			}
 			c.mockIPAssigner.EXPECT().InitIPs(desired)
 			c.egressIPScheduler.schedule()
+			// The Controller can publish the allocation after scheduling but before
+			// the Agent restores the previously assigned IPs.
+			allocated := egress.DeepCopy()
+			allocated.Status.Conditions = []metav1.Condition{{Type: crdv1b2.IPAllocated, Status: metav1.ConditionTrue}}
+			require.NoError(t, c.egressInformer.GetIndexer().Update(allocated))
 			require.NoError(t, c.replaceEgressIPs())
 			if missing {
 				assert.Empty(t, c.egressIPGroups)
@@ -444,6 +457,35 @@ func TestReplaceEgressIPGroup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestReplaceEgressIPsAfterAllocationChanges(t *testing.T) {
+	ips := []string{fakeLocalEgressIP1, fakeLocalEgressIPv6}
+	pool := &crdv1b2.ExternalIPPool{ObjectMeta: metav1.ObjectMeta{Name: fakeExternalIPPool}}
+	egress := &crdv1b2.Egress{
+		ObjectMeta: metav1.ObjectMeta{Name: "dual"},
+		Spec:       crdv1b2.EgressSpec{EgressIPs: ips, ExternalIPPool: pool.Name},
+		Status: crdv1b2.EgressStatus{
+			EgressIPs: ips, EgressNode: fakeNode,
+			Conditions: []metav1.Condition{{Type: crdv1b2.IPAllocated, Status: metav1.ConditionFalse}},
+		},
+	}
+	owner := egress.DeepCopy()
+	owner.Name = "owner"
+	owner.Status = crdv1b2.EgressStatus{
+		Conditions: []metav1.Condition{{Type: crdv1b2.IPAllocated, Status: metav1.ConditionTrue}},
+	}
+	c := newIPGroupTestController(t, egress, owner, pool)
+	c.egressIPScheduler.schedule()
+	require.ErrorContains(t, c.egressIPScheduler.getScheduleResult(egress.Name).err, "conflict with Egress owner")
+
+	// The reservation transfers before the scheduler handles the informer events.
+	require.NoError(t, c.egressInformer.GetIndexer().Delete(owner))
+	allocated := egress.DeepCopy()
+	allocated.Status.Conditions[0].Status = metav1.ConditionTrue
+	require.NoError(t, c.egressInformer.GetIndexer().Update(allocated))
+	c.mockIPAssigner.EXPECT().InitIPs(map[string]*crdv1b2.SubnetInfo{ips[0]: nil, ips[1]: nil})
+	require.NoError(t, c.replaceEgressIPs())
 }
 
 func TestSyncEgressIPGroupLosesOneFamily(t *testing.T) {
@@ -476,10 +518,17 @@ func TestSyncEgressIPGroupLosesOneFamily(t *testing.T) {
 			require.NoError(t, c.syncEgress(egress.Name))
 
 			if managed {
+				stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, fakeNode, stored.Status.EgressNode)
+				require.NoError(t, c.egressInformer.GetIndexer().Update(stored))
 				// Assignment can fail even while both addresses and the realized datapath are intact.
 				assignErr := fmt.Errorf("assignment temporarily unavailable")
-				c.mockIPAssigner.EXPECT().AssignIP(ips[0], nil, true).Return(false, assignErr)
+				c.mockIPAssigner.EXPECT().AssignIP(ips[0], nil, false).Return(false, assignErr)
 				require.ErrorIs(t, c.syncEgress(egress.Name), assignErr)
+				after, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Equal(t, stored.Status, after.Status)
 				state, _ := c.getEgressState(egress.Name)
 				require.True(t, state.ofPorts.Has(1))
 				require.Equal(t, uint32(1), state.mark)
@@ -493,26 +542,26 @@ func TestSyncEgressIPGroupLosesOneFamily(t *testing.T) {
 				state.ipDetectionStartTime = time.Now().Add(-egressIPDetectionGracePeriod)
 			} else {
 				expectedError = "replacement failed"
-				c.mockIPAssigner.EXPECT().AssignIP(ips[0], nil, true).Return(false, nil)
-				c.mockIPAssigner.EXPECT().AssignIP(ips[1], nil, true).Return(false, fmt.Errorf("replacement failed"))
+				c.mockIPAssigner.EXPECT().AssignIP(ips[0], nil, false).Return(false, nil)
+				c.mockIPAssigner.EXPECT().AssignIP(ips[1], nil, false).Return(false, fmt.Errorf("replacement failed"))
 			}
 			c.mockOFClient.EXPECT().UninstallSNATMarkFlows(uint32(1))
 			c.mockOFClient.EXPECT().UninstallPodSNATFlows(uint32(1))
 			c.mockOFClient.EXPECT().UninstallEgressQoS(uint32(1))
 			require.ErrorContains(t, c.syncEgress(egress.Name), expectedError)
-			if !managed {
-				stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
-				require.NoError(t, err)
-				condition := meta.FindStatusCondition(stored.Status.Conditions, crdv1b2.IPAssigned)
-				require.NotNil(t, condition)
-				assert.Equal(t, metav1.ConditionFalse, condition.Status)
-				assert.Contains(t, condition.Message, expectedError)
-			}
+			stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Empty(t, stored.Status.EgressNode)
+			assert.Empty(t, stored.Status.EgressIPs)
+			condition := meta.FindStatusCondition(stored.Status.Conditions, crdv1b2.IPAssigned)
+			require.NotNil(t, condition)
+			assert.Equal(t, metav1.ConditionFalse, condition.Status)
+			assert.Contains(t, condition.Message, expectedError)
 			state, exists := c.getEgressState(egress.Name)
 			require.True(t, exists)
 			assert.Empty(t, state.ofPorts)
 			assert.Nil(t, c.egressIPGroups[egressIPGroupKey(ips)].rateLimitMeter)
-			_, err := c.GetEgressIPByMark(1, false)
+			_, err = c.GetEgressIPByMark(1, false)
 			require.Error(t, err)
 		})
 	}
@@ -983,6 +1032,38 @@ func TestSyncEgressWaitsForUpdatedSchedule(t *testing.T) {
 	require.NoError(t, c.egressInformer.GetIndexer().Update(updated))
 	require.NoError(t, c.syncEgress(egress.Name))
 	assert.Empty(t, c.egressIPGroups, "the old result must not assign an IP using the new pool")
+}
+
+func TestScheduleRespectsPoolReservation(t *testing.T) {
+	for _, tc := range []struct {
+		name, ipv4 string
+	}{
+		{"partial overlap", fakeLocalEgressIP2},
+		{"same pair in reverse order", fakeLocalEgressIP1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			first := &crdv1b2.Egress{
+				ObjectMeta: metav1.ObjectMeta{Name: "a"},
+				Spec:       crdv1b2.EgressSpec{EgressIPs: []string{fakeLocalEgressIP1, fakeLocalEgressIPv6}, ExternalIPPool: fakeExternalIPPool},
+			}
+			owner := first.DeepCopy()
+			owner.Name = "b"
+			owner.Spec.EgressIPs = []string{"2001:0db8::10", tc.ipv4}
+			owner.Status.Conditions = []metav1.Condition{{Type: crdv1b2.IPAllocated, Status: metav1.ConditionTrue}}
+			c := newIPGroupTestController(t, first, owner)
+			s := c.egressIPScheduler
+			s.schedule()
+			denied := first.DeepCopy()
+			denied.Status.Conditions = []metav1.Condition{{Type: crdv1b2.IPAllocated, Status: metav1.ConditionFalse}}
+			require.NoError(t, c.egressInformer.GetIndexer().Update(denied))
+			s.updateEgress(first, denied)
+			require.Equal(t, 1, s.queue.Len())
+			require.False(t, s.getScheduleResult(first.Name).matches(denied))
+			s.schedule()
+			assert.ErrorContains(t, s.getScheduleResult(first.Name).err, "conflict with Egress b")
+			assert.Equal(t, fakeNode, s.getScheduleResult(owner.Name).node)
+		})
+	}
 }
 
 func TestConflictingEgressClaims(t *testing.T) {

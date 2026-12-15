@@ -23,6 +23,8 @@ import (
 	"sync/atomic"
 
 	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/meta"
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
 	"k8s.io/apimachinery/pkg/util/sets"
 	corev1informers "k8s.io/client-go/informers/core/v1"
@@ -195,7 +197,7 @@ func (s *egressIPScheduler) updateEgress(old, cur interface{}) {
 		return
 	}
 	// An informer relist may report a recreation as an update with an identical spec.
-	if oldEgress.UID == curEgress.UID && slices.Equal(oldEgress.Spec.EgressIPs, curEgress.Spec.EgressIPs) && oldEgress.Spec.ExternalIPPool == curEgress.Spec.ExternalIPPool {
+	if sameSchedulingInputs(oldEgress, curEgress) {
 		return
 	}
 	s.queue.Add(workItem)
@@ -268,9 +270,40 @@ func (s *egressIPScheduler) getScheduleResult(name string) *scheduleResult {
 }
 
 func (r *scheduleResult) matches(egress *crdv1b2.Egress) bool {
-	return r != nil && r.egress.UID == egress.UID &&
-		r.egress.Spec.ExternalIPPool == egress.Spec.ExternalIPPool &&
-		slices.Equal(r.egress.Spec.EgressIPs, egress.Spec.EgressIPs)
+	return r != nil && sameSchedulingInputs(r.egress, egress)
+}
+
+func sameSchedulingInputs(a, b *crdv1b2.Egress) bool {
+	return a.UID == b.UID && a.Spec.ExternalIPPool == b.Spec.ExternalIPPool &&
+		slices.Equal(a.Spec.EgressIPs, b.Spec.EgressIPs) && allocationStatus(a) == allocationStatus(b)
+}
+
+func allocationStatus(egress *crdv1b2.Egress) metav1.ConditionStatus {
+	if egress.Spec.ExternalIPPool != "" {
+		if condition := meta.FindStatusCondition(egress.Status.Conditions, crdv1b2.IPAllocated); condition != nil {
+			return condition.Status
+		}
+	}
+	return metav1.ConditionUnknown
+}
+
+type poolIP struct{ pool, ip string }
+
+// Concurrent requests can pass admission together. The allocator may reserve
+// the IPs for a later Egress, independently of scheduling priority.
+func allocatedPoolIPs(egresses []*crdv1b2.Egress) map[poolIP]string {
+	reservations := make(map[poolIP]string)
+	for _, peer := range egresses {
+		if allocationStatus(peer) != metav1.ConditionTrue {
+			continue
+		}
+		for _, value := range peer.Spec.EgressIPs {
+			if ip := net.ParseIP(value); ip != nil {
+				reservations[poolIP{peer.Spec.ExternalIPPool, ip.String()}] = peer.Name
+			}
+		}
+	}
+	return reservations
 }
 
 // EgressesByCreationTimestamp sorts a list of Egresses by creation timestamp.
@@ -330,25 +363,24 @@ func (s *egressIPScheduler) getMaxEgressIPsByNode(nodeName string) int {
 	return s.maxEgressIPsPerNode
 }
 
-// schedule uses consistent hashing to select an eligible Node for each Egress IP group.
+// scheduleEgresses uses consistent hashing to select an eligible Node for each Egress IP group.
 // It considers older Egresses first when accounting for Node capacity and choosing the hash key
-// for equivalent single-IP spellings in the same pool. It notifies subscribers of changed results.
+// for equivalent single-IP spellings in the same pool.
 //
 // Note that it's possible that different agents decide different IP - Node assignment because their caches of Egress or
 // the states of memberlist cluster are inconsistent at a moment. But all agents should get the same schedule results
 // and correct IP assignment when their caches converge.
-func (s *egressIPScheduler) schedule() {
-	var egressesToUpdate []string
+func (s *egressIPScheduler) scheduleEgresses(egresses []*crdv1b2.Egress) map[string]*scheduleResult {
 	newResults := map[string]*scheduleResult{}
 	nodeToIPs := map[string]sets.Set[string]{}
 	type claim struct {
 		group, pool, owner, hashKey string
 	}
 	claims := make(map[string]claim)
-	egresses, _ := s.egressLister.List(labels.Everything())
-	// Sort Egresses by creation timestamp to make the result deterministic and prioritize objected created earlier
+	// Sort Egresses by creation timestamp to make the result deterministic and prioritize objects created earlier
 	// when the total capacity is insufficient.
 	sort.Sort(EgressesByCreationTimestamp(egresses))
+	var reservations map[poolIP]string
 egressesLoop:
 	for _, egress := range egresses {
 		if len(egress.Spec.EgressIPs) == 0 {
@@ -372,6 +404,18 @@ egressesLoop:
 		// participate, so every Agent resolves overlap in the same order.
 		group := joinEgressIPGroupKey(canonicalIPs)
 		pool := egress.Spec.ExternalIPPool
+		if allocationStatus(egress) == metav1.ConditionFalse {
+			// Build the lookup only when a failed allocation needs arbitration.
+			if reservations == nil {
+				reservations = allocatedPoolIPs(egresses)
+			}
+			for _, ip := range canonicalIPs {
+				if owner, ok := reservations[poolIP{pool, ip}]; ok {
+					result.err = egressIPClaimError("Egress IPs conflict with Egress " + owner)
+					continue egressesLoop
+				}
+			}
+		}
 		for _, ip := range canonicalIPs {
 			if prev, ok := claims[ip]; ok && (prev.group != group || prev.pool != pool) {
 				result.err = egressIPClaimError("Egress IPs conflict with Egress " + prev.owner)
@@ -427,7 +471,13 @@ egressesLoop:
 		}
 		ips.Insert(canonicalIPs...)
 	}
+	return newResults
+}
 
+func (s *egressIPScheduler) schedule() {
+	egresses, _ := s.egressLister.List(labels.Everything())
+	newResults := s.scheduleEgresses(egresses)
+	var egressesToUpdate []string
 	func() {
 		s.mutex.Lock()
 		defer s.mutex.Unlock()

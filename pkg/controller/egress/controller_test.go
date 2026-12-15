@@ -1173,7 +1173,7 @@ func TestUpdateEgressAllocatedCondition(t *testing.T) {
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			controller := newController(nil, []runtime.Object{tt.inputEgress})
-			controller.updateEgressAllocatedCondition(tt.inputEgress, tt.inputErr)
+			require.NoError(t, controller.updateEgressAllocatedCondition(tt.inputEgress, tt.inputErr))
 			gotEgress, err := controller.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), tt.inputEgress.Name, metav1.GetOptions{})
 			require.NoError(t, err)
 			assert.True(t, k8s.SemanticIgnoringTime.DeepEqual(tt.expectedStatus, gotEgress.Status), "Expected:\n%v\ngot:\n%v", tt.expectedStatus, gotEgress.Status)
@@ -1294,6 +1294,56 @@ func TestSyncEgressIPs(t *testing.T) {
 			checkExternalIPPoolUsed(t, controller, pool.Name, tc.wantUsed)
 		})
 	}
+}
+
+func TestSyncEgressRetriesAllocationStatus(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := newDualStackExternalIPPool("pool")
+		egress := newDualStackEgress("egress", pool.Name, []string{"10.10.10.1", "2001:db8:10::1"})
+		controller := startEgressIPController(t, pool, egress)
+		controller.restoreIPAllocations(nil)
+		client := controller.crdClient.(*fakeversioned.Clientset)
+		writeErr := fmt.Errorf("status write failed")
+		first := true
+		client.Lock()
+		client.PrependReactor("update", "egresses", func(action k8stesting.Action) (bool, runtime.Object, error) {
+			if first && action.GetSubresource() == "status" {
+				first = false
+				return true, nil, writeErr
+			}
+			return false, nil, nil
+		})
+		client.Unlock()
+		require.ErrorIs(t, controller.syncEgress(egress.Name), writeErr)
+		require.NoError(t, controller.syncEgress(egress.Name))
+		stored, err := client.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		assert.True(t, meta.IsStatusConditionTrue(stored.Status.Conditions, v1beta2.IPAllocated))
+	})
+}
+
+func TestEgressAllocationConditionChangeQueuesSync(t *testing.T) {
+	allocated := newDualStackEgress("egress", "pool", []string{"10.10.10.1", "2001:db8:10::1"})
+	allocated.Status.Conditions = []metav1.Condition{{Type: v1beta2.IPAllocated, Status: metav1.ConditionTrue}}
+	failed := allocated.DeepCopy()
+	failed.Status.Conditions[0].Status = metav1.ConditionFalse
+	controller := newController(nil, nil)
+	t.Cleanup(controller.egressGroupStore.Stop)
+	t.Cleanup(controller.queue.ShutDown)
+
+	// A delayed status event must trigger reconciliation even when the spec is unchanged.
+	controller.updateEgress(allocated, failed)
+	require.Equal(t, 1, controller.queue.Len())
+	key, quit := controller.queue.Get()
+	require.False(t, quit)
+	require.Equal(t, allocated.Name, key)
+	controller.queue.Done(key)
+
+	// Agent-only status updates must not enqueue allocation work.
+	assigned := failed.DeepCopy()
+	assigned.Status.EgressNode = "node1"
+	controller.updateEgress(failed, assigned)
+	assert.Zero(t, controller.queue.Len())
 }
 
 func TestSyncEgressIPsRetainsAllocationWithStaleSpec(t *testing.T) {

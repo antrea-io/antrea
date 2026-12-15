@@ -552,14 +552,14 @@ func (c *EgressController) Run(stopCh <-chan struct{}) {
 func (c *EgressController) replaceEgressIPs() error {
 	desiredLocalEgressIPs := map[string]*crdv1b2.SubnetInfo{}
 	egresses, _ := c.egressLister.List(labels.Everything())
+	// InitIPs removes omitted addresses. Evaluate conflicts against the same
+	// snapshot used to select addresses for restoration.
+	results := c.egressIPScheduler.scheduleEgresses(egresses)
 	for _, egress := range egresses {
 		if !isEgressSchedulable(egress) || egress.Status.EgressNode != c.nodeName || len(egress.Status.EgressIPs) == 0 {
 			continue
 		}
-		result := c.egressIPScheduler.getScheduleResult(egress.Name)
-		if !result.matches(egress) {
-			continue
-		}
+		result := results[egress.Name]
 		if _, rejected := result.err.(egressIPClaimError); rejected ||
 			egressIPGroupKey(egress.Spec.EgressIPs) != egressIPGroupKey(egress.Status.EgressIPs) {
 			continue
@@ -965,6 +965,10 @@ func (c *EgressController) updateEgressStatus(egress *crdv1b2.Egress, egressIPs 
 					return err
 				}
 			}
+			// A local failure must not clear an assignment just published by a new owner.
+			if scheduleErr != nil && egressNode == c.nodeName && toUpdate.Status.EgressNode != egress.Status.EgressNode {
+				return nil
+			}
 			if toUpdate.UID != egress.UID || toUpdate.Spec.ExternalIPPool != egress.Spec.ExternalIPPool ||
 				!slices.Equal(toUpdate.Spec.EgressIPs, egress.Spec.EgressIPs) ||
 				!slices.Equal(toUpdate.Spec.IPFamilies, egress.Spec.IPFamilies) {
@@ -1098,14 +1102,18 @@ func (c *EgressController) syncEgress(egressName string) error {
 		c.queue.AddAfter(egressName, egressIPDetectionRetryInterval)
 		return nil
 	}
-	if errors.Is(err, errEgressIPDetectionTimeout) {
-		if desiredNode == "" {
+	if err != nil {
+		timedOut := errors.Is(err, errEgressIPDetectionTimeout)
+		if timedOut && desiredNode == "" {
 			// A Node observing a split manual group can report the colocation failure.
 			desiredNode = c.nodeName
 		}
-		return errors.Join(err, c.updateEgressStatus(egress, nil, desiredNode, err))
-	}
-	if err != nil {
+		// Rollback clears realizedSubnets after removing the Pod flows. Withdraw the
+		// local assignment used by BGP even if AssignIP failed before detection.
+		lostAssignment := egress.Status.EgressNode == c.nodeName && eState.realizedSubnets == nil
+		if desiredNode == c.nodeName && (timedOut || lostAssignment) {
+			return errors.Join(err, c.updateEgressStatus(egress, nil, desiredNode, err))
+		}
 		return err
 	}
 

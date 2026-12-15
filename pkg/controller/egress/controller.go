@@ -499,8 +499,9 @@ func (c *EgressController) syncEgress(key string) error {
 	}
 
 	_, egress, err = c.syncEgressIP(egress)
+	var statusErr error
 	if egress != nil && !errors.IsConflict(err) {
-		c.updateEgressAllocatedCondition(egress, err)
+		statusErr = c.updateEgressAllocatedCondition(egress, err)
 	}
 	if err != nil {
 		return err
@@ -509,7 +510,7 @@ func (c *EgressController) syncEgress(key string) error {
 	egressGroupObj, found, _ := c.egressGroupStore.Get(key)
 	if !found {
 		klog.V(2).InfoS("EgressGroup %s not found", "name", key)
-		return nil
+		return statusErr
 	}
 
 	nodeNames := sets.Set[string]{}
@@ -547,7 +548,8 @@ func (c *EgressController) syncEgress(key string) error {
 	}
 	klog.V(2).InfoS("Updating existing EgressGroup", "name", key, "podNum", podNum, "nodeNum", nodeNames.Len())
 	c.egressGroupStore.Update(updatedEgressGroup)
-	return nil
+	// Retry a failed allocation status write without delaying Pod membership updates.
+	return statusErr
 }
 
 func (c *EgressController) enqueueEgressGroup(key string) {
@@ -582,7 +584,11 @@ func (c *EgressController) updateEgress(old, cur interface{}) {
 		groupSelector := antreatypes.NewGroupSelector("", curEgress.Spec.AppliedTo.PodSelector, curEgress.Spec.AppliedTo.NamespaceSelector, nil, nil)
 		c.groupingInterface.AddGroup(egressGroupType, curEgress.Name, groupSelector)
 	}
-	if oldEgress.GetGeneration() != curEgress.GetGeneration() {
+	// A previous sync may have skipped the status write while the cache still
+	// showed the desired condition. Reconcile when the new condition arrives.
+	oldAllocation := meta.FindStatusCondition(oldEgress.Status.Conditions, egressv1beta2.IPAllocated)
+	curAllocation := meta.FindStatusCondition(curEgress.Status.Conditions, egressv1beta2.IPAllocated)
+	if oldEgress.GetGeneration() != curEgress.GetGeneration() || !compareConditionIgnoringTimestamp(oldAllocation, curAllocation) {
 		c.queue.Add(curEgress.Name)
 	}
 }
@@ -618,7 +624,7 @@ func (c *EgressController) enqueueEgresses(poolName string) {
 	}
 }
 
-func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.Egress, err error) {
+func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.Egress, err error) error {
 	var desiredCondition *metav1.Condition
 	if egress.Spec.ExternalIPPool != "" {
 		ipLabel, successMessage := "EgressIP", "EgressIP is successfully allocated"
@@ -643,16 +649,16 @@ func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.
 			}
 		}
 	}
-	c.setEgressAllocatedCondition(egress, desiredCondition)
+	return c.setEgressAllocatedCondition(egress, desiredCondition)
 }
 
 func (c *EgressController) setEgressAllocatedCondition(
 	egress *egressv1beta2.Egress,
 	desiredCondition *metav1.Condition,
-) {
+) error {
 	toUpdate := egress.DeepCopy()
 	var updateErr, getErr error
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		actualCondition := meta.FindStatusCondition(toUpdate.Status.Conditions, egressv1beta2.IPAllocated)
 		if compareConditionIgnoringTimestamp(actualCondition, desiredCondition) {
 			return nil
@@ -672,11 +678,12 @@ func (c *EgressController) setEgressAllocatedCondition(
 			if toUpdate, getErr = c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{}); getErr != nil {
 				return getErr
 			}
+			if toUpdate.UID != egress.UID || toUpdate.Generation != egress.Generation {
+				return fmt.Errorf("Egress %s changed while updating its allocation status", egress.Name)
+			}
 		}
 		return updateErr
-	}); err != nil {
-		klog.ErrorS(err, "Error updating Egress Status")
-	}
+	})
 }
 
 // compareConditionIgnoringTimestamp compares two conditions ignoring the timestamp
