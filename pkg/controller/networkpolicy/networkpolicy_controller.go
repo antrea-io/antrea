@@ -1054,6 +1054,10 @@ func (n *NetworkPolicyController) Run(stopCh <-chan struct{}) {
 	// Only wait for acnpListerSynced and annpListerSynced when AntreaPolicy feature gate is enabled.
 	if features.DefaultFeatureGate.Enabled(features.AntreaPolicy) {
 		cacheSyncs = append(cacheSyncs, n.acnpListerSynced, n.annpListerSynced, n.cgListerSynced)
+		// The selector of a ClusterGroup or Group with a serviceReference is computed from the
+		// Service (see processServiceReference). A Group synced before the Service is in the
+		// lister would select no Pod until the Service event is processed.
+		cacheSyncs = append(cacheSyncs, n.serviceListerSynced)
 		// The ClusterNetworkPolicy feature gate requires AntreaPolicy to be enabled. We wait for the
 		// Tier cache (an Antrea CRD that is always installed) so that the initial cnpCreationAllowed
 		// sync below observes any existing Tiers. We intentionally do NOT block on cnpListerSynced:
@@ -1064,10 +1068,13 @@ func (n *NetworkPolicyController) Run(stopCh <-chan struct{}) {
 			cacheSyncs = append(cacheSyncs, n.tierListerSynced)
 		}
 	}
+	// No worker may start before the event handlers of the policy and group informers have been
+	// notified of the initial list of their informers. See initialSyncTracker.
+	cacheSyncs = append(cacheSyncs, n.initialPolicySync.handlersSynced)
 	if !cache.WaitForNamedCacheSync(controllerName, stopCh, cacheSyncs...) {
 		return
 	}
-	go n.initialPolicySync.run(stopCh)
+	n.initialPolicySync.setListed()
 	// Start the single goroutine that owns cnpCreationAllowed, and trigger an initial computation
 	// now that the Tier cache is synced. All subsequent updates are driven by Tier add/delete events
 	// through the same goroutine, so the flag is always consistent with the current Tier state.
@@ -1125,10 +1132,9 @@ func (n *NetworkPolicyController) processNextInternalNetworkPolicyWorkItem() boo
 	// example, we do not call Forget if a transient error occurs, instead the item is put back
 	// on the workqueue and attempted again after a back-off period.
 	defer n.internalNetworkPolicyQueue.Done(networkPolicyRef)
-	n.initialPolicySync.policyDequeued(networkPolicyRef)
 	// A policy that fails to be synced is considered processed: its internal NetworkPolicy is in
 	// the state it would be in on an antrea-controller that has not restarted.
-	defer n.initialPolicySync.processed()
+	defer n.initialPolicySync.policyProcessed(networkPolicyRef)
 
 	if err := n.syncInternalNetworkPolicy(&networkPolicyRef); err != nil {
 		// Put the item back on the workqueue to handle any transient errors.

@@ -16,6 +16,7 @@ package networkpolicy
 
 import (
 	"fmt"
+	"sync/atomic"
 	"testing"
 	"testing/synctest"
 	"time"
@@ -296,12 +297,11 @@ func TestGetPodPolicyRealizationWithClusterGroupAppliedTo(t *testing.T) {
 	})
 }
 
-// TestGetPodPolicyRealizationInitialSyncPolicyBeforeGroup verifies that the initial sync waits for an
-// internal NetworkPolicy which is enqueued again after the initial keys have been enqueued. After a
-// restart, a policy applied to a ClusterGroup can be processed before the event handler of the
-// ClusterGroup informer creates the internal Group. The policy then has no AppliedToGroup for the
-// ClusterGroup until the sync of the Group enqueues it again, and the Pods selected by the
-// ClusterGroup must not be reported until then.
+// TestGetPodPolicyRealizationInitialSyncPolicyBeforeGroup verifies that, after a restart, a policy
+// applied to a ClusterGroup is not processed before the event handler of the ClusterGroup informer
+// has created the internal Group. The policy would get no AppliedToGroup for the ClusterGroup until
+// the sync of the Group enqueues it again, and the Pods selected by the ClusterGroup would be reported
+// without the policy in the meantime.
 func TestGetPodPolicyRealizationInitialSyncPolicyBeforeGroup(t *testing.T) {
 	synctest.Test(t, func(t *testing.T) {
 		pod := newLabeledPod("podA", "nsA", "nodeA", map[string]string{"app": "web"}, false)
@@ -323,44 +323,75 @@ func TestGetPodPolicyRealizationInitialSyncPolicyBeforeGroup(t *testing.T) {
 			},
 		}
 		c := newSynctestController(t, []runtime.Object{pod}, nil)
-		startInformers(t, c, false)
+		stopCh := startInformers(t, c, false)
 		waitForProcessing()
-		// The test calls the event handlers and processes the keys itself, in the order that
-		// matters. The informer caches have the objects, but their handlers are not notified.
+		// The test calls the event handlers itself, so that the policy is enqueued before the
+		// internal Group is created. The informer caches have the objects, but their handlers are
+		// not notified.
 		require.NoError(t, c.acnpInformer.Informer().GetIndexer().Add(acnp))
 		require.NoError(t, c.cgInformer.Informer().GetIndexer().Add(cg))
-		tracker := newInitialSyncTracker()
 		registration := &fakeHandlerRegistration{synced: make(chan struct{})}
-		tracker.addHandler(registration, nil)
-		c.initialPolicySync = tracker
-		stopCh := make(chan struct{})
-		defer close(stopCh)
-		go tracker.run(stopCh)
+		c.initialPolicySync = newInitialSyncTracker()
+		c.initialPolicySync.addHandler(registration, nil)
+		go c.Run(stopCh)
 
-		// The policy is processed before the internal Group is created.
 		c.addACNP(acnp)
-		c.processNextInternalNetworkPolicyWorkItem()
+		waitForProcessing()
+		assert.Empty(t, c.internalNetworkPolicyStore.List(), "the policy must not be processed before the handlers have synced")
+		_, _, processed := getPodPolicyRealization(c, "nsA", "podA")
+		assert.False(t, processed)
+
 		c.addClusterGroup(cg)
-		// All the initial keys have been enqueued. The tracker must have noticed it, otherwise
-		// the Pod would not be reported anyway.
+		// All the initial keys have been enqueued.
 		close(registration.synced)
 		waitForProcessing()
-		tracker.mutex.Lock()
-		listed := tracker.listed
-		tracker.mutex.Unlock()
-		require.True(t, listed)
-		// The sync of the Group registers it with the grouping interface, and enqueues the
-		// policy again.
-		c.processNextInternalGroupWorkItem()
-		_, _, processed := getPodPolicyRealization(c, "nsA", "podA")
-		assert.False(t, processed, "the Pod must not be reported before the policy is processed again")
-
-		c.processNextInternalNetworkPolicyWorkItem()
 		groups, policies, processed := getPodPolicyRealization(c, "nsA", "podA")
 		require.True(t, processed)
 		assert.Equal(t, []string{"cgA"}, groups)
 		require.Len(t, policies, 1)
 		assert.Equal(t, types.UID("acnpUIDA"), policies[0].UID)
+	})
+}
+
+// TestGetPodPolicyRealizationInitialSyncServiceReference verifies that, after a restart, a
+// ClusterGroup with a serviceReference is not processed before the Service lister has synced. The
+// internal Group would select no Pod until the Service event is processed, and the Pods behind the
+// Service would be reported without the policies applied to the ClusterGroup in the meantime.
+func TestGetPodPolicyRealizationInitialSyncServiceReference(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pod := newLabeledPod("podA", "nsA", "nodeA", map[string]string{"app": "web"}, false)
+		svc := &corev1.Service{
+			ObjectMeta: metav1.ObjectMeta{Name: "svcA", Namespace: "nsA"},
+			Spec:       corev1.ServiceSpec{Selector: map[string]string{"app": "web"}},
+		}
+		// No policy is applied to the ClusterGroup: the sync of its AppliedToGroup would read the
+		// selector of the internal Group, which processServiceReference sets in place, and the
+		// race detector would report it.
+		cg := &crdv1beta1.ClusterGroup{
+			ObjectMeta: metav1.ObjectMeta{Name: "cgA", UID: "cgUIDA"},
+			Spec: crdv1beta1.GroupSpec{
+				ServiceReference: &crdv1beta1.NamespacedName{Name: "svcA", Namespace: "nsA"},
+			},
+		}
+		c := newSynctestController(t, []runtime.Object{pod}, []runtime.Object{cg})
+		// The Service lister has not synced yet. The Service is added to it below, without
+		// notifying the event handlers of the Service informer.
+		var serviceListerSynced atomic.Bool
+		c.serviceListerSynced = serviceListerSynced.Load
+		startInformers(t, c, true)
+		waitForProcessing()
+		_, _, processed := getPodPolicyRealization(c, "nsA", "podA")
+		assert.False(t, processed)
+
+		require.NoError(t, c.serviceStore.Add(svc))
+		serviceListerSynced.Store(true)
+		waitForProcessing()
+		_, _, processed = getPodPolicyRealization(c, "nsA", "podA")
+		require.True(t, processed)
+		// The internal Group selects the Pod, so GetPodPolicyRealization would report the policies
+		// applied to the ClusterGroup.
+		groups, _ := c.groupingInterface.GetGroupsForPod("nsA", "podA", AppliedToGroupExcludedPodFilter)
+		assert.Equal(t, []string{"cgA"}, groups[internalGroupType])
 	})
 }
 
@@ -470,53 +501,36 @@ func (r *fakeHandlerRegistration) Done() <-chan struct{} {
 }
 
 func TestInitialSyncTracker(t *testing.T) {
-	synctest.Test(t, func(t *testing.T) {
+	policy := controlplane.NetworkPolicyReference{Type: controlplane.K8sNetworkPolicy, Namespace: "nsA", Name: "npA"}
+
+	t.Run("initial keys", func(t *testing.T) {
 		tracker := newInitialSyncTracker()
 		registration := &fakeHandlerRegistration{synced: make(chan struct{})}
 		tracker.addHandler(registration, nil)
-		stopCh := make(chan struct{})
-		defer close(stopCh)
-		go tracker.run(stopCh)
-
-		policy := controlplane.NetworkPolicyReference{Type: controlplane.K8sNetworkPolicy, Namespace: "nsA", Name: "npA"}
 		tracker.policyEnqueued(policy)
 		tracker.groupEnqueued("groupA")
-		// A key can be processed before the handlers have synced.
-		tracker.groupDequeued("groupA")
-		tracker.processed()
-		waitForProcessing()
-		assert.False(t, tracker.hasSynced())
+		assert.False(t, tracker.handlersSynced())
 
 		// The handlers have been notified of the initial list of their informers.
 		close(registration.synced)
-		waitForProcessing()
+		require.True(t, tracker.handlersSynced())
+		tracker.setListed()
 		assert.False(t, tracker.hasSynced())
 
-		// A key enqueued while another one is processed, e.g. a parent Group or a policy that
-		// the sync of a Group enqueues, is waited for.
-		tracker.policyDequeued(policy)
-		tracker.groupEnqueued("groupB")
-		tracker.processed()
-		assert.False(t, tracker.hasSynced())
-
-		// A key enqueued again while it is processed is waited for, as that processing may have
-		// missed the change.
-		tracker.groupDequeued("groupB")
-		tracker.groupEnqueued("groupB")
-		tracker.processed()
-		assert.False(t, tracker.hasSynced())
-
-		// A key added back to its queue after its processing failed, here groupC, is not
-		// recorded as pending, but it is waited for while it is processed.
-		tracker.groupDequeued("groupB")
-		tracker.groupDequeued("groupC")
-		tracker.processed()
-		assert.False(t, tracker.hasSynced())
-		tracker.processed()
-		assert.True(t, tracker.hasSynced())
-
-		// Nothing is waited for once the initial sync is done.
+		// Keys enqueued from now on are not waited for, whether they were enqueued before (e.g.
+		// a policy that the sync of a Group enqueues again) or not (e.g. a Group whose members
+		// change). Waiting for them could delay the initial sync indefinitely.
 		tracker.policyEnqueued(policy)
+		tracker.groupEnqueued("groupB")
+		tracker.groupProcessed("groupA")
+		assert.False(t, tracker.hasSynced())
+		tracker.policyProcessed(policy)
+		assert.True(t, tracker.hasSynced())
+	})
+
+	t.Run("no initial key", func(t *testing.T) {
+		tracker := newInitialSyncTracker()
+		tracker.setListed()
 		assert.True(t, tracker.hasSynced())
 	})
 }

@@ -189,10 +189,7 @@ func (c *NetworkPolicyController) processNextInternalGroupWorkItem() bool {
 		return false
 	}
 	defer c.internalGroupQueue.Done(key)
-	c.initialPolicySync.groupDequeued(key)
-	// The parent Groups and the policies that syncInternalGroup enqueues are recorded as pending
-	// before processed is called.
-	defer c.initialPolicySync.processed()
+	defer c.initialPolicySync.groupProcessed(key)
 
 	if err := c.syncInternalGroup(key); err != nil {
 		// Put the item back in the workqueue to handle any transient errors.
