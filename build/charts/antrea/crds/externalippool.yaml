@@ -21,6 +21,9 @@ spec:
           properties:
             spec:
               type: object
+              x-kubernetes-validations:
+                - message: subnetInfo cannot be added or removed
+                  rule: has(self.subnetInfo) == has(oldSelf.subnetInfo)
               required:
                 - ipRanges
                 - nodeSelector
@@ -60,8 +63,14 @@ spec:
                       oneOf:
                         - format: ipv4
                         - format: ipv6
+                      x-kubernetes-validations:
+                        - message: gateway is immutable
+                          rule: self == oldSelf
                     prefixLength:
                       type: integer
+                      x-kubernetes-validations:
+                        - message: prefixLength is immutable
+                          rule: self == oldSelf
                       minimum: 1
                       maximum: 127
                     vlan:
@@ -134,6 +143,7 @@ spec:
         - description: >-
             The total allocation capacity across all configured IP ranges. For
             CIDR ranges, the first address and IPv4 broadcast address are excluded.
+            Configured subnet gateways are also excluded from allocatable ranges.
             At most 65,536 candidate IPs are considered per range.
           jsonPath: .status.usage.total
           name: Total
@@ -291,6 +301,7 @@ spec:
         - description: >-
             The total allocation capacity across all configured IP ranges. For
             CIDR ranges, the first address and IPv4 broadcast address are excluded.
+            Configured subnet gateways are also excluded from allocatable ranges.
             At most 65,536 candidate IPs are considered per range.
           jsonPath: .status.usage.total
           name: Total

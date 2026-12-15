@@ -19,6 +19,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"testing"
+	"testing/synctest"
 
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -110,7 +111,6 @@ func TestParseSpecifiedEgressIPs(t *testing.T) {
 			}
 			require.NoError(t, err)
 			require.Len(t, parsed, 1)
-			assert.Equal(t, tt.value, parsed[0].value)
 			assert.Equal(t, tt.value, parsed[0].ip.String())
 			assert.Equal(t, tt.family, parsed[0].family)
 		})
@@ -826,7 +826,7 @@ func TestValidateEgressBeforePoolAllocatorInitialization(t *testing.T) {
 			ip:          "192.0.2.10",
 			cached:      true,
 			missingPool: true,
-			errMsg:      "not found",
+			errMsg:      "ExternalIPPool pool does not exist",
 		},
 	}
 	for _, tt := range tests {
@@ -1141,6 +1141,76 @@ func TestValidateEgressConversionAnnotation(t *testing.T) {
 				Object:    runtime.RawExtension{Raw: marshal(t, next)}, OldObject: runtime.RawExtension{Raw: marshal(t, legacy)},
 			}})
 			assert.Equal(t, tc.allowed, response.Allowed, "%+v", response.Result)
+		})
+	}
+}
+
+func TestEgressControllerValidateEgressGateway(t *testing.T) {
+	const gateway = "192.168.1.145"
+	pool := newExternalIPPool("bar", "192.168.1.144/28", "", "")
+	pool.Spec.Subnets = []crdv1beta2.SubnetInfo{{Gateway: gateway, PrefixLength: 28}}
+	for _, tt := range []struct {
+		name    string
+		ip      string
+		oldIP   string
+		legacy  bool
+		allowed bool
+	}{
+		{name: "v1beta2 create with gateway", ip: gateway},
+		{name: "v1beta1 create with gateway", ip: gateway, legacy: true},
+		{name: "update IP to gateway", ip: gateway, oldIP: "192.168.1.146"},
+		{name: "v1beta2 selector update retaining gateway", ip: gateway, oldIP: gateway, allowed: true},
+		{name: "v1beta1 selector update retaining gateway", ip: gateway, oldIP: gateway, legacy: true, allowed: true},
+		{name: "clear gateway IP", oldIP: gateway, allowed: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stopCh := make(chan struct{})
+				controller := newController(nil, []runtime.Object{pool.DeepCopy()})
+				defer func() {
+					close(stopCh)
+					controller.queue.ShutDown()
+					controller.egressGroupStore.Stop()
+					controller.crdInformerFactory.Shutdown()
+				}()
+				controller.crdInformerFactory.Start(stopCh)
+				controller.crdInformerFactory.WaitForCacheSync(stopCh)
+				go controller.externalIPAllocator.Run(stopCh)
+				require.True(t, cache.WaitForCacheSync(stopCh, controller.externalIPAllocator.HasSynced))
+
+				version := crdv1beta2.SchemeGroupVersion.Version
+				if tt.legacy {
+					version = crdv1beta1.SchemeGroupVersion.Version
+				}
+				makeEgress := func(ip string, selector *metav1.LabelSelector) runtime.Object {
+					if tt.legacy {
+						return &crdv1beta1.Egress{
+							ObjectMeta: metav1.ObjectMeta{Name: "foo"},
+							Spec: crdv1beta1.EgressSpec{
+								EgressIP: ip, ExternalIPPool: pool.Name,
+								AppliedTo: crdv1beta1.AppliedTo{PodSelector: selector},
+							},
+						}
+					}
+					return newEgress("foo", ip, pool.Name, selector, nil, nil)
+				}
+				selector := &metav1.LabelSelector{MatchLabels: map[string]string{"foo": "bar"}}
+				request := &admv1.AdmissionRequest{
+					Resource:  metav1.GroupVersionResource{Group: "crd.antrea.io", Version: version, Resource: "egresses"},
+					Name:      "foo",
+					Operation: admv1.Create,
+					Object:    runtime.RawExtension{Raw: marshal(t, makeEgress(tt.ip, selector))},
+				}
+				if tt.oldIP != "" {
+					request.Operation = admv1.Update
+					request.OldObject = runtime.RawExtension{Raw: marshal(t, makeEgress(tt.oldIP, nil))}
+				}
+				expected := &admv1.AdmissionResponse{Allowed: tt.allowed}
+				if !tt.allowed {
+					expected.Result = &metav1.Status{Message: "IP " + gateway + " is reserved as the subnet gateway in ExternalIPPool " + pool.Name}
+				}
+				assert.Equal(t, expected, controller.ValidateEgress(&admv1.AdmissionReview{Request: request}))
+			})
 		})
 	}
 }

@@ -18,6 +18,7 @@ import (
 	"context"
 	"net"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -25,6 +26,7 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	apimachinerytypes "k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
@@ -217,6 +219,58 @@ func TestAddService(t *testing.T) {
 			if externalIP != "" {
 				assert.True(t, controller.externalIPAllocator.IPPoolHasIP(ipPool, net.ParseIP(externalIP)))
 			}
+		})
+	}
+}
+
+func TestServiceRequestedIPValidation(t *testing.T) {
+	for _, tt := range []struct {
+		name   string
+		cidr   string
+		subnet antreacrds.SubnetInfo
+	}{
+		{
+			name:   "in-range gateway",
+			cidr:   "192.0.2.0/29",
+			subnet: antreacrds.SubnetInfo{Gateway: "192.0.2.1", PrefixLength: 29},
+		},
+		{
+			name:   "IPv6 gateway beyond supported range",
+			cidr:   "fd00::/48",
+			subnet: antreacrds.SubnetInfo{Gateway: "fd00:0:0:1::1", PrefixLength: 48},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				stopCh := make(chan struct{})
+				pool := newExternalIPPool("pool", tt.cidr, "", "")
+				pool.Spec.Subnets = []antreacrds.SubnetInfo{tt.subnet}
+				svc := newService("service", "test", corev1.ServiceTypeLoadBalancer, tt.subnet.Gateway, pool.Name)
+				// Simulate a Service whose old external IP was the gateway.
+				svc.Status.LoadBalancer.Ingress = []corev1.LoadBalancerIngress{{IP: tt.subnet.Gateway}}
+				controller := newController([]runtime.Object{svc}, []runtime.Object{pool})
+				defer func() {
+					close(stopCh)
+					controller.queue.ShutDown()
+					controller.crdInformerFactory.Shutdown()
+					controller.informerFactory.Shutdown()
+				}()
+				controller.informerFactory.Start(stopCh)
+				controller.crdInformerFactory.Start(stopCh)
+				controller.informerFactory.WaitForCacheSync(stopCh)
+				controller.crdInformerFactory.WaitForCacheSync(stopCh)
+				go controller.externalIPAllocator.Run(stopCh)
+				require.True(t, cache.WaitForCacheSync(stopCh, controller.externalIPAllocator.HasSynced))
+
+				key := apimachinerytypes.NamespacedName{Namespace: svc.Namespace, Name: svc.Name}
+				require.NoError(t, controller.syncService(key))
+				updated, err := controller.client.CoreV1().Services(svc.Namespace).Get(t.Context(), svc.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				assert.Empty(t, updated.Status.LoadBalancer.Ingress)
+				for _, action := range controller.crdClient.(*fakeversioned.Clientset).Actions() {
+					assert.False(t, action.Matches("get", "externalippools"), "Service reconciliation must use the local allocator")
+				}
+			})
 		})
 	}
 }
