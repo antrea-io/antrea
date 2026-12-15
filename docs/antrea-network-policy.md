@@ -1233,13 +1233,13 @@ spec:
       from:
         - namespaces:
             match: Self
-    - action: Deny
+    - action: Drop
   egress:
     - action: Allow
       to:
         - namespaces:
             match: Self
-    - action: Deny
+    - action: Drop
 ```
 
 The policy above ensures that x/a, x/b and x/c can communicate with each other, but nothing else
@@ -1259,7 +1259,7 @@ spec:
         matchLabels:
           app: b
   ingress:
-    - action: Deny
+    - action: Drop
       from:
         - namespaces:
             match: Self
@@ -1315,13 +1315,13 @@ spec:
       from:
         - namespaces:
             sameLabels: [org]
-    - action: Deny
+    - action: Drop
   egress:
     - action: Allow
       to:
         - namespaces:
             sameLabels: [org]
-    - action: Deny
+    - action: Drop
 ```
 
 The above policy will also automatically adapt to the changes in the cluster, i.e., any new Namespace
@@ -1355,7 +1355,7 @@ spec:
       from:
         - namespaces:
             sameLabels: [org, env]
-    - action: Deny
+    - action: Drop
       from:
         - namespaceSelector: {}
 ```
@@ -1932,12 +1932,12 @@ Similar RBAC is applied to the ClusterGroup resource.
 - For the "baseline" Tier, the max supported unique priorities (at rule level) is 150.
 - If there are multiple Antrea-native policy rules created at the same rule-level
   priority (same policy Tier, policy priority and rule priority), and happen to select
-  overlapping traffic patterns but have conflicting rule actions (e.g.`Allow`v.s.`Deny`),
+  overlapping traffic patterns but have conflicting rule actions (e.g.`Allow`v.s.`Drop`),
   the behavior of such traffic will be nondeterministic. **In general, we recommended
   against creating rules with conflicting actions in policy resources at the same
   priority.** For example, consider two AntreaNetworkPolicies created in the same Namespace
   and Tier with the same policy priority. The first policy applies to all `app=web` Pods in
-  the Namespace and has only one ingress rule to `Deny` all traffic from `role=dev` Pods.
+  the Namespace and has only one ingress rule to `Drop` all traffic from `role=dev` Pods.
   The other policy also applies to all `app=web` Pods in the Namespace and has only one
   ingress rule, which is to `Allow` all traffic from `app=client` Pods. Those two ingress
   rules might not always conflict, but in case a Pod with both the `app=client` and `role=dev`
