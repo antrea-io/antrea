@@ -244,6 +244,11 @@ type Client struct {
 	nftables               *nftables.Client
 	ipset                  ipset.Interface
 	netlink                utilnetlink.Interface
+	// eksNFTables holds the EKS SNAT connection mark rules, see syncEKSNFTables.
+	eksNFTables knftables.Interface
+	// eksConnmark is the AWS VPC CNI SNAT connection mark state for which the EKS rules were last
+	// installed, see syncIPTables.
+	eksConnmark eksConnmarkState
 	// nodeRoutes caches ip routes to remote Pods. It's a map of podCIDR to routes.
 	nodeRoutes sync.Map
 	// nodeNeighbors caches IPv6 Neighbors to remote host gateway
@@ -947,23 +952,16 @@ func getLocalAntreaFlexibleIPAMPodIPSetName(isIPv6 bool) string {
 //     https://github.com/antrea-io/antrea/issues/678).
 //   - for Pod-to-external traffic that needs to be SNATed (see
 //     https://github.com/antrea-io/antrea/issues/3946).
-func (c *Client) writeEKSMangleRules(iptablesData *bytes.Buffer) {
-	// TODO: the following should be taking into account:
-	//   1) this rule is only needed if AWS_VPC_CNI_NODE_PORT_SUPPORT is set
-	//   to true (which is the default) or if AWS_VPC_K8S_CNI_EXTERNALSNAT
-	//   is set to false (which is also the default). If both settings are
-	//   changed, we do not need to install the rule.
-	//   2) this option is not documented but the mark value can be
-	//   configured with AWS_VPC_K8S_CNI_CONNMARK.
-	// While we do not have access to these environment variables, we could
-	// look for existing rules installed by the AWS VPC CNI, and determine
-	// whether we need to install this rule.
+func (c *Client) writeEKSMangleRules(iptablesData *bytes.Buffer, connmark uint32) {
+	// The mark is the VPC CNI connection mark (AWS_VPC_K8S_CNI_CONNMARK), read from the VPC CNI
+	// rules by getEKSConnmarkState.
 	klog.V(2).InfoS("Add iptables mangle rules for EKS")
+	mark := fmt.Sprintf("%#x", connmark)
 	writeLine(iptablesData, []string{
 		"-A", antreaPreRoutingChain,
 		"-m", "comment", "--comment", `"Antrea: AWS, primary ENI"`,
 		"-i", c.nodeConfig.GatewayConfig.Name, "-j", "CONNMARK",
-		"--restore-mark", "--nfmask", "0x80", "--ctmask", "0x80",
+		"--restore-mark", "--nfmask", mark, "--ctmask", mark,
 	}...)
 }
 
@@ -978,25 +976,27 @@ func (c *Client) writeEKSMangleRules(iptablesData *bytes.Buffer) {
 // table is traversed before the nat table.
 // See https://docs.aws.amazon.com/eks/latest/userguide/external-snat.html and
 // https://github.com/antrea-io/antrea/issues/3946 for more details.
-func (c *Client) writeEKSNATRules(iptablesData *bytes.Buffer) {
-	// TODO: just like for writeEKSMangleRule, these rules should ideally be
-	// installed conditionally, when AWS_VPC_K8S_CNI_EXTERNALSNAT is set to
-	// false (which is the default value).
+//
+// The rules are only written when the VPC CNI sets the mark in awsConnmarkChain. With
+// VPC CNI v1.23.0 and later on Nodes that use nftables, syncEKSNFTables sets the mark
+// instead. See getEKSConnmarkState.
+func (c *Client) writeEKSNATRules(iptablesData *bytes.Buffer, connmark uint32) {
 	klog.V(2).InfoS("Add iptables nat rules for EKS")
 	writeLine(iptablesData, []string{
 		"-A", antreaPreRoutingChain,
 		"-i", c.nodeConfig.GatewayConfig.Name,
 		"-m", "comment", "--comment", `"Antrea: AWS, outbound connections"`,
-		"-j", "AWS-CONNMARK-CHAIN-0",
+		"-j", awsConnmarkChain,
 	}...)
 	// The AWS VPC CNI already installs the same rule in the PREROUTING
 	// chain. However, that rule will typically be visited before the
 	// ANTREA-PREROUTING chain, hence we need to install our own copy of the
 	// rule.
+	mark := fmt.Sprintf("%#x", connmark)
 	writeLine(iptablesData, []string{
 		"-A", antreaPreRoutingChain,
 		"-m", "comment", "--comment", `"Antrea: AWS, CONNMARK (first packet)"`,
-		"-j", "CONNMARK", "--restore-mark", "--nfmask", "0x80", "--ctmask", "0x80",
+		"-j", "CONNMARK", "--restore-mark", "--nfmask", mark, "--ctmask", mark,
 	}...)
 }
 
@@ -1224,7 +1224,30 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 	}
 
 	// Use iptables-restore to configure IPv4 settings.
+	// The EKS rules are written for eksConnmark, the AWS VPC CNI SNAT connection mark state found
+	// by the check. When the check fails, they are written for the state that was last installed,
+	// and eksErr is returned after the sync. c.eksConnmark changes only once the rules for a new
+	// state are installed.
+	var eksErr error
 	if c.networkConfig.IPv4Enabled {
+		eksConnmark := c.eksConnmark
+		if c.isCloudEKS {
+			if state, err := c.getEKSConnmarkState(context.TODO()); err != nil {
+				if eksConnmark.mark == 0 {
+					return fmt.Errorf("error checking the AWS VPC CNI SNAT connection mark: %w", err)
+				}
+				eksErr = fmt.Errorf("error checking the AWS VPC CNI SNAT connection mark, keeping the rules from the last successful check: %w", err)
+			} else {
+				eksConnmark = state
+				// Set the mark in nftables before the iptables restore removes the jump to
+				// awsConnmarkChain.
+				if !eksConnmark.iptables {
+					if err := c.syncEKSNFTables(context.TODO(), eksConnmark); err != nil {
+						return err
+					}
+				}
+			}
+		}
 		iptablesData := c.restoreIptablesData(c.nodeConfig.PodIPv4CIDR,
 			antreaPodIPSet,
 			localAntreaFlexibleIPAMPodIPSet,
@@ -1235,11 +1258,20 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 			config.VirtualServiceIPv4,
 			snatMarkToIPv4,
 			iptablesFilterRulesByChainV4,
+			eksConnmark,
 			false)
 
 		// Setting --noflush to keep the previous contents (i.e. non antrea managed chains) of the tables.
 		if err := c.iptables.Restore(iptablesData.String(), false, false); err != nil {
 			return err
+		}
+		c.eksConnmark = eksConnmark
+		// Remove the nftables rules after the iptables restore has added the jump to
+		// awsConnmarkChain.
+		if c.isCloudEKS && eksErr == nil && eksConnmark.iptables {
+			if err := c.syncEKSNFTables(context.TODO(), eksConnmark); err != nil {
+				return err
+			}
 		}
 	}
 
@@ -1255,6 +1287,7 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 			config.VirtualServiceIPv6,
 			snatMarkToIPv6,
 			iptablesFilterRulesByChainV6,
+			eksConnmarkState{},
 			true)
 		// Setting --noflush to keep the previous contents (i.e. non antrea managed chains) of the tables.
 		if err := c.iptables.Restore(iptablesData.String(), false, true); err != nil {
@@ -1263,7 +1296,7 @@ func (c *Client) syncIPTables(cleanupStaleJumpRules bool) error {
 	}
 
 	c.cleanupOrphanNodeNetworkPolicyChains()
-	return nil
+	return eksErr
 }
 
 func (c *Client) getJumpRuleKeys(ipProtocol iptables.Protocol) sets.Set[jumpRuleKey] {
@@ -1311,6 +1344,7 @@ func (c *Client) restoreIptablesData(podCIDR *net.IPNet,
 	serviceVirtualIP net.IP,
 	snatMarkToIP map[uint32]net.IP,
 	iptablesFiltersRuleByChain map[string][]string,
+	eksConnmark eksConnmarkState,
 	isIPv6 bool) *bytes.Buffer {
 	// Create required rules in the antrea chains.
 	// Use iptables-restore as it flushes the involved chains and creates the desired rules
@@ -1409,7 +1443,7 @@ func (c *Client) restoreIptablesData(podCIDR *net.IPNet,
 	// mangle rules are required. See https://github.com/antrea-io/antrea/issues/678.
 	// These rules are only needed for IPv4.
 	if c.isCloudEKS && !isIPv6 {
-		c.writeEKSMangleRules(iptablesData)
+		c.writeEKSMangleRules(iptablesData, eksConnmark.mark)
 	}
 
 	if c.shouldEnableEgressPolicyRouting() {
@@ -1655,8 +1689,8 @@ func (c *Client) restoreIptablesData(podCIDR *net.IPNet,
 	// When Antrea is used to enforce NetworkPolicies in EKS, additional iptables
 	// nat rules are required. See https://github.com/antrea-io/antrea/issues/3946.
 	// These rules are only needed for IPv4.
-	if c.isCloudEKS && !isIPv6 {
-		c.writeEKSNATRules(iptablesData)
+	if c.isCloudEKS && !isIPv6 && eksConnmark.iptables {
+		c.writeEKSNATRules(iptablesData, eksConnmark.mark)
 	}
 
 	writeLine(iptablesData, "COMMIT")
