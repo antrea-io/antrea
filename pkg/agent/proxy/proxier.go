@@ -423,10 +423,8 @@ func (p *proxier) removeStaleConntrackEntries(svcPortName k8sproxy.ServicePortNa
 	nodePort := uint16(svcInfo.NodePort())
 	pClusterIP := pSvcInfo.ClusterIP().String()
 	clusterIP := svcInfo.ClusterIP().String()
-	pExternalIPs := pSvcInfo.ExternalIPs()
-	externalIPs := svcInfo.ExternalIPs()
-	pLoadBalancerIPs := pSvcInfo.LoadBalancerVIPs()
-	loadBalancerIPs := svcInfo.LoadBalancerVIPs()
+	prevManagedExternalIPs := p.managedExternalIPs(pSvcInfo)
+	curManagedExternalIPs := p.managedExternalIPs(svcInfo)
 	virtualNodePortDNATIP := agentconfig.VirtualNodePortDNATIPv4
 	if p.isIPv6() {
 		virtualNodePortDNATIP = agentconfig.VirtualNodePortDNATIPv6
@@ -438,10 +436,7 @@ func (p *proxier) removeStaleConntrackEntries(svcPortName k8sproxy.ServicePortNa
 	// previous Service port. These previous Service IPs includes external IPs, loadBalancer IPs and the ClusterIP.
 	if pSvcPort != svcPort {
 		staleSvcIPToPort[pClusterIP] = pSvcPort
-		for _, ip := range pExternalIPs {
-			staleSvcIPToPort[ip.String()] = pSvcPort
-		}
-		for _, ip := range pLoadBalancerIPs {
+		for _, ip := range prevManagedExternalIPs {
 			staleSvcIPToPort[ip.String()] = pSvcPort
 		}
 		svcPortChanged = true
@@ -451,12 +446,8 @@ func (p *proxier) removeStaleConntrackEntries(svcPortName k8sproxy.ServicePortNa
 		if pClusterIP != clusterIP {
 			staleSvcIPToPort[pClusterIP] = pSvcPort
 		}
-		deletedExternalIPs := smallSliceDifference(pExternalIPs, externalIPs)
-		deletedLoadBalancerIPs := smallSliceDifference(pLoadBalancerIPs, loadBalancerIPs)
+		deletedExternalIPs := smallSliceDifference(prevManagedExternalIPs, curManagedExternalIPs)
 		for _, ip := range deletedExternalIPs {
-			staleSvcIPToPort[ip.String()] = pSvcPort
-		}
-		for _, ip := range deletedLoadBalancerIPs {
 			staleSvcIPToPort[ip.String()] = pSvcPort
 		}
 	}
@@ -482,10 +473,7 @@ func (p *proxier) removeStaleConntrackEntries(svcPortName k8sproxy.ServicePortNa
 	if !svcPortChanged {
 		// Get all remaining Service IPs.
 		remainingSvcIPToPort[clusterIP] = svcPort
-		for _, ip := range smallSliceSame(pExternalIPs, externalIPs) {
-			remainingSvcIPToPort[ip.String()] = svcPort
-		}
-		for _, ip := range smallSliceSame(pLoadBalancerIPs, loadBalancerIPs) {
+		for _, ip := range smallSliceSame(prevManagedExternalIPs, curManagedExternalIPs) {
 			remainingSvcIPToPort[ip.String()] = svcPort
 		}
 	}
@@ -963,6 +951,19 @@ func (p *proxier) installServiceFlows(svcInfo *types.ServiceInfo, localGroupID, 
 	return true
 }
 
+// managedExternalIPs returns the deduplicated union of ExternalIPs and LoadBalancerVIPs
+// handled by this proxier for svcInfo.
+func (p *proxier) managedExternalIPs(svcInfo *types.ServiceInfo) []net.IP {
+	var ips []net.IP
+	if p.proxyAll {
+		ips = append(ips, svcInfo.ExternalIPs()...)
+	}
+	if p.proxyLoadBalancerIPs {
+		ips = append(ips, smallSliceDifference(svcInfo.LoadBalancerVIPs(), ips)...)
+	}
+	return ips
+}
+
 func (p *proxier) updateServiceExternalAddresses(pSvcInfo, svcInfo *types.ServiceInfo, localGroupID, clusterGroupID binding.GroupIDType) bool {
 	pSvcInfoStr := pSvcInfo.String()
 	svcInfoStr := svcInfo.String()
@@ -974,6 +975,8 @@ func (p *proxier) updateServiceExternalAddresses(pSvcInfo, svcInfo *types.Servic
 	svcProto := svcInfo.OFProtocol
 	affinityTimeout := getAffinityTimeout(svcInfo)
 	loadBalancerMode := p.getLoadBalancerMode(svcInfo)
+	prevManagedIPs := p.managedExternalIPs(pSvcInfo)
+	curManagedIPs := p.managedExternalIPs(svcInfo)
 	if p.proxyAll {
 		if pSvcNodePort != svcNodePort {
 			if err := p.uninstallNodePortService(pSvcNodePort, pSvcProto); err != nil {
@@ -985,8 +988,8 @@ func (p *proxier) updateServiceExternalAddresses(pSvcInfo, svcInfo *types.Servic
 				return false
 			}
 		}
-		deletedExternalIPs := smallSliceDifference(pSvcInfo.ExternalIPs(), svcInfo.ExternalIPs())
-		addedExternalIPs := smallSliceDifference(svcInfo.ExternalIPs(), pSvcInfo.ExternalIPs())
+		deletedExternalIPs := smallSliceDifference(pSvcInfo.ExternalIPs(), curManagedIPs)
+		addedExternalIPs := smallSliceDifference(svcInfo.ExternalIPs(), prevManagedIPs)
 		// The deleted ExternalIPs need to be removed from the map explicitly while the added ExternalIPs (they are always included in the current ExternalIPs) will be added at the end of installServices.
 		p.ipToServiceMap.deleteServiceIPs(generateServiceInfoStrings(pSvcInfo.Protocol(), pSvcInfo.Port(), deletedExternalIPs))
 		if err := p.uninstallExternalIPService(pSvcInfoStr, deletedExternalIPs, pSvcPort, pSvcProto); err != nil {
@@ -999,8 +1002,13 @@ func (p *proxier) updateServiceExternalAddresses(pSvcInfo, svcInfo *types.Servic
 		}
 	}
 	if p.proxyLoadBalancerIPs {
-		deletedLoadBalancerIPs := smallSliceDifference(pSvcInfo.LoadBalancerVIPs(), svcInfo.LoadBalancerVIPs())
-		addedLoadBalancerIPs := smallSliceDifference(svcInfo.LoadBalancerVIPs(), pSvcInfo.LoadBalancerVIPs())
+		deletedLoadBalancerIPs := smallSliceDifference(pSvcInfo.LoadBalancerVIPs(), curManagedIPs)
+		addedLoadBalancerIPs := smallSliceDifference(svcInfo.LoadBalancerVIPs(), prevManagedIPs)
+		if p.proxyAll {
+			// Avoid duplicate uninstall/install when an IP appears in both ExternalIPs and LoadBalancerVIPs.
+			deletedLoadBalancerIPs = smallSliceDifference(deletedLoadBalancerIPs, pSvcInfo.ExternalIPs())
+			addedLoadBalancerIPs = smallSliceDifference(addedLoadBalancerIPs, svcInfo.ExternalIPs())
+		}
 
 		// The deleted LoadBalancerIPs need to be removed from the map explicitly while the added LoadBalancerIPs (they are always included in the current LoadBalancerIPs) will be added at the end of installServices.
 		p.ipToServiceMap.deleteServiceIPs(generateServiceInfoStrings(pSvcInfo.Protocol(), pSvcInfo.Port(), deletedLoadBalancerIPs))
