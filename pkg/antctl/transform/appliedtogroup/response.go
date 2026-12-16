@@ -82,9 +82,19 @@ func (r Response) GetTableHeader() []string {
 }
 
 func (r Response) GetPodNames(maxColumnLength int) string {
-	list := make([]string, len(r.Pods))
-	for i, pod := range r.Pods {
-		list[i] = pod.Pod.Namespace + "/" + pod.Pod.Name
+	list := make([]string, 0, len(r.Pods))
+	for _, member := range r.Pods {
+		// An AppliedToGroup can also contain Nodes, ExternalEntities and NodePort Services.
+		switch {
+		case member.Pod != nil:
+			list = append(list, member.Pod.Namespace+"/"+member.Pod.Name)
+		case member.Service != nil:
+			list = append(list, "Service:"+member.Service.Namespace+"/"+member.Service.Name)
+		case member.ExternalEntity != nil:
+			list = append(list, "ExternalEntity:"+member.ExternalEntity.Namespace+"/"+member.ExternalEntity.Name)
+		case member.Node != nil:
+			list = append(list, "Node:"+member.Node.Name)
+		}
 	}
 	return printers.GenerateTableElementWithSummary(list, maxColumnLength)
 }
