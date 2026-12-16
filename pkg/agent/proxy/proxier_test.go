@@ -2893,34 +2893,67 @@ func testServiceExternalIPsUpdate(t *testing.T, protocol binding.Protocol, isIPv
 
 	tests := []struct {
 		name                              string
+		initialLoadBalancerIPs            []net.IP
+		initialExternalIPs                []net.IP
 		updatedLoadBalancerIPs            []net.IP
 		updatedLoadBalancerIPModeProxyIPs []net.IP
 		updatedExternalIPs                []net.IP
 	}{
 		{
 			name:                   "replace LoadBalancer and External IPs",
+			initialLoadBalancerIPs: loadBalancerIPs,
+			initialExternalIPs:     externalIPs,
 			updatedLoadBalancerIPs: []net.IP{lbIP2, lbIP3},
 			updatedExternalIPs:     []net.IP{extIP2, extIP3},
 		},
 		{
 			name:                   "reorder LoadBalancer and External IPs",
+			initialLoadBalancerIPs: loadBalancerIPs,
+			initialExternalIPs:     externalIPs,
 			updatedLoadBalancerIPs: []net.IP{lbIP2, lbIP1},
 			updatedExternalIPs:     []net.IP{extIP2, extIP1},
 		},
 		{
 			name:                   "remove LoadBalancer IP only",
+			initialLoadBalancerIPs: loadBalancerIPs,
+			initialExternalIPs:     externalIPs,
 			updatedLoadBalancerIPs: []net.IP{lbIP1},
 			updatedExternalIPs:     externalIPs,
 		},
 		{
 			name:                              "change LoadBalancer IPMode from VIP to Proxy",
+			initialLoadBalancerIPs:            loadBalancerIPs,
+			initialExternalIPs:                externalIPs,
 			updatedLoadBalancerIPs:            nil,
 			updatedLoadBalancerIPModeProxyIPs: loadBalancerIPs,
 			updatedExternalIPs:                externalIPs,
 		},
 		{
 			name:                   "remove External IP only",
+			initialLoadBalancerIPs: loadBalancerIPs,
+			initialExternalIPs:     externalIPs,
 			updatedLoadBalancerIPs: loadBalancerIPs,
+			updatedExternalIPs:     []net.IP{extIP1},
+		},
+		{
+			name:                   "remove shared IP from ExternalIPs while LoadBalancer retains it",
+			initialLoadBalancerIPs: []net.IP{lbIP1, lbIP2},
+			initialExternalIPs:     []net.IP{lbIP1, extIP1},
+			updatedLoadBalancerIPs: []net.IP{lbIP1, lbIP2},
+			updatedExternalIPs:     []net.IP{extIP1},
+		},
+		{
+			name:                   "remove shared IP from LoadBalancer while ExternalIPs retains it",
+			initialLoadBalancerIPs: []net.IP{lbIP1, lbIP2},
+			initialExternalIPs:     []net.IP{lbIP1, extIP1},
+			updatedLoadBalancerIPs: []net.IP{lbIP2},
+			updatedExternalIPs:     []net.IP{lbIP1, extIP1},
+		},
+		{
+			name:                   "remove shared IP from both ExternalIPs and LoadBalancer",
+			initialLoadBalancerIPs: []net.IP{lbIP1, lbIP2},
+			initialExternalIPs:     []net.IP{lbIP1, extIP1},
+			updatedLoadBalancerIPs: []net.IP{lbIP2},
 			updatedExternalIPs:     []net.IP{extIP1},
 		},
 	}
@@ -2932,7 +2965,7 @@ func testServiceExternalIPsUpdate(t *testing.T, protocol binding.Protocol, isIPv
 			groupAllocator := openflow.NewGroupAllocator()
 			fp := newFakeProxier(mockRouteClient, mockOFClient, nodePortAddresses, groupAllocator, isIPv6, withProxyAll, withCleanupStaleUDPSvcConntrack)
 
-			svc := makeTestLoadBalancerService(&svcPortName, svcIP, externalIPs, loadBalancerIPs, nil, int32(svcPort), int32(svcNodePort), apiProtocol, nil, nil, corev1.ServiceExternalTrafficPolicyCluster)
+			svc := makeTestLoadBalancerService(&svcPortName, svcIP, tt.initialExternalIPs, tt.initialLoadBalancerIPs, nil, int32(svcPort), int32(svcNodePort), apiProtocol, nil, nil, corev1.ServiceExternalTrafficPolicyCluster)
 			updatedSvc := makeTestLoadBalancerService(&svcPortName, svcIP, tt.updatedExternalIPs, tt.updatedLoadBalancerIPs, tt.updatedLoadBalancerIPModeProxyIPs, int32(svcPort), int32(svcNodePort), apiProtocol, nil, nil, corev1.ServiceExternalTrafficPolicyCluster)
 			makeServiceMap(fp, svc)
 			svcInfoStr := fmt.Sprintf("%s:%d/%s", svcIP, svcPort, apiProtocol)
@@ -2959,7 +2992,7 @@ func testServiceExternalIPsUpdate(t *testing.T, protocol binding.Protocol, isIPv
 				IsExternal:     true,
 				IsNodePort:     true,
 			})
-			for _, ip := range loadBalancerIPs {
+			for _, ip := range tt.initialLoadBalancerIPs {
 				mockOFClient.EXPECT().InstallServiceFlows(&antreatypes.ServiceConfig{
 					ServiceIP:      ip,
 					ServicePort:    uint16(svcPort),
@@ -2969,7 +3002,7 @@ func testServiceExternalIPsUpdate(t *testing.T, protocol binding.Protocol, isIPv
 				})
 				mockRouteClient.EXPECT().AddExternalIPConfigs(svcInfoStr, ip)
 			}
-			for _, ip := range externalIPs {
+			for _, ip := range tt.initialExternalIPs {
 				mockOFClient.EXPECT().InstallServiceFlows(&antreatypes.ServiceConfig{
 					ServiceIP:      ip,
 					ServicePort:    uint16(svcPort),
@@ -2981,35 +3014,18 @@ func testServiceExternalIPsUpdate(t *testing.T, protocol binding.Protocol, isIPv
 			}
 			mockRouteClient.EXPECT().AddNodePortConfigs(nodePortAddresses, uint16(svcNodePort), protocol)
 
-			toDeleteLoadBalancerIPs := smallSliceDifference(loadBalancerIPs, tt.updatedLoadBalancerIPs)
-			toAddLoadBalancerIPs := smallSliceDifference(tt.updatedLoadBalancerIPs, loadBalancerIPs)
-			for _, ip := range toDeleteLoadBalancerIPs {
+			prevAllIPs := append(append([]net.IP(nil), tt.initialExternalIPs...), smallSliceDifference(tt.initialLoadBalancerIPs, tt.initialExternalIPs)...)
+			curAllIPs := append(append([]net.IP(nil), tt.updatedExternalIPs...), smallSliceDifference(tt.updatedLoadBalancerIPs, tt.updatedExternalIPs)...)
+			toDeleteIPs := smallSliceDifference(prevAllIPs, curAllIPs)
+			toAddIPs := smallSliceDifference(curAllIPs, prevAllIPs)
+			for _, ip := range toDeleteIPs {
 				mockOFClient.EXPECT().UninstallServiceFlows(ip, uint16(svcPort), protocol)
 				mockRouteClient.EXPECT().DeleteExternalIPConfigs(svcInfoStr, ip)
 				if needClearConntrackEntries(protocol) {
 					mockRouteClient.EXPECT().ClearConntrackEntryForService(ip, uint16(svcPort), nil, protocol)
 				}
 			}
-			for _, ip := range toAddLoadBalancerIPs {
-				mockOFClient.EXPECT().InstallServiceFlows(&antreatypes.ServiceConfig{
-					ServiceIP:      ip,
-					ServicePort:    uint16(svcPort),
-					Protocol:       protocol,
-					ClusterGroupID: 1,
-					IsExternal:     true,
-				})
-				mockRouteClient.EXPECT().AddExternalIPConfigs(svcInfoStr, ip)
-			}
-			toDeleteExternalIPs := smallSliceDifference(externalIPs, tt.updatedExternalIPs)
-			toAddExternalIPs := smallSliceDifference(tt.updatedExternalIPs, externalIPs)
-			for _, ip := range toDeleteExternalIPs {
-				mockOFClient.EXPECT().UninstallServiceFlows(ip, uint16(svcPort), protocol)
-				mockRouteClient.EXPECT().DeleteExternalIPConfigs(svcInfoStr, ip)
-				if needClearConntrackEntries(protocol) {
-					mockRouteClient.EXPECT().ClearConntrackEntryForService(ip, uint16(svcPort), nil, protocol)
-				}
-			}
-			for _, ip := range toAddExternalIPs {
+			for _, ip := range toAddIPs {
 				mockOFClient.EXPECT().InstallServiceFlows(&antreatypes.ServiceConfig{
 					ServiceIP:      ip,
 					ServicePort:    uint16(svcPort),
@@ -3028,8 +3044,7 @@ func testServiceExternalIPsUpdate(t *testing.T, protocol binding.Protocol, isIPv
 			assert.Contains(t, fp.serviceInstalledMap, svcPortName)
 			assert.Contains(t, fp.endpointsInstalledMap, svcPortName)
 
-			verifyIPToServiceMap(t, fp.ipToServiceMap, tt.updatedLoadBalancerIPs, toDeleteLoadBalancerIPs, svcPort, apiProtocol, svcPortName)
-			verifyIPToServiceMap(t, fp.ipToServiceMap, tt.updatedExternalIPs, toDeleteExternalIPs, svcPort, apiProtocol, svcPortName)
+			verifyIPToServiceMap(t, fp.ipToServiceMap, curAllIPs, toDeleteIPs, svcPort, apiProtocol, svcPortName)
 		})
 	}
 }
