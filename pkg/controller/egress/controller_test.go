@@ -199,7 +199,8 @@ func newController(objects, crdObjects []runtime.Object) *egressController {
 		informerFactory.Core().V1().Pods(),
 		informerFactory.Core().V1().Namespaces(),
 		crdInformerFactory.Crd().V1alpha2().ExternalEntities())
-	controller := NewEgressController(crdClient, groupEntityIndex, egressInformer, externalIPAllocator, egressGroupStore)
+	controller := NewEgressController(
+		crdClient, groupEntityIndex, egressInformer, informerFactory.Core().V1().Services(), externalIPAllocator, egressGroupStore)
 	return &egressController{
 		controller,
 		client,
@@ -1540,6 +1541,11 @@ func TestRestoreEgressIPs(t *testing.T) {
 func startEgressIPController(t *testing.T, objects ...runtime.Object) *egressController {
 	t.Helper()
 	controller := newController(nil, objects)
+	service := &v1.Service{
+		ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault, Name: "kubernetes"},
+		Spec:       v1.ServiceSpec{ClusterIP: "10.96.0.1"},
+	}
+	require.NoError(t, controller.informerFactory.Core().V1().Services().Informer().GetIndexer().Add(service))
 	t.Cleanup(controller.egressGroupStore.Stop)
 	t.Cleanup(controller.queue.ShutDown)
 	stopCh := make(chan struct{})
@@ -1617,6 +1623,92 @@ func TestSyncEgressAllocatesDualStack(t *testing.T) {
 	assert.Equal(t, metav1.ConditionTrue, condition.Status)
 	assert.Equal(t, "Allocated", condition.Reason)
 	checkExternalIPPoolUsed(t, controller, pool.Name, 2)
+}
+
+func TestAutomaticEgressPrimaryIPFamily(t *testing.T) {
+	const ipv4, ipv6 = "10.10.10.1", "2001:db8:10::1"
+	for _, tc := range []struct {
+		name, clusterIP, want, wantErr string
+		reverse, exhaust, singleStack  bool
+		families                       []v1.IPFamily
+	}{
+		{name: "IPv4 primary with IPv6 first", clusterIP: "10.96.0.1", reverse: true, want: ipv4},
+		{name: "IPv6 primary with IPv4 first", clusterIP: "fd00::1", want: ipv6},
+		{name: "exhausted primary does not fall back", clusterIP: "fd00::1", exhaust: true, wantErr: "allocate IPv6"},
+		{name: "single-stack pool keeps its family", clusterIP: "fd00::1", singleStack: true, want: ipv4},
+		{name: "explicit family takes precedence", clusterIP: "10.96.0.1", families: []v1.IPFamily{v1.IPv6Protocol}, want: ipv6},
+		{name: "missing Kubernetes Service", wantErr: "determining the primary IP family"},
+		{name: "invalid Kubernetes ClusterIP", clusterIP: "None", wantErr: "invalid ClusterIP"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			pool := newDualStackExternalIPPool("pool")
+			pool.Spec.IPRanges = []v1beta2.IPRange{{Start: ipv4, End: ipv4}, {Start: ipv6, End: ipv6}}
+			if tc.singleStack {
+				pool.Spec.IPRanges = pool.Spec.IPRanges[:1]
+			}
+			if tc.reverse {
+				pool.Spec.IPRanges[0], pool.Spec.IPRanges[1] = pool.Spec.IPRanges[1], pool.Spec.IPRanges[0]
+			}
+			egress := newDualStackEgress("egress", pool.Name, nil)
+			egress.Spec.IPFamilies = tc.families
+			controller := startEgressIPController(t, pool, egress)
+			controller.restoreIPAllocations(nil)
+			service := &v1.Service{
+				ObjectMeta: metav1.ObjectMeta{Namespace: metav1.NamespaceDefault, Name: "kubernetes"},
+				Spec:       v1.ServiceSpec{ClusterIP: tc.clusterIP},
+			}
+			serviceIndexer := controller.informerFactory.Core().V1().Services().Informer().GetIndexer()
+			if tc.clusterIP == "" {
+				require.NoError(t, serviceIndexer.Delete(service))
+			} else {
+				require.NoError(t, serviceIndexer.Update(service))
+			}
+			if tc.exhaust {
+				require.NoError(t, controller.externalIPAllocator.UpdateIPAllocation(pool.Name, net.ParseIP(ipv6)))
+			}
+			err := controller.syncEgress(egress.Name)
+			stored, getErr := controller.crdClient.CrdV1beta2().Egresses().Get(t.Context(), egress.Name, metav1.GetOptions{})
+			require.NoError(t, getErr)
+			condition := meta.FindStatusCondition(stored.Status.Conditions, v1beta2.IPAllocated)
+			require.NotNil(t, condition)
+			if tc.wantErr != "" {
+				require.ErrorContains(t, err, tc.wantErr)
+				assert.Empty(t, stored.Spec.EgressIPs)
+				assert.Equal(t, metav1.ConditionFalse, condition.Status)
+				if tc.exhaust {
+					checkExternalIPPoolUsed(t, controller, pool.Name, 1)
+				}
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, []string{tc.want}, stored.Spec.EgressIPs)
+			assert.Equal(t, tc.families, stored.Spec.IPFamilies)
+			assert.Equal(t, metav1.ConditionTrue, condition.Status)
+		})
+	}
+}
+
+func TestAutomaticEgressPrimaryIPFamilyWithReplacedPoolInLister(t *testing.T) {
+	synctest.Test(t, func(t *testing.T) {
+		pool := newDualStackExternalIPPool("pool")
+		pool.UID = "old-pool"
+		pool.Spec.IPRanges = []v1beta2.IPRange{{CIDR: "2001:db8:10::/120"}, {CIDR: "10.10.10.0/24"}}
+		egress := newEgress("egress", "", pool.Name, nil, nil, nil)
+		controller := startEgressIPController(t, pool, egress)
+		controller.restoreIPAllocations(nil)
+		synctest.Wait()
+
+		// Simulate the informer cache observing the replacement before the allocator handles the event.
+		replacement := newExternalIPPool(pool.Name, "10.10.10.0/24", "", "")
+		replacement.UID = "new-pool"
+		poolIndexer := controller.crdInformerFactory.Crd().V1beta2().ExternalIPPools().Informer().GetIndexer()
+		require.NoError(t, poolIndexer.Update(replacement))
+
+		allocated, _, err := controller.syncEgressIP(egress)
+		require.NoError(t, err)
+		require.Len(t, allocated, 1)
+		assert.Equal(t, "10.10.10.1", allocated[0].String())
+	})
 }
 
 func TestAutomaticEgressAllocationWithExistingIPGroup(t *testing.T) {

@@ -94,8 +94,8 @@ type ExternalIPAllocator interface {
 	IPPoolExists(externalIPPool string) bool
 	// IPPoolUID returns the UID of the pool backing the current allocator.
 	IPPoolUID(externalIPPool string) (types.UID, bool)
-	// IPPoolIPFamilies returns the IP families represented by the IP pool.
-	IPPoolIPFamilies(externalIPPool string) (sets.Set[corev1.IPFamily], error)
+	// IPPoolIPFamilies reads families from the allocator for the given UID, or from the pool spec when no UID is supplied.
+	IPPoolIPFamilies(externalIPPool string, poolUID ...types.UID) (sets.Set[corev1.IPFamily], error)
 	// IPPoolHasIP checks whether the IP pool contains the given IP and it is not reserved.
 	IPPoolHasIP(externalIPPool string, ip net.IP) bool
 	// IPPoolReservesIP checks whether the IP is reserved by the pool and unavailable for allocation.
@@ -520,7 +520,27 @@ func (c *ExternalIPPoolController) IPPoolExists(pool string) bool {
 	return exists
 }
 
-func (c *ExternalIPPoolController) IPPoolIPFamilies(pool string) (sets.Set[corev1.IPFamily], error) {
+// IPPoolIPFamilies returns the families represented by the specified pool instance or pool spec.
+func (c *ExternalIPPoolController) IPPoolIPFamilies(pool string, poolUID ...types.UID) (sets.Set[corev1.IPFamily], error) {
+	if len(poolUID) > 0 {
+		allocator, exists := c.getIPAllocator(pool, poolUID...)
+		if !exists {
+			return nil, ErrExternalIPPoolNotFound
+		}
+		families := sets.New[corev1.IPFamily]()
+		for _, ipRange := range allocator {
+			switch family := ipRange.IPFamily(); family {
+			case utilnet.IPv4:
+				families.Insert(corev1.IPv4Protocol)
+			case utilnet.IPv6:
+				families.Insert(corev1.IPv6Protocol)
+			default:
+				return nil, fmt.Errorf("unsupported IP family %q in ExternalIPPool %s", family, pool)
+			}
+		}
+		return families, nil
+	}
+
 	externalIPPool, err := c.externalIPPoolLister.Get(pool)
 	if apierrors.IsNotFound(err) && c.crdClient != nil {
 		// A newly created Pool may not have been observed by the informer cache yet.

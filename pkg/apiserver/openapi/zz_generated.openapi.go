@@ -6733,7 +6733,7 @@ func schema_pkg_apis_crd_v1beta2_EgressSpec(ref common.ReferenceCallback) common
 							},
 						},
 						SchemaProps: spec.SchemaProps{
-							Description: "IPFamilies specifies the IP families when allocating EgressIPs, in either order. One family requests a single-stack Egress; two families request a dual-stack Egress. When both EgressIPs and IPFamilies are specified, they must have the same length and EgressIPs[i] must have the family IPFamilies[i]. When both fields are omitted, one IP is allocated from ExternalIPPool without a family preference.",
+							Description: "IPFamilies specifies the IP families when allocating EgressIPs, in either order. One family requests a single-stack Egress; two families request a dual-stack Egress. When both EgressIPs and IPFamilies are specified, they must have the same length and EgressIPs[i] must have the family IPFamilies[i]. When both fields are omitted, Antrea allocates one IP from ExternalIPPool, using the Kubernetes cluster's primary IP family for dual-stack pools.",
 							Type:        []string{"array"},
 							Items: &spec.SchemaOrArray{
 								Schema: &spec.Schema{

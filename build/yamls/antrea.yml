@@ -1872,7 +1872,9 @@ spec:
                     IPFamilies specifies the IP families when allocating
                     EgressIPs, in either order. When EgressIPs is also specified,
                     the lists must have the same length and EgressIPs[i] must
-                    have the family IPFamilies[i].
+                    have the family IPFamilies[i]. When both fields are omitted,
+                    Antrea allocates one IP from ExternalIPPool, using the
+                    Kubernetes cluster's primary IP family for dual-stack pools.
                   type: array
                   minItems: 1
                   maxItems: 2

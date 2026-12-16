@@ -32,6 +32,8 @@ import (
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	coreinformers "k8s.io/client-go/informers/core/v1"
+	corelisters "k8s.io/client-go/listers/core/v1"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/client-go/util/retry"
 	"k8s.io/client-go/util/workqueue"
@@ -85,6 +87,8 @@ type EgressController struct {
 	crdClient clientset.Interface
 
 	externalIPAllocator externalippool.ExternalIPAllocator
+	serviceLister       corelisters.ServiceLister
+	serviceListerSynced cache.InformerSynced
 
 	// ipAllocationMap tracks Egress IP reservations and detects changes to the requested addresses.
 	ipAllocationMap   map[string]*ipAllocation
@@ -109,6 +113,7 @@ type EgressController struct {
 func NewEgressController(crdClient clientset.Interface,
 	groupingInterface grouping.Interface,
 	egressInformer egressinformers.EgressInformer,
+	serviceInformer coreinformers.ServiceInformer,
 	externalIPAllocator externalippool.ExternalIPAllocator,
 	egressGroupStore storage.Interface) *EgressController {
 	c := &EgressController{
@@ -128,6 +133,8 @@ func NewEgressController(crdClient clientset.Interface,
 		groupingInterfaceSynced: groupingInterface.HasSynced,
 		ipAllocationMap:         map[string]*ipAllocation{},
 		externalIPAllocator:     externalIPAllocator,
+		serviceLister:           serviceInformer.Lister(),
+		serviceListerSynced:     serviceInformer.Informer().HasSynced,
 	}
 	// Add handlers for Group events and Egress events.
 	c.groupingInterface.AddEventHandler(egressGroupType, c.enqueueEgressGroup)
@@ -178,7 +185,9 @@ func (c *EgressController) Run(stopCh <-chan struct{}) {
 	klog.InfoS("Starting", "controller", controllerName)
 	defer klog.InfoS("Shutting down", "controller", controllerName)
 
-	cacheSyncs := []cache.InformerSynced{c.egressListerSynced, c.groupingInterfaceSynced, c.externalIPAllocator.HasSynced}
+	cacheSyncs := []cache.InformerSynced{
+		c.egressListerSynced, c.serviceListerSynced, c.groupingInterfaceSynced, c.externalIPAllocator.HasSynced,
+	}
 	if !cache.WaitForNamedCacheSync(controllerName, stopCh, cacheSyncs...) {
 		return
 	}
@@ -414,8 +423,11 @@ func (c *EgressController) allocateAutomaticEgressIPs(egress *egressv1beta2.Egre
 	poolName := egress.Spec.ExternalIPPool
 	families := egress.Spec.IPFamilies
 	if len(families) == 0 {
-		// An omitted family preserves the default allocation behavior for existing Egresses.
-		families = []v1.IPFamily{""}
+		family, err := c.defaultEgressIPFamily(poolName, poolUID)
+		if err != nil {
+			return nil, err
+		}
+		families = []v1.IPFamily{family}
 	}
 	var reserved []net.IP
 	defer func() {
@@ -450,6 +462,30 @@ func (c *EgressController) allocateAutomaticEgressIPs(egress *egressv1beta2.Egre
 		}
 	}
 	return allocated, nil
+}
+
+func (c *EgressController) defaultEgressIPFamily(poolName string, poolUID types.UID) (v1.IPFamily, error) {
+	families, err := c.externalIPAllocator.IPPoolIPFamilies(poolName, poolUID)
+	if err != nil {
+		return "", err
+	}
+	if families.Len() < 2 {
+		// Keep the default allocator behavior for single-stack pools and empty pools.
+		return "", nil
+	}
+	// The Kubernetes API Service's ClusterIP comes from the primary Service CIDR.
+	service, err := c.serviceLister.Services(metav1.NamespaceDefault).Get("kubernetes")
+	if err != nil {
+		return "", fmt.Errorf("determining the primary IP family from Service default/kubernetes: %w", err)
+	}
+	ip := net.ParseIP(service.Spec.ClusterIP)
+	if ip == nil {
+		return "", fmt.Errorf("Service default/kubernetes has an invalid ClusterIP %q", service.Spec.ClusterIP)
+	}
+	if ip.To4() != nil {
+		return v1.IPv4Protocol, nil
+	}
+	return v1.IPv6Protocol, nil
 }
 
 // clearEgressIPs preserves both families when removing obsolete dual-stack addresses, so retries and
