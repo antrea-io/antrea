@@ -542,8 +542,13 @@ func serviceIdentityChanged(svcInfo, pSvcInfo *types.ServiceInfo) bool {
 
 func serviceExternalAddressesChanged(svcInfo, pSvcInfo *types.ServiceInfo) bool {
 	return svcInfo.NodePort() != pSvcInfo.NodePort() ||
-		len(smallSliceDifference(svcInfo.LoadBalancerVIPs(), pSvcInfo.LoadBalancerVIPs())) > 0 ||
-		len(smallSliceDifference(svcInfo.ExternalIPs(), pSvcInfo.ExternalIPs())) > 0
+		!smallSliceEqual(svcInfo.LoadBalancerVIPs(), pSvcInfo.LoadBalancerVIPs()) ||
+		!smallSliceEqual(svcInfo.ExternalIPs(), pSvcInfo.ExternalIPs())
+}
+
+// smallSliceEqual reports whether s1 and s2 contain the same set of IPs regardless of order.
+func smallSliceEqual(s1, s2 []net.IP) bool {
+	return len(smallSliceDifference(s1, s2)) == 0 && len(smallSliceDifference(s2, s1)) == 0
 }
 
 // smallSliceDifference builds a slice which includes all the IPs from s1
