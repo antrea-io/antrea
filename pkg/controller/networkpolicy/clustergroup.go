@@ -166,6 +166,8 @@ func (c *NetworkPolicyController) filterInternalGroupsForService(obj metav1.Obje
 
 func (c *NetworkPolicyController) enqueueInternalGroup(key string) {
 	klog.V(4).Infof("Adding new key %s to internal Group queue", key)
+	// The key must be recorded before it is added, so that it cannot be processed first.
+	c.initialPolicySync.groupEnqueued(key)
 	c.internalGroupQueue.Add(key)
 }
 
@@ -187,6 +189,7 @@ func (c *NetworkPolicyController) processNextInternalGroupWorkItem() bool {
 		return false
 	}
 	defer c.internalGroupQueue.Done(key)
+	defer c.initialPolicySync.groupProcessed(key)
 
 	if err := c.syncInternalGroup(key); err != nil {
 		// Put the item back in the workqueue to handle any transient errors.

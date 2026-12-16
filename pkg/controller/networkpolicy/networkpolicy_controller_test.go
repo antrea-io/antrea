@@ -266,6 +266,7 @@ func newControllerWithoutEventHandler(k8sObjects, crdObjects []runtime.Object) (
 		),
 		groupingInterface:      groupEntityIndex,
 		appliedToGroupNotifier: newNotifier(),
+		initialPolicySync:      newInitialSyncTracker(),
 	}
 	npController.tierInformer.Informer().AddIndexers(tierIndexers)
 	npController.acnpInformer.Informer().AddIndexers(acnpIndexers)

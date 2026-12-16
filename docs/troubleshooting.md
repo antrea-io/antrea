@@ -18,6 +18,7 @@
   - [Directly accessing the flow-aggregator API](#directly-accessing-the-flow-aggregator-api)
 - [Troubleshooting Open vSwitch](#troubleshooting-open-vswitch)
 - [Troubleshooting with antctl](#troubleshooting-with-antctl)
+- [New Pods do not start or have no network connectivity](#new-pods-do-not-start-or-have-no-network-connectivity)
 - [Profiling Antrea components](#profiling-antrea-components)
 - [Ask your questions to the Antrea community](#ask-your-questions-to-the-antrea-community)
 <!-- /toc -->
@@ -275,6 +276,58 @@ Agent, which can print the runtime information of `antrea-controller` and
 information on a Node, dump Antrea OVS flows, and perform OVS packet tracing.
 Refer to the [`antctl` guide](antctl.md#usage) to learn how to use these
 commands.
+
+## New Pods do not start or have no network connectivity
+
+`antrea-agent` does not let a new Pod start until the NetworkPolicies that apply
+to it have been realized, and there is no timeout after which the Pod starts
+regardless. See
+[Policy enforcement during the Pod lifecycle](antrea-network-policy.md#policy-enforcement-during-the-pod-lifecycle).
+
+A Pod waiting for its NetworkPolicies stays in the `ContainerCreating` state on
+Linux Nodes, and has no network connectivity on Windows Nodes. Once the Pod has
+waited for 30 seconds, `antrea-agent` records `NetworkPolicyNotRealized` events
+for the Pod, which say what the Pod is waiting for:
+
+```bash
+kubectl get events -n <Pod Namespace> --field-selector involvedObject.name=<Pod name>,reason=NetworkPolicyNotRealized
+```
+
+On Linux Nodes, the `antrea_agent_pod_policy_realization_timeout_count` metric
+counts the CNI ADD requests that gave up waiting for the NetworkPolicies of a
+new Pod. It should not increase. The
+`antrea_agent_pod_policy_realization_pending_count` metric reports how many
+local Pods are waiting for their NetworkPolicies. On Windows Nodes, it should be
+0, except briefly while Pods are being created. On Linux Nodes, it only counts
+the Pods for which a CNI ADD request is in progress, so it can be 0 between the
+retries of kubelet even though some new Pods cannot start.
+
+If the Pod is `waiting for antrea-controller to report the NetworkPolicies of the
+Pod`, `antrea-agent` cannot get them from `antrea-controller`. Check that the
+`antrea-controller` Pod is running, and that the `ControllerConnectionUp`
+condition of the `antrea-agent` running on the Pod's Node is `True`:
+
+```bash
+kubectl get pods -n kube-system -l component=antrea-controller
+kubectl get antreaagentinfo <Node name> -o jsonpath='{.agentConditions[?(@.type=="ControllerConnectionUp")]}'
+```
+
+If `antrea-controller` is running and reachable, check that it is not older than
+`antrea-agent`: an `antrea-controller` that does not serve the
+`podpolicyrealizations` resource cannot report the NetworkPolicies of a Pod.
+`antrea-controller` must be upgraded first. Right after `antrea-controller`
+starts, it does not report the NetworkPolicies of any Pod until it has processed
+all the existing NetworkPolicies. If `antrea-controller` cannot be restored,
+setting the `requireControllerForNewPodNetworkPolicies` configuration option of
+`antrea-agent` to `false` lets new Pods start without it, but a new Pod may then
+run for a short time before all its NetworkPolicies are enforced.
+
+If the Pod is waiting for a rule of a NetworkPolicy to be realized, the
+`antrea-agent` log on the Pod's Node reports why the rule cannot be realized.
+Deleting or fixing the NetworkPolicy lets the Pod start.
+
+The `antrea_agent_pod_policy_realization_duration_seconds` metric reports how
+long new Pods normally wait for their NetworkPolicies.
 
 ## Profiling Antrea components
 

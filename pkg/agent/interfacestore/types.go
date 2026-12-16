@@ -70,6 +70,12 @@ type ContainerInterfaceConfig struct {
 	// Interface name inside container.
 	IFDev string
 	NetNS string
+	// NetworkPending indicates that the network of the Pod has not been enabled yet. It is only
+	// set on Windows, where the network of a new Pod is enabled after CNI ADD has completed, once
+	// the NetworkPolicies of the Pod have been realized. It is persisted in the external IDs of
+	// the OVS port, so that a restart of antrea-agent does not enable the network of a Pod which
+	// is still waiting for its NetworkPolicies.
+	NetworkPending bool
 }
 
 // +k8s:deepcopy-gen=true

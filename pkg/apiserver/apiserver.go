@@ -54,6 +54,7 @@ import (
 	"antrea.io/antrea/v2/pkg/apiserver/registry/networkpolicy/ipgroupassociation"
 	"antrea.io/antrea/v2/pkg/apiserver/registry/networkpolicy/networkpolicy"
 	"antrea.io/antrea/v2/pkg/apiserver/registry/networkpolicy/networkpolicyevaluation"
+	"antrea.io/antrea/v2/pkg/apiserver/registry/networkpolicy/podpolicyrealization"
 	"antrea.io/antrea/v2/pkg/apiserver/registry/stats/antreaclusternetworkpolicystats"
 	"antrea.io/antrea/v2/pkg/apiserver/registry/stats/antreanetworkpolicystats"
 	"antrea.io/antrea/v2/pkg/apiserver/registry/stats/multicastgroup"
@@ -215,6 +216,7 @@ func installAPIGroup(s *APIServer, c completedConfig) error {
 	clusterGroupMembershipStorage := clustergroupmember.NewREST(c.extraConfig.networkPolicyController)
 	groupMembershipStorage := groupmember.NewREST(c.extraConfig.networkPolicyController)
 	groupAssociationStorage := groupassociation.NewREST(c.extraConfig.networkPolicyController)
+	podPolicyRealizationStorage := podpolicyrealization.NewREST(c.extraConfig.networkPolicyController)
 	ipGroupAssociationStorage := ipgroupassociation.NewREST(c.extraConfig.podInformer, c.extraConfig.nodeInformer, c.extraConfig.eeInformer, c.extraConfig.networkPolicyController, c.extraConfig.networkPolicyController)
 	nodeStatsSummaryStorage := nodestatssummary.NewREST(c.extraConfig.statsAggregator)
 	egressGroupStorage := egressgroup.NewREST(c.extraConfig.egressGroupStore)
@@ -229,6 +231,7 @@ func installAPIGroup(s *APIServer, c completedConfig) error {
 	cpv1beta2Storage["networkpolicyevaluation"] = networkPolicyEvaluationStorage
 	cpv1beta2Storage["nodestatssummaries"] = nodeStatsSummaryStorage
 	cpv1beta2Storage["groupassociations"] = groupAssociationStorage
+	cpv1beta2Storage["podpolicyrealizations"] = podPolicyRealizationStorage
 	cpv1beta2Storage["ipgroupassociations"] = ipGroupAssociationStorage
 	cpv1beta2Storage["clustergroupmembers"] = clusterGroupMembershipStorage
 	cpv1beta2Storage["groupmembers"] = groupMembershipStorage

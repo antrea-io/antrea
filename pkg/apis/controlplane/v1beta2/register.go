@@ -80,6 +80,7 @@ func addKnownTypes(scheme *runtime.Scheme) error {
 		&GroupMembers{},
 		&PaginationGetOptions{},
 		&GroupAssociation{},
+		&PodPolicyRealization{},
 		&IPGroupAssociation{},
 		&EgressGroup{},
 		&EgressGroupPatch{},

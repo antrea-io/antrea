@@ -78,6 +78,12 @@ rules:
   - apiGroups:
       - controlplane.antrea.io
     resources:
+      - podpolicyrealizations
+    verbs:
+      - get
+  - apiGroups:
+      - controlplane.antrea.io
+    resources:
       - egressgroups
     verbs:
       - get
@@ -273,7 +279,9 @@ rules:
       - get
       - list
       - watch
+  # Events of the core API group report that the NetworkPolicies of a Pod are not realized.
   - apiGroups:
+      - ""
       - events.k8s.io
     resources:
       - events

@@ -254,35 +254,55 @@ func (c *ruleCache) getNetworkPolicy(uid string) *v1beta.NetworkPolicy {
 	return policy
 }
 
-func (c *ruleCache) getAppliedNetworkPolicies(pod, namespace string, npFilter *querier.NetworkPolicyQueryFilter) []v1beta.NetworkPolicy {
-	var groups []string
+// getAppliedToGroupsForPod returns the names of the AppliedToGroups received by this Node that have
+// the given Pod as a member.
+func (c *ruleCache) getAppliedToGroupsForPod(namespace, pod string) sets.Set[string] {
 	memberPod := &v1beta.GroupMember{Pod: &v1beta.PodReference{Name: pod, Namespace: namespace}}
+	groups := sets.New[string]()
 	c.appliedToSetLock.RLock()
+	defer c.appliedToSetLock.RUnlock()
 	for group, memberSet := range c.appliedToSetByGroup {
 		if memberSet.Has(memberPod) {
-			groups = append(groups, group)
+			groups.Insert(group)
 		}
 	}
-	c.appliedToSetLock.RUnlock()
+	return groups
+}
 
+// getAppliedNetworkPolicyRules returns the rules applied to the given Pod, keyed by rule ID.
+func (c *ruleCache) getAppliedNetworkPolicyRules(namespace, pod string) map[string]*rule {
+	return c.getRulesByAppliedToGroups(c.getAppliedToGroupsForPod(namespace, pod))
+}
+
+// getRulesByAppliedToGroups returns the rules applied to any of the given AppliedToGroups, keyed by
+// rule ID.
+func (c *ruleCache) getRulesByAppliedToGroups(groups sets.Set[string]) map[string]*rule {
+	rules := map[string]*rule{}
+	for group := range groups {
+		objs, _ := c.rules.ByIndex(appliedToGroupIndex, group)
+		for _, obj := range objs {
+			r := obj.(*rule)
+			rules[r.ID] = r
+		}
+	}
+	return rules
+}
+
+func (c *ruleCache) getAppliedNetworkPolicies(pod, namespace string, npFilter *querier.NetworkPolicyQueryFilter) []v1beta.NetworkPolicy {
 	var policies []v1beta.NetworkPolicy
 	policyKeys := sets.New[string]()
-	for _, group := range groups {
-		rules, _ := c.rules.ByIndex(appliedToGroupIndex, group)
-		for _, ruleObj := range rules {
-			rule := ruleObj.(*rule)
-			if policyKeys.Has(string(rule.PolicyUID)) {
-				continue
-			}
-			np := c.getNetworkPolicy(string(rule.PolicyUID))
-			// The Policy might be removed during the query.
-			if np == nil {
-				continue
-			}
-			if c.networkPolicyMatchFilter(npFilter, np) {
-				policies = append(policies, *np)
-				policyKeys.Insert(string(rule.PolicyUID))
-			}
+	for _, rule := range c.getAppliedNetworkPolicyRules(namespace, pod) {
+		if policyKeys.Has(string(rule.PolicyUID)) {
+			continue
+		}
+		np := c.getNetworkPolicy(string(rule.PolicyUID))
+		// The Policy might be removed during the query.
+		if np == nil {
+			continue
+		}
+		if c.networkPolicyMatchFilter(npFilter, np) {
+			policies = append(policies, *np)
+			policyKeys.Insert(string(rule.PolicyUID))
 		}
 	}
 	return policies
@@ -487,12 +507,12 @@ func (c *ruleCache) processExternalEntityUpdate(e interface{}) {
 	}
 }
 
-// processGroupIDUpdates is an infinite loop that takes Service groupID
-// update events from the channel, finds out rules that refer this Service in
-// ToServices field and use dirtyRuleHandler to re-queue these rules.
+// processGroupIDUpdates is a loop that takes Service groupID update events
+// from the channel, finds out rules that refer this Service in ToServices
+// field and use dirtyRuleHandler to re-queue these rules. It returns when the
+// channel is closed.
 func (c *ruleCache) processGroupIDUpdates() {
-	for {
-		svcStr := <-c.groupIDUpdates
+	for svcStr := range c.groupIDUpdates {
 		c.processServiceGroupIDUpdate(svcStr)
 	}
 }

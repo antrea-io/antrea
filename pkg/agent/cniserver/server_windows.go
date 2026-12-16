@@ -44,6 +44,12 @@ func updateResultDNSConfig(result *current.Result, cniConfig *CNIConfig) {
 	klog.Infof("Got runtime DNS configuration: %v", result.DNS)
 }
 
+// waitForPodPolicyRealizationOnCmdAdd indicates whether CNI Add requests wait for the NetworkPolicies
+// that apply to the Pod to be realized. On Windows, the Pod's network is only enabled once its
+// OpenFlow port is ready, after the CNI Add request has completed, and the NetworkPolicies are waited
+// for at that point instead, see updateUnreadyPod.
+const waitForPodPolicyRealizationOnCmdAdd = false
+
 // On windows platform netNS is not used, return it directly.
 func (s *CNIServer) hostNetNsPath(netNS string) string {
 	return netNS

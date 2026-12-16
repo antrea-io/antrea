@@ -34,6 +34,11 @@ func (s *CNIServer) hostNetNsPath(netNS string) string {
 	return s.hostProcPathPrefix + netNS
 }
 
+// waitForPodPolicyRealizationOnCmdAdd indicates whether CNI Add requests wait for the NetworkPolicies
+// that apply to the Pod to be realized. On Linux, the Pod's network is fully set up when the CNI Add
+// request completes, and the Pod's containers are started right after.
+const waitForPodPolicyRealizationOnCmdAdd = true
+
 // isInfraContainer returns true if a container is infra container according to the network namespace path.
 // Always return true on Linux platform, because kubelet only call CNI request for infra container.
 func isInfraContainer(netNS string) bool {

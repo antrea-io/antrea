@@ -233,6 +233,41 @@ var (
 		},
 	)
 
+	PodPolicyRealizationDuration = metrics.NewHistogram(
+		&metrics.HistogramOpts{
+			Namespace: metricNamespaceAntrea,
+			Subsystem: metricSubsystemAgent,
+			Name:      "pod_policy_realization_duration_seconds",
+			Help: "Time new Pods waited for the NetworkPolicies that apply to them to be realized before they could start (on Windows Nodes, before their network was enabled). " +
+				"On Linux Nodes, only the CNI ADD request that succeeded is measured, not the ones that failed before it. Pods that never start are not measured.",
+			StabilityLevel: metrics.ALPHA,
+			Buckets:        []float64{0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30},
+		},
+	)
+
+	PodPolicyRealizationPendingCount = metrics.NewGauge(
+		&metrics.GaugeOpts{
+			Namespace: metricNamespaceAntrea,
+			Subsystem: metricSubsystemAgent,
+			Name:      "pod_policy_realization_pending_count",
+			Help: "Number of new local Pods waiting for the NetworkPolicies that apply to them to be realized. " +
+				"On Linux Nodes, a Pod is only counted while a CNI ADD request is in progress for it, so the value can drop to zero between retries " +
+				"while new Pods cannot start. To detect such Pods, use antrea_agent_pod_policy_realization_timeout_count.",
+			StabilityLevel: metrics.ALPHA,
+		},
+	)
+
+	PodPolicyRealizationTimeoutCount = metrics.NewCounter(
+		&metrics.CounterOpts{
+			Namespace: metricNamespaceAntrea,
+			Subsystem: metricSubsystemAgent,
+			Name:      "pod_policy_realization_timeout_count",
+			Help: "Number of times a CNI ADD request gave up waiting for the NetworkPolicies of a new Pod to be realized, and failed so that it is retried later (Linux Nodes only). " +
+				"A value that keeps increasing means that new Pods cannot start.",
+			StabilityLevel: metrics.ALPHA,
+		},
+	)
+
 	ConntrackPollCycleDuration = metrics.NewHistogram(
 		&metrics.HistogramOpts{
 			Namespace:      metricNamespaceAntrea,
@@ -277,6 +312,18 @@ func InitializeNetworkPolicyMetrics() {
 
 	if err := legacyregistry.Register(FQDNCacheSize); err != nil {
 		klog.ErrorS(err, "Failed to register metrics with Prometheus", "metrics", "antrea_agent_fqdn_cache_size")
+	}
+
+	if err := legacyregistry.Register(PodPolicyRealizationDuration); err != nil {
+		klog.ErrorS(err, "Failed to register metrics with Prometheus", "metrics", "antrea_agent_pod_policy_realization_duration_seconds")
+	}
+
+	if err := legacyregistry.Register(PodPolicyRealizationPendingCount); err != nil {
+		klog.ErrorS(err, "Failed to register metrics with Prometheus", "metrics", "antrea_agent_pod_policy_realization_pending_count")
+	}
+
+	if err := legacyregistry.Register(PodPolicyRealizationTimeoutCount); err != nil {
+		klog.ErrorS(err, "Failed to register metrics with Prometheus", "metrics", "antrea_agent_pod_policy_realization_timeout_count")
 	}
 
 	if err := legacyregistry.Register(FQDNCacheEvictionCount); err != nil {

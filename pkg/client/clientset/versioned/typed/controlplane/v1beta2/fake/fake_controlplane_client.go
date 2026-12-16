@@ -1,4 +1,4 @@
-// Copyright 2025 Antrea Authors
+// Copyright 2026 Antrea Authors
 //
 // Licensed under the Apache License, Version 2.0 (the "License");
 // you may not use this file except in compliance with the License.
@@ -64,6 +64,10 @@ func (c *FakeControlplaneV1beta2) NetworkPolicyEvaluations() v1beta2.NetworkPoli
 
 func (c *FakeControlplaneV1beta2) NodeStatsSummaries() v1beta2.NodeStatsSummaryInterface {
 	return newFakeNodeStatsSummaries(c)
+}
+
+func (c *FakeControlplaneV1beta2) PodPolicyRealizations(namespace string) v1beta2.PodPolicyRealizationInterface {
+	return newFakePodPolicyRealizations(c, namespace)
 }
 
 func (c *FakeControlplaneV1beta2) SupportBundleCollections() v1beta2.SupportBundleCollectionInterface {

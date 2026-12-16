@@ -25,6 +25,8 @@ type K8sArgs struct {
 	K8S_POD_NAME               cnitypes.UnmarshallableString
 	K8S_POD_NAMESPACE          cnitypes.UnmarshallableString
 	K8S_POD_INFRA_CONTAINER_ID cnitypes.UnmarshallableString
+	// K8S_POD_UID is not provided by all container runtimes.
+	K8S_POD_UID cnitypes.UnmarshallableString
 }
 
 type RuntimeDNS struct {
