@@ -277,6 +277,64 @@ func TestConntrackConnectionStore_HostNetworkConnections(t *testing.T) {
 	}
 }
 
+// TestConntrackConnectionStore_HostNetworkClassificationKept validates that a connection identified
+// as initiated by the host network of this Node keeps this classification in the connection store
+// when it is no longer identified by the FromExternalCorrelator, because its default-zone entry is
+// gone (e.g., it expired between the dumps of the Antrea zone and of the default zone). The
+// FlowExporter relies on it to skip the connections addressed directly to local Pods, such as kubelet
+// probes.
+func TestConntrackConnectionStore_HostNetworkClassificationKept(t *testing.T) {
+	localPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "local-pod", Namespace: "ns1", UID: "local-pod-uid"}}
+	refTime := time.Now()
+	flowKey := connection.Tuple{SourceAddress: hostTestLocalGwIPv4, DestinationAddress: hostTestLocalPodIPv4, Protocol: 6, SourcePort: 40000, DestinationPort: 80}
+	antreaZoneConn := func(packets uint64) *connection.Connection {
+		return &connection.Connection{
+			ID:                         1,
+			Zone:                       openflow.CtZone,
+			FlowKey:                    flowKey,
+			OriginalDestinationAddress: flowKey.DestinationAddress,
+			OriginalDestinationPort:    flowKey.DestinationPort,
+			OriginalPackets:            packets,
+			StartTime:                  refTime,
+			StopTime:                   refTime,
+		}
+	}
+	defaultZoneConn := &connection.Connection{
+		ID:                         2,
+		Zone:                       DefaultZone,
+		FlowKey:                    flowKey,
+		OriginalDestinationAddress: flowKey.DestinationAddress,
+		OriginalDestinationPort:    flowKey.DestinationPort,
+		StartTime:                  refTime,
+		StopTime:                   refTime,
+	}
+
+	ctrl := gomock.NewController(t)
+	mockPodStore := objectstoretest.NewMockPodStore(ctrl)
+	mockPodStore.EXPECT().GetPodByIPAndTime(hostTestLocalPodIPv4.String(), gomock.Any()).Return(localPod, true).AnyTimes()
+	mockPodStore.EXPECT().GetPodByIPAndTime(gomock.Any(), gomock.Any()).Return(nil, false).AnyTimes()
+	correlator := NewFromExternalCorrelator(nil, nil, hostTestNodeIPs)
+	cs := NewConntrackConnectionStore(nil, mockPodStore, nil, testFlowExporterOptions)
+
+	// First poll: both entries are present, and the connection is identified.
+	conn := antreaZoneConn(1)
+	correlator.Correlate([]*connection.Connection{defaultZoneConn}, []*connection.Connection{conn})
+	require.True(t, conn.IsFromHostNetwork)
+	cs.AddOrUpdateConn(conn)
+
+	// Second poll: the default-zone entry is gone, so the connection is no longer identified.
+	conn = antreaZoneConn(2)
+	correlator.Correlate(nil, []*connection.Connection{conn})
+	require.False(t, conn.IsFromHostNetwork)
+	cs.AddOrUpdateConn(conn)
+
+	storedConn, exists := cs.GetConnByKey(flowKey)
+	require.True(t, exists)
+	assert.True(t, storedConn.IsFromHostNetwork, "The connection should keep its classification")
+	assert.Equal(t, "local-pod", storedConn.DestinationPodName)
+	assert.Equal(t, uint64(2), storedConn.OriginalPackets, "The connection should be updated")
+}
+
 // TestFromExternalCorrelator_HostNetwork validates that the Antrea-zone connections initiated by
 // the host network of this Node are identified from their default-zone entry, and that the
 // connections from external clients masqueraded with the gateway IP are not, even when they cannot

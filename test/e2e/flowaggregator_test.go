@@ -2488,7 +2488,10 @@ func testExternalToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 // than assumed: in encap mode, the host uses the IP of its Antrea gateway to connect to any Pod,
 // while in noEncap mode, it uses its transport IP to connect to a Pod running on another Node.
 // The source is not a Pod, so the flows are reported as FROM_EXTERNAL flows, and the source Node is
-// reported when the source address is its gateway IP.
+// reported when the connection goes through its Antrea gateway, i.e., when its source address is
+// its gateway IP, or when the host masquerades it with its gateway IP (e.g., for a Service). The
+// connections initiated by the host network of a Node and addressed directly to Pods running on
+// the same Node (e.g., kubelet probes) are not reported at all.
 func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 	const destinationNodeIndex = 1
 	dstNodeName := nodeName(destinationNodeIndex)
@@ -2536,20 +2539,88 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 			assert.Equal(t, dstNodeName, recordField(t, record, "destinationNodeName"), "Record does not have the expected destination Node")
 		}
 	}
+	// checkNeverReported checks that no record of a connection from sourceIP to the nginx Pod is
+	// ever received, from sourcePort unless it is empty. The fields are compared for equality, as
+	// the collector holds the records of all the previous tests, and an address may be a prefix of
+	// another one.
+	srcIPField, dstIPField := "sourceIPv4Address", "destinationIPv4Address"
+	if isIPv6 {
+		srcIPField, dstIPField = "sourceIPv6Address", "destinationIPv6Address"
+	}
+	checkNeverReported := func(t *testing.T, sourceIP, sourcePort string, msgAndArgs ...any) {
+		isReported := func(record string) bool {
+			dst, _ := ipfixRecordFieldValue(record, dstIPField)
+			src, _ := ipfixRecordFieldValue(record, srcIPField)
+			port, _ := ipfixRecordFieldValue(record, "sourceTransportPort")
+			return dst == dstIP && src == sourceIP && (sourcePort == "" || port == sourcePort)
+		}
+		assert.Never(t, func() bool {
+			allRecords, err := getAllCollectorRecords(data, "ipfix-collector", isIPv6)
+			if err != nil {
+				return false
+			}
+			return slices.ContainsFunc(allRecords, isReported)
+		}, exporterActiveFlowExportTimeout+aggregatorActiveFlowRecordTimeout, time.Second, msgAndArgs...)
+	}
+	// skipIfNotTunneled skips the test unless the connections from the host network of a Node to
+	// the Pods running on other Nodes go through OVS on that Node, and are tunneled to the other
+	// Nodes, in which case both Nodes report them.
+	skipIfNotTunneled := func(t *testing.T) {
+		encapMode, err := data.GetEncapMode()
+		require.NoError(t, err)
+		encryptionMode, err := data.GetEncryptionnMode()
+		require.NoError(t, err)
+		if encapMode != config.TrafficEncapModeEncap || encryptionMode == config.TrafficEncryptionModeWireGuard {
+			t.Skipf("Skipping test as it requires encap mode without WireGuard encryption")
+		}
+	}
+	// checkStatsFromBothNodes checks that the FlowAggregator correlated the records exported by
+	// the source Node and by the destination Node.
+	checkStatsFromBothNodes := func(t *testing.T, records []string) {
+		for _, record := range records {
+			for _, field := range []string{"octetTotalCountFromSourceNode", "octetTotalCountFromDestinationNode"} {
+				value, err := strconv.ParseUint(recordField(t, record, field), 10, 64)
+				require.NoError(t, err)
+				assert.NotZerof(t, value, "Record should have stats from both Nodes, but %s is 0, record: %s", field, record)
+			}
+		}
+	}
+	// createService creates a Service of the given type, which selects the nginx Pod.
+	createService := func(t *testing.T, svcName string, svcType corev1.ServiceType) *corev1.Service {
+		ipFamily := corev1.IPv4Protocol
+		if isIPv6 {
+			svcName += "v6"
+			ipFamily = corev1.IPv6Protocol
+		}
+		svc, err := data.CreateServiceWithAnnotations(svcName, data.testNamespace, 80, containerPort, corev1.ProtocolTCP, map[string]string{"antrea-e2e": nginxPodName}, false, false, svcType, &ipFamily, nil)
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			_ = data.clientset.CoreV1().Services(data.testNamespace).Delete(context.Background(), svcName, metav1.DeleteOptions{})
+		})
+		return svc
+	}
+	nodeIP := func(nodeIndex int) string {
+		if isIPv6 {
+			return nodeIPv6(nodeIndex)
+		}
+		return nodeIPv4(nodeIndex)
+	}
+	const sourceNodeIndex = 0
+	srcNodeName := nodeName(sourceNodeIndex)
 	url := "http://" + net.JoinHostPort(dstIP, "80")
 
 	t.Run("SameNode", func(t *testing.T) {
-		sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, url)
+		sourceIP, _ := connectFromHostNetwork(t, destinationNodeIndex, url)
 		// The route to the local Pod subnet goes through the Antrea gateway, so its IP is
 		// used as the source address, regardless of the traffic mode.
 		require.Equal(t, gatewayIP(destinationNodeIndex), sourceIP, "The host should use its gateway IP to connect to a local Pod")
-		records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
-		checkRecords(t, records, dstNodeName)
+		// The connection is addressed directly to a local Pod, so it is not reported. Any source
+		// port is checked, to also cover the connection attempts retried by curl: no other
+		// connection from the gateway IP to the nginx Pod precedes this check.
+		checkNeverReported(t, sourceIP, "", "The connections from %s, initiated by the host network of Node %s directly towards a local Pod, should not be reported", sourceIP, dstNodeName)
 	})
 
 	t.Run("DifferentNode", func(t *testing.T) {
-		const sourceNodeIndex = 0
-		srcNodeName := nodeName(sourceNodeIndex)
 		encapMode, err := data.GetEncapMode()
 		require.NoError(t, err)
 		encryptionMode, err := data.GetEncryptionnMode()
@@ -2574,104 +2645,112 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 		}
 		// Both Nodes report the connection, and the FlowAggregator correlates the records.
 		checkRecords(t, records, srcNodeName)
-		for _, record := range records {
-			for _, field := range []string{"octetTotalCountFromSourceNode", "octetTotalCountFromDestinationNode"} {
-				value, err := strconv.ParseUint(recordField(t, record, field), 10, 64)
-				require.NoError(t, err)
-				assert.NotZerof(t, value, "Record should have stats from both Nodes, but %s is 0, record: %s", field, record)
-			}
-		}
+		checkStatsFromBothNodes(t, records)
 	})
 
 	t.Run("ClusterIP", func(t *testing.T) {
-		svcName := "host-net-to-pod-svc"
-		ipFamily := corev1.IPv4Protocol
-		if isIPv6 {
-			svcName += "v6"
-			ipFamily = corev1.IPv6Protocol
-		}
-		svc, err := data.CreateServiceWithAnnotations(svcName, data.testNamespace, 80, containerPort, corev1.ProtocolTCP, map[string]string{"antrea-e2e": nginxPodName}, false, false, corev1.ServiceTypeClusterIP, &ipFamily, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			_ = data.clientset.CoreV1().Services(data.testNamespace).Delete(context.Background(), svcName, metav1.DeleteOptions{})
-		})
+		svc := createService(t, "host-net-to-pod-svc", corev1.ServiceTypeClusterIP)
+		svcName := svc.Name
 		svcURL := "http://" + net.JoinHostPort(svc.Spec.ClusterIP, "80")
-		// The source address selected by the host is the one used to reach the ClusterIP, which
-		// may be translated before reaching the Pod.
-		sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
-		records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
-		// The source Node is identified when the source address is one of its IPs known to
-		// the agent: its gateway IP (e.g., when AntreaProxy handles the ClusterIP), or its
-		// Node IP (e.g., when kube-proxy handles the ClusterIP, in which case the connection
-		// may also be masqueraded).
-		knownNodeIP := nodeIPv4(destinationNodeIndex)
-		if isIPv6 {
-			knownNodeIP = nodeIPv6(destinationNodeIndex)
-		}
-		expectedSourceNodeName := ""
-		if sourceIP == gatewayIP(destinationNodeIndex) || sourceIP == knownNodeIP {
-			expectedSourceNodeName = dstNodeName
-		} else {
-			t.Logf("The source address %s is neither the gateway IP nor the Node IP, the source Node cannot be identified", sourceIP)
-		}
-		for _, record := range records {
-			checkFlowType(t, record, ipfixregistry.FlowTypeFromExternal)
-			assert.Equal(t, expectedSourceNodeName, recordField(t, record, "sourceNodeName"), "Record does not have the expected source Node")
-			assert.Equal(t, nginxPodName, recordField(t, record, "destinationPodName"), "Record does not have the expected destination Pod")
-			assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
-		}
 
-		// If the connection was masqueraded, the destination Node also sees it with the SNAT
-		// address (the gateway IP) as the source. It must be correlated with its default-zone
-		// counterpart, and not be reported again as a connection from the host network.
-		snatIPField, unspecified := proxySnatIPField(isIPv6)
-		snatIP := recordField(t, records[0], snatIPField)
-		snatPort := recordField(t, records[0], "proxySnatPort")
-		if snatIP == unspecified || snatPort == "0" {
-			return
-		}
-		src, dst := matchSrcAndDstAddress(snatIP, dstIP, false, isIPv6)
-		assert.Never(t, func() bool {
-			allRecords, err := getAllCollectorRecords(data, "ipfix-collector", isIPv6)
-			if err != nil {
-				return false
+		t.Run("SameNode", func(t *testing.T) {
+			// The source address selected by the host is the one used to reach the ClusterIP,
+			// which may be translated before reaching the Pod.
+			sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
+			records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+			// The connection is reported although the Endpoint is a local Pod, as it is
+			// addressed to a Service rather than directly to the Pod. The source Node is
+			// identified when the source address is one of its IPs known to the agent: its
+			// gateway IP (e.g., when AntreaProxy handles the ClusterIP), or its Node IP (e.g.,
+			// when kube-proxy handles the ClusterIP, in which case the connection may also be
+			// masqueraded).
+			expectedSourceNodeName := ""
+			if sourceIP == gatewayIP(destinationNodeIndex) || sourceIP == nodeIP(destinationNodeIndex) {
+				expectedSourceNodeName = dstNodeName
+			} else {
+				t.Logf("The source address %s is neither the gateway IP nor the Node IP, the source Node cannot be identified", sourceIP)
 			}
-			return len(filterCollectorRecords(allRecords, src, dst, "sourceTransportPort: "+snatPort)) > 0
-		}, exporterActiveFlowExportTimeout+aggregatorActiveFlowRecordTimeout, time.Second,
-			"The masqueraded connection from %s:%s should only be reported with its original source", snatIP, snatPort)
+			for _, record := range records {
+				checkFlowType(t, record, ipfixregistry.FlowTypeFromExternal)
+				assert.Equal(t, expectedSourceNodeName, recordField(t, record, "sourceNodeName"), "Record does not have the expected source Node")
+				assert.Equal(t, nginxPodName, recordField(t, record, "destinationPodName"), "Record does not have the expected destination Pod")
+				assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
+			}
+
+			// If the connection was masqueraded, the destination Node also sees it with the
+			// SNAT address (the gateway IP) as the source. It must be correlated with its
+			// default-zone counterpart, and not be reported again with the SNAT address as the
+			// source.
+			snatIPField, unspecified := proxySnatIPField(isIPv6)
+			snatIP := recordField(t, records[0], snatIPField)
+			snatPort := recordField(t, records[0], "proxySnatPort")
+			if snatIP == unspecified || snatPort == "0" {
+				return
+			}
+			checkNeverReported(t, snatIP, snatPort, "The masqueraded connection from %s:%s should only be reported with its original source", snatIP, snatPort)
+		})
+
+		t.Run("DifferentNode", func(t *testing.T) {
+			skipIfNotTunneled(t)
+			sourceIP, sourcePort := connectFromHostNetwork(t, sourceNodeIndex, svcURL)
+			// See SameNode for how the source address is selected and identified.
+			if sourceIP != gatewayIP(sourceNodeIndex) && sourceIP != nodeIP(sourceNodeIndex) {
+				t.Skipf("The source address %s is neither the gateway IP nor the Node IP, the connection cannot be identified as initiated by the host network of the Node", sourceIP)
+			}
+			// The Endpoint runs on another Node, so the connection is reported. The host or
+			// OVS translates the ClusterIP on the source Node, and the FlowAggregator
+			// correlates the records of both Nodes.
+			records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+			checkRecords(t, records, srcNodeName)
+			for _, record := range records {
+				assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
+			}
+			checkStatsFromBothNodes(t, records)
+		})
 	})
 
 	t.Run("NodePort", func(t *testing.T) {
-		svcName := "host-net-to-pod-nodeport"
-		ipFamily := corev1.IPv4Protocol
-		nodeIP := nodeIPv4(destinationNodeIndex)
-		if isIPv6 {
-			svcName += "v6"
-			ipFamily = corev1.IPv6Protocol
-			nodeIP = nodeIPv6(destinationNodeIndex)
-		}
-		svc, err := data.CreateServiceWithAnnotations(svcName, data.testNamespace, 80, containerPort, corev1.ProtocolTCP, map[string]string{"antrea-e2e": nginxPodName}, false, false, corev1.ServiceTypeNodePort, &ipFamily, nil)
-		require.NoError(t, err)
-		t.Cleanup(func() {
-			_ = data.clientset.CoreV1().Services(data.testNamespace).Delete(context.Background(), svcName, metav1.DeleteOptions{})
+		svc := createService(t, "host-net-to-pod-nodeport", corev1.ServiceTypeNodePort)
+		svcName := svc.Name
+		nodePort := strconv.Itoa(int(svc.Spec.Ports[0].NodePort))
+
+		t.Run("SameNode", func(t *testing.T) {
+			svcURL := "http://" + net.JoinHostPort(nodeIP(destinationNodeIndex), nodePort)
+			// The destination is local, so the host selects it as the source address. Whether
+			// kube-proxy or AntreaProxy (with proxyAll) handles the NodePort, the host
+			// translates the destination, and masquerades the connection with its gateway IP
+			// when sending it to antrea-gw0. The connection is reported although the Endpoint is
+			// a local Pod, as it is addressed to a Service rather than directly to the Pod, with
+			// the source address used by the host before SNAT, and the NodePort Service.
+			sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
+			require.Equal(t, nodeIP(destinationNodeIndex), sourceIP, "The host should use its Node IP to connect to a NodePort on its Node IP")
+			records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+			checkRecords(t, records, dstNodeName)
+			snatIPField, _ := proxySnatIPField(isIPv6)
+			for _, record := range records {
+				assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
+				assert.Equal(t, gatewayIP(destinationNodeIndex), recordField(t, record, snatIPField), "Record does not have the expected ProxySnat address")
+			}
 		})
-		svcURL := "http://" + net.JoinHostPort(nodeIP, strconv.Itoa(int(svc.Spec.Ports[0].NodePort)))
-		// The destination is local, so the host selects it as the source address. Whether
-		// kube-proxy or AntreaProxy (with proxyAll) handles the NodePort, the host translates the
-		// destination, and masquerades the connection with its gateway IP when sending it to
-		// antrea-gw0. The record reports the source address used by the host before SNAT, and the
-		// NodePort Service.
-		sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
-		require.Equal(t, nodeIP, sourceIP, "The host should use its Node IP to connect to a NodePort on its Node IP")
-		records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
-		snatIPField, _ := proxySnatIPField(isIPv6)
-		for _, record := range records {
-			checkFlowType(t, record, ipfixregistry.FlowTypeFromExternal)
-			assert.Equal(t, dstNodeName, recordField(t, record, "sourceNodeName"), "Record does not have the expected source Node")
-			assert.Equal(t, nginxPodName, recordField(t, record, "destinationPodName"), "Record does not have the expected destination Pod")
-			assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
-			assert.Equal(t, gatewayIP(destinationNodeIndex), recordField(t, record, snatIPField), "Record does not have the expected ProxySnat address")
-		}
+
+		t.Run("DifferentNode", func(t *testing.T) {
+			skipIfNotTunneled(t)
+			// The client connects to the NodePort on the IP of its own Node, whose host
+			// translates and masquerades the connection as in SameNode. The Endpoint runs on
+			// another Node, so the connection is reported, with the source address used by the
+			// host before SNAT, and the NodePort Service.
+			svcURL := "http://" + net.JoinHostPort(nodeIP(sourceNodeIndex), nodePort)
+			sourceIP, sourcePort := connectFromHostNetwork(t, sourceNodeIndex, svcURL)
+			require.Equal(t, nodeIP(sourceNodeIndex), sourceIP, "The host should use its Node IP to connect to a NodePort on its Node IP")
+			records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+			checkRecords(t, records, srcNodeName)
+			snatIPField, _ := proxySnatIPField(isIPv6)
+			for _, record := range records {
+				assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
+				assert.Equal(t, gatewayIP(sourceNodeIndex), recordField(t, record, snatIPField), "Record does not have the expected ProxySnat address")
+			}
+			checkStatsFromBothNodes(t, records)
+		})
 	})
 }
 
