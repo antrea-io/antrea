@@ -251,6 +251,20 @@ blocking BGP failover on conversion. Agents suppress these two expected
 deprecation warnings in their logs; API server metrics and audit annotations
 still record this deprecated API usage.
 
+Dual-stack Egress requires all Agents to support the dual-stack datapath. Upgrade
+both the Controller and every Agent before creating dual-stack Egresses or
+converting existing Egresses to dual-stack. Older Agents may interpret only one
+IP or clear the assignment status, resulting in conflicting assignments and BGP
+advertisements. The supported version skew does not enable new datapath features
+on older Agents. Before rolling back to Agents without dual-stack Egress support,
+remove dual-stack Egresses or convert them to single-stack through v1beta2.
+
+Dual-stack Egress status uses v1beta2 to preserve both addresses and therefore
+requires the conversion webhook while v1beta1 remains the storage version.
+Existing datapath configuration continues to operate during a Controller outage,
+but publishing a new dual-stack assignment, including the status consumed by BGP,
+waits for the conversion webhook to become available again.
+
 The storage-switch release and final migration and removal schedule will be
 determined in a follow-up PR. In the release that switches storage to v1beta2,
 users will need to run

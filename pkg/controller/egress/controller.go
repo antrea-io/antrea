@@ -20,6 +20,7 @@ import (
 	"fmt"
 	"net"
 	"reflect"
+	"slices"
 	"sync"
 	"time"
 
@@ -61,12 +62,22 @@ const (
 	egressGroupType grouping.GroupType = "egressGroup"
 
 	externalIPPoolIndex = "externalIPPool"
+	egressIPIndex       = "egressIP"
 )
 
-// ipAllocation contains the IP and the IP Pool which allocates it.
+// ipAllocation records the reserved IPs and the Egress configuration for which they were reserved.
 type ipAllocation struct {
-	ip     net.IP
-	ipPool string
+	ips          []net.IP
+	requestedIPs []net.IP
+	ipPool       string
+	poolUID      types.UID
+}
+
+func (a *ipAllocation) matches(egress *egressv1beta2.Egress) bool {
+	return a.ipPool == egress.Spec.ExternalIPPool &&
+		slices.EqualFunc(a.requestedIPs, egress.Spec.EgressIPs, func(ip net.IP, value string) bool {
+			return ip.Equal(net.ParseIP(value))
+		})
 }
 
 // EgressController is responsible for synchronizing the EgressGroups selected by Egresses.
@@ -75,8 +86,7 @@ type EgressController struct {
 
 	externalIPAllocator externalippool.ExternalIPAllocator
 
-	// ipAllocationMap is a map from Egress name to ipAllocation, which is used to check whether the Egress's IP has
-	// changed and to release the IP after the Egress is removed.
+	// ipAllocationMap tracks Egress IP reservations and detects changes to the requested addresses.
 	ipAllocationMap   map[string]*ipAllocation
 	ipAllocationMutex sync.RWMutex
 
@@ -129,17 +139,32 @@ func NewEgressController(crdClient clientset.Interface,
 		},
 		resyncPeriod,
 	)
-	// externalIPPoolIndex will be used to get all Egresses associated with a given ExternalIPPool.
-	egressInformer.Informer().AddIndexers(cache.Indexers{externalIPPoolIndex: func(obj interface{}) (strings []string, e error) {
-		egress, ok := obj.(*egressv1beta2.Egress)
-		if !ok {
-			return nil, fmt.Errorf("obj is not Egress: %+v", obj)
-		}
-		if egress.Spec.ExternalIPPool == "" {
-			return nil, nil
-		}
-		return []string{egress.Spec.ExternalIPPool}, nil
-	}})
+	// Index by Pool for reconciliation and canonical IP for targeted overlap validation.
+	egressInformer.Informer().AddIndexers(cache.Indexers{
+		externalIPPoolIndex: func(obj interface{}) ([]string, error) {
+			egress, ok := obj.(*egressv1beta2.Egress)
+			if !ok || egress == nil {
+				return nil, fmt.Errorf("expected a non-nil Egress, got %T", obj)
+			}
+			if egress.Spec.ExternalIPPool == "" {
+				return nil, nil
+			}
+			return []string{egress.Spec.ExternalIPPool}, nil
+		},
+		egressIPIndex: func(obj interface{}) ([]string, error) {
+			egress, ok := obj.(*egressv1beta2.Egress)
+			if !ok || egress == nil {
+				return nil, fmt.Errorf("expected a non-nil Egress, got %T", obj)
+			}
+			var ips []string
+			for _, value := range egress.Spec.EgressIPs {
+				if ip := net.ParseIP(value); ip != nil {
+					ips = append(ips, ip.String())
+				}
+			}
+			return ips, nil
+		},
+	})
 	c.externalIPAllocator.AddEventHandler(func(ipPool string) {
 		c.enqueueEgresses(ipPool)
 	})
@@ -168,27 +193,50 @@ func (c *EgressController) Run(stopCh <-chan struct{}) {
 // restoreIPAllocations restores the existing EgressIPs of Egresses and records the successful ones in ipAllocationMap.
 func (c *EgressController) restoreIPAllocations(egresses []*egressv1beta2.Egress) {
 	var previousIPAllocations []externalippool.IPAllocation
+	requested := make(map[string][]net.IP)
+	poolUIDs := make(map[string]types.UID)
 	for _, egress := range egresses {
-		// Dual-stack allocation is not implemented yet, so only restore single-stack allocations.
-		egressIP := singleEgressIPFromSpec(&egress.Spec)
-		if egress.Spec.ExternalIPPool == "" || egressIP == "" {
+		if egress.Spec.ExternalIPPool == "" {
 			continue
 		}
-		ip := net.ParseIP(egressIP)
-		allocation := externalippool.IPAllocation{
-			ObjectReference: v1.ObjectReference{
-				Name: egress.Name,
-				Kind: egress.Kind,
-			},
-			IPPoolName: egress.Spec.ExternalIPPool,
-			IP:         ip,
+		poolUID, poolExists := c.externalIPAllocator.IPPoolUID(egress.Spec.ExternalIPPool)
+		poolUIDs[egress.Name] = poolUID
+		for _, egressIP := range egress.Spec.EgressIPs {
+			ip := net.ParseIP(egressIP)
+			requested[egress.Name] = append(requested[egress.Name], ip)
+			if !poolExists {
+				continue
+			}
+			previousIPAllocations = append(previousIPAllocations, externalippool.IPAllocation{
+				ObjectReference: v1.ObjectReference{Name: egress.Name, Kind: egress.Kind},
+				IPPoolName:      egress.Spec.ExternalIPPool,
+				IP:              ip,
+				PoolUID:         &poolUID,
+			})
 		}
-		previousIPAllocations = append(previousIPAllocations, allocation)
 	}
 	succeededAllocations := c.externalIPAllocator.RestoreIPAllocations(previousIPAllocations)
+	restored := make(map[string][]net.IP)
 	for _, alloc := range succeededAllocations {
-		c.setIPAllocation(alloc.ObjectReference.Name, alloc.IP, alloc.IPPoolName)
-		klog.InfoS("Restored EgressIP", "egress", alloc.ObjectReference.Name, "ip", alloc.IP, "pool", alloc.IPPoolName)
+		restored[alloc.ObjectReference.Name] = append(restored[alloc.ObjectReference.Name], alloc.IP)
+	}
+	for _, egress := range egresses {
+		ips := restored[egress.Name]
+		requestedIPs := requested[egress.Name]
+		poolUID := poolUIDs[egress.Name]
+		if len(requestedIPs) == 0 {
+			continue
+		}
+		if len(ips) != len(requestedIPs) {
+			c.releaseEgressIPs(egress.Name, ips, egress.Spec.ExternalIPPool, poolUID)
+			ips = nil
+			klog.V(2).InfoS("Egress IP allocation restoration is incomplete", "egress", egress.Name, "pool", egress.Spec.ExternalIPPool)
+		} else {
+			klog.InfoS("Restored EgressIPs", "egress", egress.Name, "ips", ips, "pool", egress.Spec.ExternalIPPool)
+		}
+		// Retain the observed spec even if restoration failed, so reconciliation can distinguish stale
+		// addresses after a restart from a new explicit request. Only ips contains owned reservations.
+		c.setIPAllocation(egress.Name, &ipAllocation{ips: ips, requestedIPs: requestedIPs, ipPool: egress.Spec.ExternalIPPool, poolUID: poolUID})
 	}
 }
 
@@ -216,14 +264,11 @@ func (c *EgressController) processNextEgressGroupWorkItem() bool {
 	return true
 }
 
-func (c *EgressController) getIPAllocation(egressName string) (net.IP, string, bool) {
+func (c *EgressController) getIPAllocation(egressName string) (*ipAllocation, bool) {
 	c.ipAllocationMutex.RLock()
 	defer c.ipAllocationMutex.RUnlock()
 	allocation, exists := c.ipAllocationMap[egressName]
-	if !exists {
-		return nil, "", false
-	}
-	return allocation.ip, allocation.ipPool, true
+	return allocation, exists
 }
 
 func (c *EgressController) deleteIPAllocation(egressName string) {
@@ -232,141 +277,238 @@ func (c *EgressController) deleteIPAllocation(egressName string) {
 	delete(c.ipAllocationMap, egressName)
 }
 
-func (c *EgressController) setIPAllocation(egressName string, ip net.IP, poolName string) {
+func (c *EgressController) setIPAllocation(egressName string, allocation *ipAllocation) {
 	c.ipAllocationMutex.Lock()
 	defer c.ipAllocationMutex.Unlock()
-	c.ipAllocationMap[egressName] = &ipAllocation{
-		ip:     ip,
-		ipPool: poolName,
-	}
+	c.ipAllocationMap[egressName] = allocation
 }
 
-// syncEgressIP is responsible for releasing stale EgressIP and allocating new EgressIP for an Egress if applicable.
-func (c *EgressController) syncEgressIP(egress *egressv1beta2.Egress) (net.IP, *egressv1beta2.Egress, error) {
-	egressIP := singleEgressIPFromSpec(&egress.Spec)
-	prevIP, prevIPPool, exists := c.getIPAllocation(egress.Name)
-	if exists {
-		// The EgressIP and the ExternalIPPool haven't changed.
-		if prevIP.String() == egressIP && prevIPPool == egress.Spec.ExternalIPPool {
-			// If the EgressIP is still valid for the ExternalIPPool, nothing needs to be done.
-			if c.externalIPAllocator.IPPoolHasIP(prevIPPool, prevIP) {
-				return prevIP, egress, nil
-			}
-			// The ExternalIPPool may no longer exist, or the IP is not in range.
-			// Reclaim the IP from the Egress API.
-			klog.InfoS("Allocated EgressIP is no longer part of ExternalIPPool, releasing it", "egress", klog.KObj(egress), "ip", egressIP, "pool", egress.Spec.ExternalIPPool)
-			if updatedEgress, err := c.updateEgressIP(egress, ""); err != nil {
-				return nil, egress, err
-			} else {
-				egress = updatedEgress
-				egressIP = singleEgressIPFromSpec(&egress.Spec)
-			}
-		}
-		// Either EgressIP or ExternalIPPool changes, release the previous one first.
-		c.releaseEgressIP(egress.Name, prevIP, prevIPPool)
-	}
-
-	// Skip allocating EgressIP if ExternalIPPool is not specified and return whatever user specifies.
-	if egress.Spec.ExternalIPPool == "" {
-		return net.ParseIP(egressIP), egress, nil
-	}
-
-	if !c.externalIPAllocator.IPPoolExists(egress.Spec.ExternalIPPool) {
-		// The IP pool has been deleted, reclaim the IP from the Egress API.
-		if egressIP != "" {
-			if updatedEgress, err := c.updateEgressIP(egress, ""); err != nil {
-				return nil, egress, err
-			} else {
-				egress = updatedEgress
-			}
-		}
-		return nil, egress, fmt.Errorf("ExternalIPPool %s does not exist", egress.Spec.ExternalIPPool)
-	}
-
-	var ip net.IP
-	// User specifies the Egress IP, try to allocate it. If it fails, the datapath may still work, we just don't track
-	// the IP allocation so deleting this Egress won't release the IP to the Pool.
-	// TODO: Use validation webhook to ensure the requested IP matches the pool.
-	if egressIP != "" {
-		ip = net.ParseIP(egressIP)
-		if err := c.externalIPAllocator.UpdateIPAllocation(egress.Spec.ExternalIPPool, ip); err != nil {
-			return nil, egress, fmt.Errorf("error when allocating IP %v for Egress %s from ExternalIPPool %s: %v", ip, egress.Name, egress.Spec.ExternalIPPool, err)
-		}
-	} else {
-		var err error
-		// User doesn't specify the Egress IP, allocate one.
-		if len(egress.Spec.IPFamilies) == 1 {
-			ip, err = c.externalIPAllocator.AllocateIPFromPoolWithFamily(egress.Spec.ExternalIPPool, egress.Spec.IPFamilies[0])
-		} else {
-			// Preserve the allocation behavior for existing Egresses and single-stack Pools when no family is specified.
-			ip, err = c.externalIPAllocator.AllocateIPFromPool(egress.Spec.ExternalIPPool)
-		}
+// syncEgressIP releases obsolete allocations and allocates all requested Egress IPs together.
+// It returns a nil Egress if the current spec could not be confirmed for a status update.
+func (c *EgressController) syncEgressIP(egress *egressv1beta2.Egress) ([]net.IP, *egressv1beta2.Egress, error) {
+	previous, exists := c.getIPAllocation(egress.Name)
+	sameRequest := exists && previous.matches(egress)
+	if exists && !sameRequest && len(previous.ips) > 0 {
+		// The informer may not have observed our allocation patch yet. Confirm the change
+		// before making an address still in the stored spec available to other Egresses.
+		current, err := c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{})
 		if err != nil {
-			return nil, egress, err
+			return nil, nil, err
 		}
-		if updatedEgress, err := c.updateEgressIP(egress, ip.String()); err != nil {
-			if rerr := c.externalIPAllocator.ReleaseIP(egress.Spec.ExternalIPPool, ip); rerr != nil &&
-				rerr != externalippool.ErrExternalIPPoolNotFound {
-				klog.ErrorS(rerr, "Failed to release IP", "ip", ip, "pool", egress.Spec.ExternalIPPool)
+		egress = current
+		sameRequest = previous.matches(egress)
+	}
+	poolName := egress.Spec.ExternalIPPool
+	poolUID, poolExists := c.externalIPAllocator.IPPoolUID(poolName)
+	samePool := exists && poolExists && previous.ipPool == poolName && previous.poolUID == poolUID
+	var retained []net.IP
+	if exists {
+		if sameRequest {
+			ips := previous.requestedIPs
+			valid := true
+			reserved := false
+			for _, ip := range ips {
+				if !c.externalIPAllocator.IPPoolHasIP(poolName, ip) {
+					valid = false
+					if c.externalIPAllocator.IPPoolReservesIP(poolName, ip) {
+						reserved = true
+						break
+					}
+				}
 			}
-			return nil, egress, err
-		} else {
-			egress = updatedEgress
+			if samePool && valid && len(previous.ips) == len(ips) {
+				return previous.ips, egress, nil
+			}
+			// Keep explicit gateway requests so allocation can report the error and the user can replace them.
+			// A partial reservation from an update also represents a new explicit request.
+			if !valid && !reserved && (len(previous.ips) == 0 || len(previous.ips) == len(ips)) {
+				klog.InfoS("Allocated EgressIPs are no longer part of ExternalIPPool, releasing them", "egress", klog.KObj(egress), "ips", ips, "pool", poolName)
+				updated, err := c.clearEgressIPs(egress, ips)
+				if err != nil {
+					return nil, egress, err
+				}
+				egress = updated
+			}
 		}
 	}
-	c.setIPAllocation(egress.Name, ip, egress.Spec.ExternalIPPool)
-	klog.InfoS("Allocated EgressIP", "egress", egress.Name, "ip", ip, "pool", egress.Spec.ExternalIPPool)
-	return ip, egress, nil
+	var ips []net.IP
+	for _, value := range egress.Spec.EgressIPs {
+		ips = append(ips, net.ParseIP(value))
+	}
+	if exists {
+		for _, ip := range previous.ips {
+			if samePool && slices.ContainsFunc(ips, ip.Equal) && c.externalIPAllocator.IPPoolHasIP(poolName, ip) {
+				retained = append(retained, ip)
+			} else {
+				c.releaseEgressIPs(egress.Name, []net.IP{ip}, previous.ipPool, previous.poolUID)
+			}
+		}
+		if len(retained) == 0 {
+			c.deleteIPAllocation(egress.Name)
+		} else {
+			// Track retained reservations even if a new address cannot be allocated yet.
+			c.setIPAllocation(egress.Name, &ipAllocation{ips: retained, requestedIPs: ips, ipPool: poolName, poolUID: poolUID})
+		}
+	}
+	if poolName == "" {
+		return ips, egress, nil
+	}
+	if !poolExists {
+		if len(ips) > 0 {
+			updated, err := c.clearEgressIPs(egress, ips)
+			if err != nil {
+				return nil, egress, err
+			}
+			egress = updated
+		}
+		return nil, egress, fmt.Errorf("ExternalIPPool %s does not exist", poolName)
+	}
+	allocated, err := c.allocateEgressIPs(egress, ips, retained, poolUID)
+	if err != nil {
+		return nil, egress, err
+	}
+	if len(ips) == 0 {
+		values := make([]string, 0, len(allocated))
+		for _, ip := range allocated {
+			values = append(values, ip.String())
+		}
+		updated, err := c.updateEgressIPs(egress, values)
+		if err != nil {
+			c.releaseEgressIPs(egress.Name, allocated, poolName, poolUID)
+			return nil, egress, err
+		}
+		egress = updated
+	}
+	c.setIPAllocation(egress.Name, &ipAllocation{ips: allocated, requestedIPs: allocated, ipPool: poolName, poolUID: poolUID})
+	klog.InfoS("Allocated EgressIPs", "egress", egress.Name, "ips", allocated, "pool", poolName)
+	return allocated, egress, nil
 }
 
-// updateEgressIP updates the Egress's single Egress IP in the Kubernetes API.
-func (c *EgressController) updateEgressIP(egress *egressv1beta2.Egress, ip string) (*egressv1beta2.Egress, error) {
-	var egressIPs []string
-	if len(ip) > 0 {
-		egressIPs = []string{ip}
+// allocateEgressIPs reserves the requested addresses, or allocates one for each requested family.
+// If any reservation fails, all reservations made by this call are released.
+func (c *EgressController) allocateEgressIPs(egress *egressv1beta2.Egress, ips, retained []net.IP, poolUID types.UID) ([]net.IP, error) {
+	poolName := egress.Spec.ExternalIPPool
+	var allocated []net.IP
+	if len(ips) > 0 {
+		var newlyReserved []net.IP
+		for _, ip := range ips {
+			if !slices.ContainsFunc(retained, ip.Equal) {
+				if err := c.externalIPAllocator.UpdateIPAllocation(poolName, ip, poolUID); err != nil {
+					c.releaseEgressIPs(egress.Name, newlyReserved, poolName, poolUID)
+					return nil, fmt.Errorf("error allocating IP %s for Egress %s from ExternalIPPool %s: %w", ip, egress.Name, poolName, err)
+				}
+				newlyReserved = append(newlyReserved, ip)
+			}
+			allocated = append(allocated, ip)
+		}
+		return allocated, nil
 	}
+	allocated, err := c.allocateAutomaticEgressIPs(egress, poolUID)
+	if err != nil {
+		return nil, fmt.Errorf("error allocating IP for Egress %s from ExternalIPPool %s: %w", egress.Name, poolName, err)
+	}
+	return allocated, nil
+}
+
+func (c *EgressController) allocateAutomaticEgressIPs(egress *egressv1beta2.Egress, poolUID types.UID) (result []net.IP, err error) {
+	poolName := egress.Spec.ExternalIPPool
+	families := egress.Spec.IPFamilies
+	if len(families) == 0 {
+		// An omitted family preserves the default allocation behavior for existing Egresses.
+		families = []v1.IPFamily{""}
+	}
+	var reserved []net.IP
+	defer func() {
+		// Hold rejected addresses until the search ends so first-fit advances past them.
+		unused := slices.DeleteFunc(reserved, func(ip net.IP) bool {
+			return slices.ContainsFunc(result, ip.Equal)
+		})
+		c.releaseEgressIPs(egress.Name, unused, poolName, poolUID)
+	}()
+	allocated := make([]net.IP, 0, len(families))
+	for _, family := range families {
+		for {
+			var ip net.IP
+			if family == "" {
+				ip, err = c.externalIPAllocator.AllocateIPFromPool(poolName, poolUID)
+			} else {
+				ip, err = c.externalIPAllocator.AllocateIPFromPoolWithFamily(poolName, family, poolUID)
+			}
+			if err != nil {
+				return nil, err
+			}
+			reserved = append(reserved, ip)
+			// Manually managed Egress IPs may be in use without a pool reservation.
+			conflict, err := c.findEgressIPConflict(egress.Name, sets.New(ip.String()), nil)
+			if err != nil {
+				return nil, err
+			}
+			if conflict == nil {
+				allocated = append(allocated, ip)
+				break
+			}
+		}
+	}
+	return allocated, nil
+}
+
+// clearEgressIPs preserves both families when removing obsolete dual-stack addresses, so retries and
+// restarts do not fall back to single-stack allocation. Single-stack Egresses without IPFamilies
+// retain their default allocation behavior when the pool's family changes.
+func (c *EgressController) clearEgressIPs(egress *egressv1beta2.Egress, ips []net.IP) (*egressv1beta2.Egress, error) {
+	if len(egress.Spec.IPFamilies) == 0 && len(ips) == 2 {
+		egress = egress.DeepCopy()
+		for _, ip := range ips {
+			family := v1.IPv6Protocol
+			if ip.To4() != nil {
+				family = v1.IPv4Protocol
+			}
+			egress.Spec.IPFamilies = append(egress.Spec.IPFamilies, family)
+		}
+	}
+	return c.updateEgressIPs(egress, nil)
+}
+
+// updateEgressIPs updates the Egress IP addresses without overwriting a concurrent Egress update.
+func (c *EgressController) updateEgressIPs(egress *egressv1beta2.Egress, ips []string) (*egressv1beta2.Egress, error) {
 	patch := map[string]interface{}{
+		"metadata": map[string]interface{}{
+			"resourceVersion": egress.ResourceVersion,
+		},
 		"spec": map[string]interface{}{
-			"egressIPs": egressIPs,
+			"egressIPs":  ips,
+			"ipFamilies": egress.Spec.IPFamilies,
 		},
 	}
-	patchBytes, _ := json.Marshal(patch)
-	if updatedEgress, err := c.crdClient.CrdV1beta2().Egresses().Patch(context.TODO(), egress.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{}); err != nil {
-		return nil, fmt.Errorf("error when updating EgressIP for Egress %s: %v", egress.Name, err)
-	} else {
-		return updatedEgress, nil
+	patchBytes, err := json.Marshal(patch)
+	if err != nil {
+		return nil, fmt.Errorf("error marshaling EgressIPs patch for Egress %s: %w", egress.Name, err)
 	}
+	updatedEgress, err := c.crdClient.CrdV1beta2().Egresses().Patch(context.TODO(), egress.Name, types.MergePatchType, patchBytes, metav1.PatchOptions{})
+	if err != nil {
+		return nil, fmt.Errorf("error updating EgressIPs for Egress %s: %w", egress.Name, err)
+	}
+	return updatedEgress, nil
 }
 
-// releaseEgressIP removes the Egress's ipAllocation in the cache and releases the IP to the pool.
-func (c *EgressController) releaseEgressIP(egressName string, egressIP net.IP, poolName string) {
-	if err := c.externalIPAllocator.ReleaseIP(poolName, egressIP); err != nil {
-		if err == externalippool.ErrExternalIPPoolNotFound {
-			// Ignore the error since the external IP Pool could be deleted.
-			klog.InfoS("Failed to release EgressIP because IP Pool does not exist", "egress", egressName, "ip", egressIP, "pool", poolName)
+// releaseEgressIPs releases allocations, including those made by an incomplete allocation or restoration.
+func (c *EgressController) releaseEgressIPs(egressName string, ips []net.IP, poolName string, poolUID types.UID) {
+	for _, ip := range ips {
+		if err := c.externalIPAllocator.ReleaseIP(poolName, ip, poolUID); err != nil {
+			if err == externalippool.ErrExternalIPPoolNotFound {
+				klog.InfoS("Failed to release EgressIP because IP Pool does not exist", "egress", egressName, "ip", ip, "pool", poolName)
+			} else {
+				// ReleaseIP errors are non-transient: the Pool may have been recreated with different ranges.
+				klog.ErrorS(err, "Failed to release EgressIP", "egress", egressName, "ip", ip, "pool", poolName)
+			}
 		} else {
-			// It is possible for the external IP Pool to have been deleted and
-			// recreated immediately with a different range, which would trigger this
-			// case. Transient errors in ReleaseIP are not possible, so there is no
-			// point in retrying. We should still delete our own state by calling
-			// deleteIPAllocation.
-			klog.ErrorS(err, "Failed to release IP", "ip", egressIP, "pool", poolName)
+			klog.InfoS("Released EgressIP", "egress", egressName, "ip", ip, "pool", poolName)
 		}
-	} else {
-		klog.InfoS("Released EgressIP", "egress", egressName, "ip", egressIP, "pool", poolName)
 	}
-	c.deleteIPAllocation(egressName)
 }
 
 func requiresDualStackEgress(egress *egressv1beta2.Egress) bool {
 	return len(egress.Spec.EgressIPs) == 2 || len(egress.Spec.IPFamilies) == 2
-}
-
-func singleEgressIPFromSpec(spec *egressv1beta2.EgressSpec) string {
-	if len(spec.EgressIPs) != 1 {
-		return ""
-	}
-	return spec.EgressIPs[0]
 }
 
 func (c *EgressController) syncEgress(key string) error {
@@ -379,33 +521,26 @@ func (c *EgressController) syncEgress(key string) error {
 	egress, err := c.egressLister.Get(key)
 	if err != nil {
 		// The Egress has been deleted, release its EgressIP if there was one.
-		if prevIP, prevIPPool, exists := c.getIPAllocation(key); exists {
-			c.releaseEgressIP(key, prevIP, prevIPPool)
+		if previous, exists := c.getIPAllocation(key); exists {
+			c.releaseEgressIPs(key, previous.ips, previous.ipPool, previous.poolUID)
+			c.deleteIPAllocation(key)
 		}
 		return nil
 	}
 
-	// TODO: remove this guard when dual-stack Egress IP allocation, scheduling, and agent datapath support
-	// are implemented.
-	if requiresDualStackEgress(egress) {
-		if prevIP, prevIPPool, exists := c.getIPAllocation(key); exists {
-			c.releaseEgressIP(key, prevIP, prevIPPool)
-		}
-		unsupportedErr := fmt.Errorf("%s", dualStackRuntimeUnsupportedMessage)
-		c.updateEgressAllocatedCondition(egress, unsupportedErr)
-		klog.InfoS("Skipping unsupported dual-stack Egress", "egress", key)
-	} else {
-		_, egress, err = c.syncEgressIP(egress)
-		c.updateEgressAllocatedCondition(egress, err)
-		if err != nil {
-			return err
-		}
+	_, egress, err = c.syncEgressIP(egress)
+	var statusErr error
+	if egress != nil && !errors.IsConflict(err) {
+		statusErr = c.updateEgressAllocatedCondition(egress, err)
+	}
+	if err != nil {
+		return err
 	}
 
 	egressGroupObj, found, _ := c.egressGroupStore.Get(key)
 	if !found {
 		klog.V(2).InfoS("EgressGroup %s not found", "name", key)
-		return nil
+		return statusErr
 	}
 
 	nodeNames := sets.Set[string]{}
@@ -443,7 +578,8 @@ func (c *EgressController) syncEgress(key string) error {
 	}
 	klog.V(2).InfoS("Updating existing EgressGroup", "name", key, "podNum", podNum, "nodeNum", nodeNames.Len())
 	c.egressGroupStore.Update(updatedEgressGroup)
-	return nil
+	// Retry a failed allocation status write without delaying Pod membership updates.
+	return statusErr
 }
 
 func (c *EgressController) enqueueEgressGroup(key string) {
@@ -478,7 +614,11 @@ func (c *EgressController) updateEgress(old, cur interface{}) {
 		groupSelector := antreatypes.NewGroupSelector("", curEgress.Spec.AppliedTo.PodSelector, curEgress.Spec.AppliedTo.NamespaceSelector, nil, nil)
 		c.groupingInterface.AddGroup(egressGroupType, curEgress.Name, groupSelector)
 	}
-	if oldEgress.GetGeneration() != curEgress.GetGeneration() {
+	// A previous sync may have skipped the status write while the cache still
+	// showed the desired condition. Reconcile when the new condition arrives.
+	oldAllocation := meta.FindStatusCondition(oldEgress.Status.Conditions, egressv1beta2.IPAllocated)
+	curAllocation := meta.FindStatusCondition(curEgress.Status.Conditions, egressv1beta2.IPAllocated)
+	if oldEgress.GetGeneration() != curEgress.GetGeneration() || !compareConditionIgnoringTimestamp(oldAllocation, curAllocation) {
 		c.queue.Add(curEgress.Name)
 	}
 }
@@ -514,15 +654,19 @@ func (c *EgressController) enqueueEgresses(poolName string) {
 	}
 }
 
-func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.Egress, err error) {
+func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.Egress, err error) error {
 	var desiredCondition *metav1.Condition
 	if egress.Spec.ExternalIPPool != "" {
+		ipLabel, successMessage := "EgressIP", "EgressIP is successfully allocated"
+		if requiresDualStackEgress(egress) {
+			ipLabel, successMessage = "EgressIPs", "EgressIPs are successfully allocated"
+		}
 		if err == nil {
 			desiredCondition = &metav1.Condition{
 				Type:               egressv1beta2.IPAllocated,
 				Status:             metav1.ConditionTrue,
 				Reason:             "Allocated",
-				Message:            "EgressIP is successfully allocated",
+				Message:            successMessage,
 				LastTransitionTime: metav1.Now(),
 			}
 		} else {
@@ -530,21 +674,21 @@ func (c *EgressController) updateEgressAllocatedCondition(egress *egressv1beta2.
 				Type:               egressv1beta2.IPAllocated,
 				Status:             metav1.ConditionFalse,
 				Reason:             "AllocationError",
-				Message:            fmt.Sprintf("Cannot allocate EgressIP from ExternalIPPool: %v", err),
+				Message:            fmt.Sprintf("Cannot allocate %s from ExternalIPPool: %v", ipLabel, err),
 				LastTransitionTime: metav1.Now(),
 			}
 		}
 	}
-	c.setEgressAllocatedCondition(egress, desiredCondition)
+	return c.setEgressAllocatedCondition(egress, desiredCondition)
 }
 
 func (c *EgressController) setEgressAllocatedCondition(
 	egress *egressv1beta2.Egress,
 	desiredCondition *metav1.Condition,
-) {
+) error {
 	toUpdate := egress.DeepCopy()
 	var updateErr, getErr error
-	if err := retry.RetryOnConflict(retry.DefaultRetry, func() error {
+	return retry.RetryOnConflict(retry.DefaultRetry, func() error {
 		actualCondition := meta.FindStatusCondition(toUpdate.Status.Conditions, egressv1beta2.IPAllocated)
 		if compareConditionIgnoringTimestamp(actualCondition, desiredCondition) {
 			return nil
@@ -564,11 +708,12 @@ func (c *EgressController) setEgressAllocatedCondition(
 			if toUpdate, getErr = c.crdClient.CrdV1beta2().Egresses().Get(context.TODO(), egress.Name, metav1.GetOptions{}); getErr != nil {
 				return getErr
 			}
+			if toUpdate.UID != egress.UID || toUpdate.Generation != egress.Generation {
+				return fmt.Errorf("Egress %s changed while updating its allocation status", egress.Name)
+			}
 		}
 		return updateErr
-	}); err != nil {
-		klog.ErrorS(err, "Error updating Egress Status")
-	}
+	})
 }
 
 // compareConditionIgnoringTimestamp compares two conditions ignoring the timestamp

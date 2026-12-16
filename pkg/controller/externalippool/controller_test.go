@@ -830,34 +830,34 @@ func TestExternalIPPoolController_RestoreIPAllocations(t *testing.T) {
 			allocations: nil,
 			allocationsToRestore: []IPAllocation{
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-1",
 					},
-					"eip1",
-					net.ParseIP("10.10.10.2"),
+					IPPoolName: "eip1",
+					IP:         net.ParseIP("10.10.10.2"),
 				},
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-2",
 					},
-					"eip2",
-					net.ParseIP("10.10.11.2"),
+					IPPoolName: "eip2",
+					IP:         net.ParseIP("10.10.11.2"),
 				},
 			},
 			expectedSucceeded: []IPAllocation{
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-1",
 					},
-					"eip1",
-					net.ParseIP("10.10.10.2"),
+					IPPoolName: "eip1",
+					IP:         net.ParseIP("10.10.10.2"),
 				},
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-2",
 					},
-					"eip2",
-					net.ParseIP("10.10.11.2"),
+					IPPoolName: "eip2",
+					IP:         net.ParseIP("10.10.11.2"),
 				},
 			},
 			expectedIPPoolStatus: []antreacrds.IPPoolUsage{
@@ -873,36 +873,36 @@ func TestExternalIPPoolController_RestoreIPAllocations(t *testing.T) {
 			},
 			allocations: []IPAllocation{
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "other-service-1",
 					},
-					"eip1",
-					net.ParseIP("10.10.10.2"),
+					IPPoolName: "eip1",
+					IP:         net.ParseIP("10.10.10.2"),
 				},
 			},
 			allocationsToRestore: []IPAllocation{
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-1",
 					},
-					"eip1",
-					net.ParseIP("10.10.10.2"),
+					IPPoolName: "eip1",
+					IP:         net.ParseIP("10.10.10.2"),
 				},
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-2",
 					},
-					"eip2",
-					net.ParseIP("10.10.11.2"),
+					IPPoolName: "eip2",
+					IP:         net.ParseIP("10.10.11.2"),
 				},
 			},
 			expectedSucceeded: []IPAllocation{
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-2",
 					},
-					"eip2",
-					net.ParseIP("10.10.11.2"),
+					IPPoolName: "eip2",
+					IP:         net.ParseIP("10.10.11.2"),
 				},
 			},
 			expectedIPPoolStatus: []antreacrds.IPPoolUsage{
@@ -919,27 +919,27 @@ func TestExternalIPPoolController_RestoreIPAllocations(t *testing.T) {
 			allocations: nil,
 			allocationsToRestore: []IPAllocation{
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-1",
 					},
-					"eip2",
-					net.ParseIP("10.10.11.2"),
+					IPPoolName: "eip2",
+					IP:         net.ParseIP("10.10.11.2"),
 				},
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-2",
 					},
-					"eip3",
-					net.ParseIP("10.10.12.2"),
+					IPPoolName: "eip3",
+					IP:         net.ParseIP("10.10.12.2"),
 				},
 			},
 			expectedSucceeded: []IPAllocation{
 				{
-					v1.ObjectReference{
+					ObjectReference: v1.ObjectReference{
 						Name: "egress-1",
 					},
-					"eip2",
-					net.ParseIP("10.10.11.2"),
+					IPPoolName: "eip2",
+					IP:         net.ParseIP("10.10.11.2"),
 				},
 			},
 			expectedIPPoolStatus: []antreacrds.IPPoolUsage{

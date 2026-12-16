@@ -28,6 +28,7 @@ import (
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/labels"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/tools/cache"
@@ -67,6 +68,8 @@ type IPAllocation struct {
 	ObjectReference corev1.ObjectReference
 	// IPPoolName is the name of the IP pool.
 	IPPoolName string
+	// PoolUID, when set, limits restoration to this instance of the pool.
+	PoolUID *types.UID
 	// IP is the allocated IP.
 	IP net.IP
 }
@@ -75,6 +78,8 @@ type IPAllocation struct {
 type ExternalIPPoolEventHandler func(externalIPPool string)
 
 type ExternalIPAllocator interface {
+	// Allocation and release methods accept an optional UID to restrict the operation
+	// to the specified pool instance.
 	// AddEventHandler adds a consumer for ExternalIPPool events. It will block other consumers from allocating new IPs by
 	// AllocateIPFromPool() until it calls RestoreIPAllocations().
 	AddEventHandler(handler ExternalIPPoolEventHandler)
@@ -82,32 +87,41 @@ type ExternalIPAllocator interface {
 	// succeeded IP Allocations.
 	RestoreIPAllocations(allocations []IPAllocation) []IPAllocation
 	// AllocateIPFromPool allocates an IP from the given IP pool.
-	AllocateIPFromPool(externalIPPool string) (net.IP, error)
+	AllocateIPFromPool(externalIPPool string, poolUID ...types.UID) (net.IP, error)
 	// AllocateIPFromPoolWithFamily allocates an IP of the requested family from the given IP pool.
-	AllocateIPFromPoolWithFamily(externalIPPool string, family corev1.IPFamily) (net.IP, error)
+	AllocateIPFromPoolWithFamily(externalIPPool string, family corev1.IPFamily, poolUID ...types.UID) (net.IP, error)
 	// IPPoolExists checks whether the IP pool exists.
 	IPPoolExists(externalIPPool string) bool
+	// IPPoolUID returns the UID of the pool backing the current allocator.
+	IPPoolUID(externalIPPool string) (types.UID, bool)
 	// IPPoolIPFamilies returns the IP families represented by the IP pool.
 	IPPoolIPFamilies(externalIPPool string) (sets.Set[corev1.IPFamily], error)
 	// IPPoolHasIP checks whether the IP pool contains the given IP and it is not reserved.
 	IPPoolHasIP(externalIPPool string, ip net.IP) bool
+	// IPPoolReservesIP checks whether the IP is reserved by the pool and unavailable for allocation.
+	IPPoolReservesIP(externalIPPool string, ip net.IP) bool
 	// ValidateIPFromCache checks whether the local allocator can allocate the IP, ignoring existing allocations.
 	ValidateIPFromCache(externalIPPool string, ip net.IP) error
 	// ValidateIP checks pool membership and reservations with an API fallback for stale allocator state.
 	ValidateIP(externalIPPool string, ip net.IP) error
 	// UpdateIPAllocation marks the IP in the specified ExternalIPPool as occupied.
-	UpdateIPAllocation(externalIPPool string, ip net.IP) error
+	UpdateIPAllocation(externalIPPool string, ip net.IP, poolUID ...types.UID) error
 	// ReleaseIP releases the IP to the IP pool.
 	// It returns ErrExternalIPPoolNotFound if the externalIPPool does not exist.
 	// Any other error indicates that the IP was not allocated, or is not currently allocated.
 	// In case of an error, there is no reason to try again with the same arguments, as
 	// transient errors are not possible.
-	ReleaseIP(externalIPPool string, ip net.IP) error
+	ReleaseIP(externalIPPool string, ip net.IP, poolUID ...types.UID) error
 	// HasSynced indicates ExternalIPAllocator has finished syncing all ExternalIPPool resources.
 	HasSynced() bool
 }
 
 var _ ExternalIPAllocator = (*ExternalIPPoolController)(nil)
+
+type poolAllocator struct {
+	uid       types.UID
+	allocator ipallocator.MultiIPAllocator
+}
 
 // ExternalIPPoolController is responsible for synchronizing the ExternalIPPool resources.
 type ExternalIPPoolController struct {
@@ -115,8 +129,8 @@ type ExternalIPPoolController struct {
 	externalIPPoolLister       antrealisters.ExternalIPPoolLister
 	externalIPPoolListerSynced cache.InformerSynced
 
-	// ipAllocatorMap is a map from ExternalIPPool name to MultiIPAllocator.
-	ipAllocatorMap   map[string]ipallocator.MultiIPAllocator
+	// ipAllocatorMap tracks the allocator and UID of each ExternalIPPool.
+	ipAllocatorMap   map[string]poolAllocator
 	ipAllocatorMutex sync.RWMutex
 
 	// ipAllocatorInitialized stores a boolean value, which tracks if the ipAllocatorMap has been initialized
@@ -144,7 +158,7 @@ func NewExternalIPPoolController(crdClient clientset.Interface, externalIPPoolIn
 			},
 		),
 		ipAllocatorInitialized: &atomic.Value{},
-		ipAllocatorMap:         make(map[string]ipallocator.MultiIPAllocator),
+		ipAllocatorMap:         make(map[string]poolAllocator),
 	}
 	externalIPPoolInformer.Informer().AddEventHandlerWithResyncPeriod(
 		cache.ResourceEventHandlerFuncs{
@@ -170,7 +184,11 @@ func (c *ExternalIPPoolController) AddEventHandler(handler ExternalIPPoolEventHa
 func (c *ExternalIPPoolController) RestoreIPAllocations(allocations []IPAllocation) []IPAllocation {
 	var succeeded []IPAllocation
 	for _, allocation := range allocations {
-		if err := c.UpdateIPAllocation(allocation.IPPoolName, allocation.IP); err != nil {
+		var poolUID []types.UID
+		if allocation.PoolUID != nil {
+			poolUID = append(poolUID, *allocation.PoolUID)
+		}
+		if err := c.UpdateIPAllocation(allocation.IPPoolName, allocation.IP, poolUID...); err != nil {
 			klog.ErrorS(err, "Failed to restore IP allocation", "ip", allocation.IP, "ipPool", allocation.IPPoolName)
 		} else {
 			succeeded = append(succeeded, allocation)
@@ -215,12 +233,12 @@ func (c *ExternalIPPoolController) createOrUpdateIPAllocator(ipPool *antreacrds.
 	defer c.ipAllocatorMutex.Unlock()
 
 	existingIPRanges := sets.New[string]()
-	multiIPAllocator, exists := c.ipAllocatorMap[ipPool.Name]
-	if !exists {
-		multiIPAllocator = ipallocator.MultiIPAllocator{}
+	entry, exists := c.ipAllocatorMap[ipPool.Name]
+	if !exists || entry.uid != ipPool.UID {
+		entry = poolAllocator{uid: ipPool.UID}
 		changed = true
 	} else {
-		existingIPRanges.Insert(multiIPAllocator.Names()...)
+		existingIPRanges.Insert(entry.allocator.Names()...)
 	}
 
 	gatewayIPs := poolGatewayIPs(ipPool)
@@ -235,10 +253,10 @@ func (c *ExternalIPPoolController) createOrUpdateIPAllocator(ipPool *antreacrds.
 		if ipAllocator == nil {
 			continue
 		}
-		multiIPAllocator = append(multiIPAllocator, ipAllocator)
+		entry.allocator = append(entry.allocator, ipAllocator)
 		changed = true
 	}
-	c.ipAllocatorMap[ipPool.Name] = multiIPAllocator
+	c.ipAllocatorMap[ipPool.Name] = entry
 	c.queue.Add(ipPool.Name)
 	return changed
 }
@@ -279,24 +297,33 @@ func newRangeAllocator(ipRange antreacrds.IPRange, gatewayIPs []net.IP, existing
 }
 
 // deleteIPAllocator deletes the IP allocator of the given IP pool.
-func (c *ExternalIPPoolController) deleteIPAllocator(poolName string) {
+func (c *ExternalIPPoolController) deleteIPAllocator(poolName string, poolUID types.UID) {
 	c.ipAllocatorMutex.Lock()
 	defer c.ipAllocatorMutex.Unlock()
-	delete(c.ipAllocatorMap, poolName)
+	if entry, exists := c.ipAllocatorMap[poolName]; exists && entry.uid == poolUID {
+		delete(c.ipAllocatorMap, poolName)
+	}
 }
 
 // getIPAllocator gets the IP allocator of the given IP pool.
-func (c *ExternalIPPoolController) getIPAllocator(poolName string) (ipallocator.MultiIPAllocator, bool) {
+func (c *ExternalIPPoolController) getIPAllocator(poolName string, poolUID ...types.UID) (ipallocator.MultiIPAllocator, bool) {
 	c.ipAllocatorMutex.RLock()
 	defer c.ipAllocatorMutex.RUnlock()
-	ipAllocator, exists := c.ipAllocatorMap[poolName]
-	return ipAllocator, exists
+	entry, exists := c.ipAllocatorMap[poolName]
+	return entry.allocator, exists && (len(poolUID) == 0 || entry.uid == poolUID[0])
+}
+
+func (c *ExternalIPPoolController) IPPoolUID(poolName string) (types.UID, bool) {
+	c.ipAllocatorMutex.RLock()
+	defer c.ipAllocatorMutex.RUnlock()
+	entry, exists := c.ipAllocatorMap[poolName]
+	return entry.uid, exists
 }
 
 // AllocateIPFromPool allocates an IP from the the given IP pool.
-func (c *ExternalIPPoolController) AllocateIPFromPool(ipPoolName string) (net.IP, error) {
+func (c *ExternalIPPoolController) AllocateIPFromPool(ipPoolName string, poolUID ...types.UID) (net.IP, error) {
 	c.handlersWaitGroup.Wait()
-	ipAllocator, exists := c.getIPAllocator(ipPoolName)
+	ipAllocator, exists := c.getIPAllocator(ipPoolName, poolUID...)
 	if !exists {
 		return nil, ErrExternalIPPoolNotFound
 	}
@@ -309,9 +336,9 @@ func (c *ExternalIPPoolController) AllocateIPFromPool(ipPoolName string) (net.IP
 }
 
 // AllocateIPFromPoolWithFamily allocates an IP of the requested family from the given IP pool.
-func (c *ExternalIPPoolController) AllocateIPFromPoolWithFamily(ipPoolName string, family corev1.IPFamily) (net.IP, error) {
+func (c *ExternalIPPoolController) AllocateIPFromPoolWithFamily(ipPoolName string, family corev1.IPFamily, poolUID ...types.UID) (net.IP, error) {
 	c.handlersWaitGroup.Wait()
-	ipAllocator, exists := c.getIPAllocator(ipPoolName)
+	ipAllocator, exists := c.getIPAllocator(ipPoolName, poolUID...)
 	if !exists {
 		return nil, ErrExternalIPPoolNotFound
 	}
@@ -333,8 +360,8 @@ func (c *ExternalIPPoolController) AllocateIPFromPoolWithFamily(ipPoolName strin
 }
 
 // UpdateIPAllocation sets the IP in the specified ExternalIPPool.
-func (c *ExternalIPPoolController) UpdateIPAllocation(poolName string, ip net.IP) error {
-	ipAllocator, exists := c.getIPAllocator(poolName)
+func (c *ExternalIPPoolController) UpdateIPAllocation(poolName string, ip net.IP, poolUID ...types.UID) error {
+	ipAllocator, exists := c.getIPAllocator(poolName, poolUID...)
 	if !exists {
 		return ErrExternalIPPoolNotFound
 	}
@@ -389,8 +416,8 @@ func (c *ExternalIPPoolController) updateExternalIPPoolStatus(poolName string) e
 }
 
 // ReleaseIP releases the IP to the pool.
-func (c *ExternalIPPoolController) ReleaseIP(poolName string, ip net.IP) error {
-	allocator, exists := c.getIPAllocator(poolName)
+func (c *ExternalIPPoolController) ReleaseIP(poolName string, ip net.IP, poolUID ...types.UID) error {
+	allocator, exists := c.getIPAllocator(poolName, poolUID...)
 	if !exists {
 		return ErrExternalIPPoolNotFound
 	}
@@ -407,6 +434,12 @@ func (c *ExternalIPPoolController) IPPoolHasIP(poolName string, ip net.IP) bool 
 		return false
 	}
 	return allocator.Has(ip) && !allocator.IsReserved(ip)
+}
+
+// IPPoolReservesIP reports whether the allocator reserves the address.
+func (c *ExternalIPPoolController) IPPoolReservesIP(poolName string, ip net.IP) bool {
+	allocator, exists := c.getIPAllocator(poolName)
+	return exists && allocator.IsReserved(ip)
 }
 
 // ValidateIPFromCache checks pool membership and reservations using the local allocator.
@@ -563,7 +596,7 @@ func (c *ExternalIPPoolController) deleteExternalIPPool(obj interface{}) {
 		}
 	}
 	klog.InfoS("Processing ExternalIPPool DELETE event", "pool", pool.Name, "ipRanges", pool.Spec.IPRanges)
-	c.deleteIPAllocator(pool.Name)
+	c.deleteIPAllocator(pool.Name, pool.UID)
 	// Call consumers to reclaim the IPs allocated from the pool.
 	for _, h := range c.handlers {
 		h(pool.Name)

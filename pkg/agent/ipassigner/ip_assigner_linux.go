@@ -87,7 +87,7 @@ func (as *assignee) destroy() error {
 	return nil
 }
 
-func (as *assignee) assign(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
+func (as *assignee) assignToLink(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
 	// If there is a real link, add the IP to its address list.
 	if as.link != nil {
 		addr := getIPNet(ip, subnetInfo)
@@ -101,7 +101,10 @@ func (as *assignee) assign(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
 			klog.InfoS("Assigned IP to interface", "ip", ip, "interface", as.link.Attrs().Name)
 		}
 	}
+	return nil
+}
 
+func (as *assignee) addToResponder(ip net.IP) error {
 	addr, _ := netip.AddrFromSlice(ip)
 	addr = addr.Unmap()
 	if addr.Is4() && as.arpResponder != nil {
@@ -114,9 +117,6 @@ func (as *assignee) assign(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
 			return fmt.Errorf("failed to assign IP %v to NDP responder: %v", ip, err)
 		}
 	}
-	// Always advertise the IP when the IP is newly assigned to this Node.
-	as.advertise(ip)
-	as.ips.Insert(ip.String())
 	return nil
 }
 
@@ -375,25 +375,33 @@ func (a *ipAssigner) AssignIP(ip string, subnetInfo *crdv1b2.SubnetInfo, forceAd
 	}
 
 	oldSubnetInfo, exists := a.assignedIPs[ip]
-	if exists {
-		// ipAssigner doesn't care about the gateway.
-		if crdv1b2.CompareSubnetInfo(subnetInfo, oldSubnetInfo, true) {
-			klog.V(2).InfoS("The IP is already assigned", "ip", ip)
-			if forceAdvertise {
-				as.advertise(parsedIP)
+	// The gateway does not affect address assignment.
+	changed := !exists || !crdv1b2.CompareSubnetInfo(subnetInfo, oldSubnetInfo, true)
+	if changed {
+		if exists {
+			if err := a.unassign(parsedIP, oldSubnetInfo); err != nil {
+				return false, err
 			}
-			return false, nil
 		}
-		if err := a.unassign(parsedIP, oldSubnetInfo); err != nil {
+		if err := as.assignToLink(parsedIP, subnetInfo); err != nil {
 			return false, err
 		}
 	}
 
-	if err := as.assign(parsedIP, subnetInfo); err != nil {
+	// Addresses restored from the kernel still need to be registered with the new responders.
+	err = as.addToResponder(parsedIP)
+	if changed && (err == nil || as.link != nil) {
+		// Keep a successfully added address available for cleanup even if registration failed.
+		a.assignedIPs[ip] = subnetInfo
+		as.ips.Insert(parsedIP.String())
+	}
+	if err != nil {
 		return false, err
 	}
-	a.assignedIPs[ip] = subnetInfo
-	return true, nil
+	if changed || forceAdvertise {
+		as.advertise(parsedIP)
+	}
+	return changed, nil
 }
 
 // UnassignIP ensures the provided IP is not assigned to the dummy/vlan device.
@@ -456,19 +464,22 @@ func (a *ipAssigner) InitIPs(desired map[string]*crdv1b2.SubnetInfo) error {
 	if err := a.loadIPAddresses(); err != nil {
 		return fmt.Errorf("error when loading IP addresses from the system: %v", err)
 	}
+	// Initialization runs once. A responder failure must not skip unrelated
+	// addresses or prevent cleanup of addresses left by the previous Agent.
+	var errs []error
 	staleIPs := sets.StringKeySet(a.assignedIPs)
 	for ip, desiredSubnetInfo := range desired {
-		if _, err := a.AssignIP(ip, desiredSubnetInfo, true); err != nil {
-			return err
-		}
 		staleIPs.Delete(ip)
+		if _, err := a.AssignIP(ip, desiredSubnetInfo, true); err != nil {
+			errs = append(errs, err)
+		}
 	}
 	for ip := range staleIPs {
 		if _, err := a.UnassignIP(ip); err != nil {
-			return err
+			errs = append(errs, err)
 		}
 	}
-	return nil
+	return errors.Join(errs...)
 }
 
 func (a *ipAssigner) GetInterfaceID(subnetInfo *crdv1b2.SubnetInfo) (int, bool) {
