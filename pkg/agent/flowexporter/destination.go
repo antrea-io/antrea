@@ -390,18 +390,29 @@ func (d *Destination) findFlowType(conn connection.Connection) uint8 {
 }
 
 // findHostNetworkFlowType returns the flow type of a connection initiated by the host network of
-// this Node, e.g., by kubelet or by a hostNetwork Pod (see connections.FromExternalCorrelator). The
-// source is not a Pod, so the connection is exported as FROM_EXTERNAL. If the destination Pod runs
-// on this Node, this is the only record for the flow. Otherwise, this is the source-Node half of
-// the flow, and the exporter sets the source Node name: the FlowAggregator correlates it with the
-// INTER_NODE record exported by the destination Node (see findFlowType). This is only possible if
-// the destination Node reports the connection with the same 5-tuple (see
+// this Node, e.g., by kubelet or by a hostNetwork Pod (see connections.FromExternalCorrelator).
+// The connections towards Pods running on this Node (e.g., kubelet probes, which can account for a
+// large share of the connections) are not exported. The connections towards Pods running on other
+// Nodes are exported as FROM_EXTERNAL, as the source is not a Pod: this is the source-Node half of
+// the flow, and the exporter sets the source Node name, so that the FlowAggregator correlates it
+// with the INTER_NODE record exported by the destination Node (see findFlowType). This is only
+// possible if the destination Node reports the connection with the same 5-tuple (see
 // connections.RemotePodQuerier), which also decides which of these connections the connection
 // store keeps.
 func (d *Destination) findHostNetworkFlowType(conn connection.Connection) uint8 {
 	// A local Pod is identified by name, as its IP may not belong to a Pod subnet.
+	//
+	// The connection is skipped here, at export time, rather than when it is added to the
+	// connection store. For a connection that the host did not translate (e.g., a kubelet probe),
+	// the FromExternalCorrelator only sets IsFromHostNetwork while it sees the default-zone entry
+	// of the connection, and the store keeps the classification made in the poll in which it first
+	// stored the connection. A connection skipped by the store would not be stored, and would be
+	// classified again at every poll: it would be stored, then exported as a connection from the
+	// gateway IP (see findFlowType), as soon as its default-zone entry is gone (e.g., when that
+	// entry expires between the dumps of the Antrea zone and of the default zone).
+	// TODO: export these connections with a dedicated flow type, which consumers can filter.
 	if conn.DestinationPodName != "" {
-		return utils.FlowTypeFromExternal
+		return utils.FlowTypeUnsupported
 	}
 	// remotePodQuerier is nil in networkPolicyOnly mode, as the Pod subnets of the other Nodes are
 	// unknown, and when there is no NodeRouteController.
