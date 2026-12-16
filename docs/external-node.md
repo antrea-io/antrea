@@ -660,5 +660,6 @@ This feature currently supports only one interface per `ExternalNode` object,
 and `ips` must be set in the interface. The support for multiple network
 interfaces will be added in the future.
 
-`ExternalNode` name must be unique in the `cluster` scope even though it is
-itself a Namespaced resource.
+`ExternalNode` names must be unique across all Namespaces in the cluster and
+must not conflict with Kubernetes `Node` names, because the name of a `Node` or
+`ExternalNode` is used as the cluster-scoped `AntreaAgentInfo` resource name.
