@@ -2490,8 +2490,8 @@ func testExternalToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 // The source is not a Pod, so the flows are reported as FROM_EXTERNAL flows, and the source Node is
 // reported when the connection goes through its Antrea gateway, i.e., when its source address is
 // its gateway IP, or when the host masquerades it with its gateway IP (e.g., for a Service). The
-// connections initiated by the host network of a Node towards Pods running on the same Node (e.g.,
-// kubelet probes) are not reported at all.
+// connections initiated by the host network of a Node and addressed directly to Pods running on
+// the same Node (e.g., kubelet probes) are not reported at all.
 func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 	const destinationNodeIndex = 1
 	dstNodeName := nodeName(destinationNodeIndex)
@@ -2539,31 +2539,21 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 			assert.Equal(t, dstNodeName, recordField(t, record, "destinationNodeName"), "Record does not have the expected destination Node")
 		}
 	}
-	// checkNotReported checks that a connection initiated by the host network of the destination
-	// Node towards the nginx Pod is never reported, neither with the source address used by the
-	// host, nor with the gateway IP of the Node, with which the host masquerades some connections
-	// (e.g., to a NodePort). There is no other connection from the gateway IP to the nginx Pod
-	// during the test, so the latter is checked for any source port.
-	// The fields are compared for equality, as the collector holds the records of all the
-	// previous tests, and an address may be a prefix of another one.
+	// checkNeverReported checks that no record of a connection from sourceIP to the nginx Pod is
+	// ever received, from sourcePort unless it is empty. The fields are compared for equality, as
+	// the collector holds the records of all the previous tests, and an address may be a prefix of
+	// another one.
 	srcIPField, dstIPField := "sourceIPv4Address", "destinationIPv4Address"
 	if isIPv6 {
 		srcIPField, dstIPField = "sourceIPv6Address", "destinationIPv6Address"
 	}
-	// isFrom returns whether the record is for a connection to the nginx Pod from sourceIP, and
-	// from sourcePort unless it is empty.
-	isFrom := func(record, sourceIP, sourcePort string) bool {
-		if dst, _ := ipfixRecordFieldValue(record, dstIPField); dst != dstIP {
-			return false
+	checkNeverReported := func(t *testing.T, sourceIP, sourcePort string, msgAndArgs ...any) {
+		isReported := func(record string) bool {
+			dst, _ := ipfixRecordFieldValue(record, dstIPField)
+			src, _ := ipfixRecordFieldValue(record, srcIPField)
+			port, _ := ipfixRecordFieldValue(record, "sourceTransportPort")
+			return dst == dstIP && src == sourceIP && (sourcePort == "" || port == sourcePort)
 		}
-		if src, _ := ipfixRecordFieldValue(record, srcIPField); src != sourceIP {
-			return false
-		}
-		port, _ := ipfixRecordFieldValue(record, "sourceTransportPort")
-		return sourcePort == "" || port == sourcePort
-	}
-	// checkNeverReported checks that no record matching isReported is ever received.
-	checkNeverReported := func(t *testing.T, isReported func(record string) bool, msgAndArgs ...any) {
 		assert.Never(t, func() bool {
 			allRecords, err := getAllCollectorRecords(data, "ipfix-collector", isIPv6)
 			if err != nil {
@@ -2571,12 +2561,6 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 			}
 			return slices.ContainsFunc(allRecords, isReported)
 		}, exporterActiveFlowExportTimeout+aggregatorActiveFlowRecordTimeout, time.Second, msgAndArgs...)
-	}
-	checkNotReported := func(t *testing.T, sourceIP, sourcePort string) {
-		gwIP := gatewayIP(destinationNodeIndex)
-		checkNeverReported(t, func(record string) bool {
-			return isFrom(record, sourceIP, sourcePort) || isFrom(record, gwIP, "")
-		}, "The connection from %s:%s, initiated by the host network of Node %s towards a local Pod, should not be reported", sourceIP, sourcePort, dstNodeName)
 	}
 	// skipIfNotTunneled skips the test unless the connections from the host network of a Node to
 	// the Pods running on other Nodes go through OVS on that Node, and are tunneled to the other
@@ -2626,11 +2610,14 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 	url := "http://" + net.JoinHostPort(dstIP, "80")
 
 	t.Run("SameNode", func(t *testing.T) {
-		sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, url)
+		sourceIP, _ := connectFromHostNetwork(t, destinationNodeIndex, url)
 		// The route to the local Pod subnet goes through the Antrea gateway, so its IP is
 		// used as the source address, regardless of the traffic mode.
 		require.Equal(t, gatewayIP(destinationNodeIndex), sourceIP, "The host should use its gateway IP to connect to a local Pod")
-		checkNotReported(t, sourceIP, sourcePort)
+		// The connection is addressed directly to a local Pod, so it is not reported. Any source
+		// port is checked, to also cover the connection attempts retried by curl: no other
+		// connection from the gateway IP to the nginx Pod precedes this check.
+		checkNeverReported(t, sourceIP, "", "The connections from %s, initiated by the host network of Node %s directly towards a local Pod, should not be reported", sourceIP, dstNodeName)
 	})
 
 	t.Run("DifferentNode", func(t *testing.T) {
@@ -2670,20 +2657,22 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 			// The source address selected by the host is the one used to reach the ClusterIP,
 			// which may be translated before reaching the Pod.
 			sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
-			// The connection is identified as initiated by the host network of the Node when
-			// the source address is one of its IPs known to the agent: its gateway IP (e.g.,
-			// when AntreaProxy handles the ClusterIP), or its Node IP (e.g., when kube-proxy
-			// handles the ClusterIP, in which case the connection may also be masqueraded). As
-			// the Endpoint is a local Pod, it is then not reported.
-			if sourceIP == gatewayIP(destinationNodeIndex) || sourceIP == nodeIP(destinationNodeIndex) {
-				checkNotReported(t, sourceIP, sourcePort)
-				return
-			}
-			t.Logf("The source address %s is neither the gateway IP nor the Node IP, the connection cannot be identified as initiated by the host network of the Node", sourceIP)
 			records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+			// The connection is reported although the Endpoint is a local Pod, as it is
+			// addressed to a Service rather than directly to the Pod. The source Node is
+			// identified when the source address is one of its IPs known to the agent: its
+			// gateway IP (e.g., when AntreaProxy handles the ClusterIP), or its Node IP (e.g.,
+			// when kube-proxy handles the ClusterIP, in which case the connection may also be
+			// masqueraded).
+			expectedSourceNodeName := ""
+			if sourceIP == gatewayIP(destinationNodeIndex) || sourceIP == nodeIP(destinationNodeIndex) {
+				expectedSourceNodeName = dstNodeName
+			} else {
+				t.Logf("The source address %s is neither the gateway IP nor the Node IP, the source Node cannot be identified", sourceIP)
+			}
 			for _, record := range records {
 				checkFlowType(t, record, ipfixregistry.FlowTypeFromExternal)
-				assert.Empty(t, recordField(t, record, "sourceNodeName"), "Record should not have a source Node")
+				assert.Equal(t, expectedSourceNodeName, recordField(t, record, "sourceNodeName"), "Record does not have the expected source Node")
 				assert.Equal(t, nginxPodName, recordField(t, record, "destinationPodName"), "Record does not have the expected destination Pod")
 				assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
 			}
@@ -2698,9 +2687,7 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 			if snatIP == unspecified || snatPort == "0" {
 				return
 			}
-			checkNeverReported(t, func(record string) bool {
-				return isFrom(record, snatIP, snatPort)
-			}, "The masqueraded connection from %s:%s should only be reported with its original source", snatIP, snatPort)
+			checkNeverReported(t, snatIP, snatPort, "The masqueraded connection from %s:%s should only be reported with its original source", snatIP, snatPort)
 		})
 
 		t.Run("DifferentNode", func(t *testing.T) {
@@ -2732,11 +2719,18 @@ func testHostNetworkToPodFlows(t *testing.T, data *TestData, isIPv6 bool) {
 			// The destination is local, so the host selects it as the source address. Whether
 			// kube-proxy or AntreaProxy (with proxyAll) handles the NodePort, the host
 			// translates the destination, and masquerades the connection with its gateway IP
-			// when sending it to antrea-gw0. The connection is identified as initiated by the
-			// host network of the Node, and as the Endpoint is a local Pod, it is not reported.
+			// when sending it to antrea-gw0. The connection is reported although the Endpoint is
+			// a local Pod, as it is addressed to a Service rather than directly to the Pod, with
+			// the source address used by the host before SNAT, and the NodePort Service.
 			sourceIP, sourcePort := connectFromHostNetwork(t, destinationNodeIndex, svcURL)
 			require.Equal(t, nodeIP(destinationNodeIndex), sourceIP, "The host should use its Node IP to connect to a NodePort on its Node IP")
-			checkNotReported(t, sourceIP, sourcePort)
+			records := getCollectorOutput(t, sourceIP, dstIP, "sourceTransportPort: "+sourcePort, false, false, isIPv6, data, "", getCollectorOutputDefaultTimeout)
+			checkRecords(t, records, dstNodeName)
+			snatIPField, _ := proxySnatIPField(isIPv6)
+			for _, record := range records {
+				assert.Contains(t, recordField(t, record, "destinationServicePortName"), svcName, "Record does not have the expected Service")
+				assert.Equal(t, gatewayIP(destinationNodeIndex), recordField(t, record, snatIPField), "Record does not have the expected ProxySnat address")
+			}
 		})
 
 		t.Run("DifferentNode", func(t *testing.T) {

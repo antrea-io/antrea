@@ -168,10 +168,11 @@ func NewFlowExporter(
 	// conntrack entry, whose original source address is an IP of this Node. On Windows, the default
 	// zone is not the host's conntrack table, so these connections are never identified. In
 	// networkPolicyOnly mode, the Pod subnets are not managed by Antrea, so the Pods running on
-	// other Nodes cannot be identified, and these connections are never reported (the ones to
-	// local Pods are not reported in any mode, see Destination.findHostNetworkFlowType). The
-	// connections from the gateway IP of this Node to local Pods which are not identified are only
-	// reported on Linux too (see DestinationConfig.localGatewayIPs).
+	// other Nodes cannot be identified, and these connections are never reported (the ones
+	// addressed directly to local Pods are not reported in any mode, see
+	// Destination.findHostNetworkFlowType). The connections from the gateway IP of this Node to
+	// local Pods which are not identified are only reported on Linux too (see
+	// DestinationConfig.localGatewayIPs).
 	var nodeIPs, localGatewayIPs sets.Set[netip.Addr]
 	var remotePodQuerier connections.RemotePodQuerier
 	if !runtime.IsWindowsPlatform() {

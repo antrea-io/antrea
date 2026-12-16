@@ -396,6 +396,7 @@ func TestDestination_findFlowType(t *testing.T) {
 	externalIP := netip.MustParseAddr("8.8.8.8")
 	// Not in fakePodSubnetChecker: simulates a Node host IP or other non-Pod, non-gateway address.
 	nodeHostIP := netip.MustParseAddr("192.168.1.10")
+	clusterIP := netip.MustParseAddr("10.96.0.10")
 
 	checker := &fakePodSubnetChecker{
 		results: map[netip.Addr]struct{ isPod, isGw bool }{
@@ -439,8 +440,26 @@ func TestDestination_findFlowType(t *testing.T) {
 		{
 			name:                "NetworkPolicyOnly mode - local host network to local Pod - Unsupported",
 			isNetworkPolicyOnly: true,
-			conn:                connection.Connection{DestinationPodName: "podB", IsFromHostNetwork: true},
-			expectedFlowType:    utils.FlowTypeUnsupported,
+			conn: connection.Connection{
+				FlowKey:                    connection.Tuple{SourceAddress: gwIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: podIP,
+				OriginalDestinationPort:    8080,
+				DestinationPodName:         "podB",
+				IsFromHostNetwork:          true,
+			},
+			expectedFlowType: utils.FlowTypeUnsupported,
+		},
+		{
+			name:                "NetworkPolicyOnly mode - local host network to Service with local Endpoint - FromExternal",
+			isNetworkPolicyOnly: true,
+			conn: connection.Connection{
+				FlowKey:                    connection.Tuple{SourceAddress: gwIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: clusterIP,
+				OriginalDestinationPort:    80,
+				DestinationPodName:         "podB",
+				IsFromHostNetwork:          true,
+			},
+			expectedFlowType: utils.FlowTypeFromExternal,
 		},
 		{
 			name:                "NetworkPolicyOnly mode - non-Pod source to local Pod - InterNode",
@@ -460,9 +479,15 @@ func TestDestination_findFlowType(t *testing.T) {
 			expectedFlowType: utils.FlowTypeUnsupported,
 		},
 		{
-			name:             "Nil nodeRouteController - local host network to local Pod - Unsupported",
-			checker:          nil,
-			conn:             connection.Connection{DestinationPodName: "podB", IsFromHostNetwork: true},
+			name:    "Nil nodeRouteController - local host network to local Pod - Unsupported",
+			checker: nil,
+			conn: connection.Connection{
+				FlowKey:                    connection.Tuple{SourceAddress: gwIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: podIP,
+				OriginalDestinationPort:    8080,
+				DestinationPodName:         "podB",
+				IsFromHostNetwork:          true,
+			},
 			expectedFlowType: utils.FlowTypeUnsupported,
 		},
 		{
@@ -587,26 +612,95 @@ func TestDestination_findFlowType(t *testing.T) {
 			name:    "Source is local host network with local destination Pod - Unsupported",
 			checker: checker,
 			conn: connection.Connection{
-				FlowKey:                 connection.Tuple{SourceAddress: gwIP, DestinationAddress: podIP},
-				DestinationPodNamespace: "default",
-				DestinationPodName:      "podB",
-				IsFromHostNetwork:       true,
+				FlowKey:                    connection.Tuple{SourceAddress: gwIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: podIP,
+				OriginalDestinationPort:    8080,
+				DestinationPodNamespace:    "default",
+				DestinationPodName:         "podB",
+				IsFromHostNetwork:          true,
+			},
+			expectedFlowType: utils.FlowTypeUnsupported,
+		},
+		{
+			// For example, a client bound to the Node IP, which the host masquerades with the
+			// gateway IP. The connection was correlated with its default-zone entry, whose
+			// original destination is the Pod.
+			name:    "Source is local host network IP with local destination Pod - Unsupported",
+			checker: checker,
+			conn: connection.Connection{
+				FlowKey:                    connection.Tuple{SourceAddress: nodeHostIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: podIP,
+				OriginalDestinationPort:    8080,
+				DestinationPodNamespace:    "default",
+				DestinationPodName:         "podB",
+				IsFromExternal:             true,
+				IsFromHostNetwork:          true,
 			},
 			expectedFlowType: utils.FlowTypeUnsupported,
 		},
 		{
 			// The connection was translated by the host (e.g., by kube-proxy for a ClusterIP),
-			// and correlated with its default-zone entry.
-			name:    "Source is local host network IP with local destination Pod - Unsupported",
+			// and correlated with its default-zone entry, whose original destination is the
+			// ClusterIP. This is the only record for the flow.
+			name:    "Source is local host network IP with Service with local Endpoint - FromExternal",
 			checker: checker,
 			conn: connection.Connection{
-				FlowKey:                 connection.Tuple{SourceAddress: nodeHostIP, DestinationAddress: podIP},
-				DestinationPodNamespace: "default",
-				DestinationPodName:      "podB",
-				IsFromExternal:          true,
-				IsFromHostNetwork:       true,
+				FlowKey:                    connection.Tuple{SourceAddress: nodeHostIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: clusterIP,
+				OriginalDestinationPort:    80,
+				DestinationPodNamespace:    "default",
+				DestinationPodName:         "podB",
+				IsFromExternal:             true,
+				IsFromHostNetwork:          true,
 			},
-			expectedFlowType: utils.FlowTypeUnsupported,
+			expectedFlowType: utils.FlowTypeFromExternal,
+		},
+		{
+			// For example, a connection to a ClusterIP handled by AntreaProxy with proxyAll, which
+			// only OVS translates.
+			name:    "Source is local host network with Service with local Endpoint - FromExternal",
+			checker: checker,
+			conn: connection.Connection{
+				FlowKey:                    connection.Tuple{SourceAddress: gwIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: clusterIP,
+				OriginalDestinationPort:    80,
+				DestinationPodNamespace:    "default",
+				DestinationPodName:         "podB",
+				IsFromHostNetwork:          true,
+			},
+			expectedFlowType: utils.FlowTypeFromExternal,
+		},
+		{
+			// The connection was translated by the host for a NodePort on the Node IP (e.g., by
+			// kube-proxy, or by the host and OVS with proxyAll), and correlated with its
+			// default-zone entry, whose original destination is the NodePort.
+			name:    "Source is local host network IP with NodePort with local Endpoint - FromExternal",
+			checker: checker,
+			conn: connection.Connection{
+				FlowKey:                    connection.Tuple{SourceAddress: nodeHostIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: nodeHostIP,
+				OriginalDestinationPort:    30080,
+				DestinationPodNamespace:    "default",
+				DestinationPodName:         "podB",
+				IsFromExternal:             true,
+				IsFromHostNetwork:          true,
+			},
+			expectedFlowType: utils.FlowTypeFromExternal,
+		},
+		{
+			// No known path translates only the destination port, but any translation of the
+			// destination means that the connection is not addressed directly to the Pod.
+			name:    "Source is local host network with local destination Pod and translated port - FromExternal",
+			checker: checker,
+			conn: connection.Connection{
+				FlowKey:                    connection.Tuple{SourceAddress: gwIP, DestinationAddress: podIP, DestinationPort: 8080},
+				OriginalDestinationAddress: podIP,
+				OriginalDestinationPort:    80,
+				DestinationPodNamespace:    "default",
+				DestinationPodName:         "podB",
+				IsFromHostNetwork:          true,
+			},
+			expectedFlowType: utils.FlowTypeFromExternal,
 		},
 		{
 			name:             "Source is local host network with remote destination Pod - FromExternal",
@@ -644,15 +738,17 @@ func TestDestination_findFlowType(t *testing.T) {
 		},
 		{
 			// For example, a local Pod whose IP is not allocated from the Pod subnet.
-			name:    "Source is local host network with local destination Pod outside Pod subnets - Unsupported",
+			name:    "Source is local host network with Service with local Endpoint outside Pod subnets - FromExternal",
 			checker: checker,
 			conn: connection.Connection{
-				FlowKey:                 connection.Tuple{SourceAddress: gwIP, DestinationAddress: externalIP},
-				DestinationPodNamespace: "default",
-				DestinationPodName:      "podB",
-				IsFromHostNetwork:       true,
+				FlowKey:                    connection.Tuple{SourceAddress: gwIP, DestinationAddress: externalIP, DestinationPort: 8080},
+				OriginalDestinationAddress: clusterIP,
+				OriginalDestinationPort:    80,
+				DestinationPodNamespace:    "default",
+				DestinationPodName:         "podB",
+				IsFromHostNetwork:          true,
 			},
-			expectedFlowType: utils.FlowTypeUnsupported,
+			expectedFlowType: utils.FlowTypeFromExternal,
 		},
 		{
 			name:             "Source is local host network with gateway destination - Unsupported",
@@ -1024,9 +1120,9 @@ func TestFlowExporter_resolveCollectorAddress(t *testing.T) {
 }
 
 // TestDestination_HostNetworkToLocalPodNotExported validates that a connection initiated by the
-// host network of this Node towards a local Pod (e.g., a kubelet probe) is never exported, including
-// after its default-zone entry is gone, in which case the FromExternalCorrelator no longer
-// identifies it (see findHostNetworkFlowType).
+// host network of this Node and addressed directly to a local Pod (e.g., a kubelet probe) is never
+// exported, including after its default-zone entry is gone, in which case the
+// FromExternalCorrelator no longer identifies it (see findHostNetworkFlowType).
 func TestDestination_HostNetworkToLocalPodNotExported(t *testing.T) {
 	gwIP := netip.MustParseAddr("10.10.0.1")
 	podIP := netip.MustParseAddr("10.10.0.2")

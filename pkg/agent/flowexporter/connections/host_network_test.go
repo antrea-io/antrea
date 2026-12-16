@@ -281,7 +281,8 @@ func TestConntrackConnectionStore_HostNetworkConnections(t *testing.T) {
 // as initiated by the host network of this Node keeps this classification in the connection store
 // when it is no longer identified by the FromExternalCorrelator, because its default-zone entry is
 // gone (e.g., it expired between the dumps of the Antrea zone and of the default zone). The
-// FlowExporter relies on it to skip the connections towards local Pods, such as kubelet probes.
+// FlowExporter relies on it to skip the connections addressed directly to local Pods, such as kubelet
+// probes.
 func TestConntrackConnectionStore_HostNetworkClassificationKept(t *testing.T) {
 	localPod := &v1.Pod{ObjectMeta: metav1.ObjectMeta{Name: "local-pod", Namespace: "ns1", UID: "local-pod-uid"}}
 	refTime := time.Now()

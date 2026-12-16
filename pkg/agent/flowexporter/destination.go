@@ -391,28 +391,34 @@ func (d *Destination) findFlowType(conn connection.Connection) uint8 {
 
 // findHostNetworkFlowType returns the flow type of a connection initiated by the host network of
 // this Node, e.g., by kubelet or by a hostNetwork Pod (see connections.FromExternalCorrelator).
-// The connections towards Pods running on this Node (e.g., kubelet probes, which can account for a
-// large share of the connections) are not exported. The connections towards Pods running on other
-// Nodes are exported as FROM_EXTERNAL, as the source is not a Pod: this is the source-Node half of
-// the flow, and the exporter sets the source Node name, so that the FlowAggregator correlates it
-// with the INTER_NODE record exported by the destination Node (see findFlowType). This is only
-// possible if the destination Node reports the connection with the same 5-tuple (see
-// connections.RemotePodQuerier), which also decides which of these connections the connection
-// store keeps.
+// The connections addressed directly to the IP of a Pod running on this Node (e.g., kubelet probes,
+// which can account for a large share of the connections) are not exported. The connections to a
+// Pod running on this Node through a translated destination (e.g., a Service) are exported as
+// FROM_EXTERNAL, as the source is not a Pod, and this is the only record for the flow. The
+// connections towards Pods running on other Nodes are exported as FROM_EXTERNAL too: this is the
+// source-Node half of the flow, and the exporter sets the source Node name, so that the
+// FlowAggregator correlates it with the INTER_NODE record exported by the destination Node (see
+// findFlowType). This is only possible if the destination Node reports the connection with the
+// same 5-tuple (see connections.RemotePodQuerier), which also decides which of these connections
+// the connection store keeps.
 func (d *Destination) findHostNetworkFlowType(conn connection.Connection) uint8 {
 	// A local Pod is identified by name, as its IP may not belong to a Pod subnet.
-	//
-	// The connection is skipped here, at export time, rather than when it is added to the
-	// connection store. For a connection that the host did not translate (e.g., a kubelet probe),
-	// the FromExternalCorrelator only sets IsFromHostNetwork while it sees the default-zone entry
-	// of the connection, and the store keeps the classification made in the poll in which it first
-	// stored the connection. A connection skipped by the store would not be stored, and would be
-	// classified again at every poll: it would be stored, then exported as a connection from the
-	// gateway IP (see findFlowType), as soon as its default-zone entry is gone (e.g., when that
-	// entry expires between the dumps of the Antrea zone and of the default zone).
-	// TODO: export these connections with a dedicated flow type, which consumers can filter.
 	if conn.DestinationPodName != "" {
-		return utils.FlowTypeUnsupported
+		// A connection addressed directly to the Pod is skipped here, at export time, rather
+		// than when it is added to the connection store. For a connection that the host did not
+		// translate (e.g., a kubelet probe), the FromExternalCorrelator only sets
+		// IsFromHostNetwork while it sees the default-zone entry of the connection, and the
+		// store keeps the classification made in the poll in which it first stored the
+		// connection. A connection skipped by the store would not be stored, and would be
+		// classified again at every poll: it would be stored, then exported as a connection
+		// from the gateway IP (see findFlowType), as soon as its default-zone entry is gone
+		// (e.g., when that entry expires between the dumps of the Antrea zone and of the
+		// default zone).
+		// TODO: export these connections with a dedicated flow type, which consumers can filter.
+		if !isDestinationTranslated(&conn) {
+			return utils.FlowTypeUnsupported
+		}
+		return utils.FlowTypeFromExternal
 	}
 	// remotePodQuerier is nil in networkPolicyOnly mode, as the Pod subnets of the other Nodes are
 	// unknown, and when there is no NodeRouteController.
@@ -420,6 +426,18 @@ func (d *Destination) findHostNetworkFlowType(conn connection.Connection) uint8 
 		return utils.FlowTypeFromExternal
 	}
 	return utils.FlowTypeUnsupported
+}
+
+// isDestinationTranslated returns whether the destination of a connection initiated by the host
+// network of this Node was translated, by the host or by OVS, i.e., whether the host addressed the
+// connection to something other than the Pod which received it, such as a Service (a ClusterIP,
+// <NodeIP>:<NodePort>, etc.). FlowKey holds the destination after translation, while the original
+// destination is the one of the Antrea-zone conntrack entry, or, for a connection that the
+// FromExternalCorrelator correlated with its default-zone entry, the one of that entry, i.e., the
+// destination before any translation applied by the host.
+func isDestinationTranslated(conn *connection.Connection) bool {
+	return conn.OriginalDestinationAddress != conn.FlowKey.DestinationAddress ||
+		conn.OriginalDestinationPort != conn.FlowKey.DestinationPort
 }
 
 func (d *Destination) fillEgressInfo(conn *connection.Connection) {

@@ -252,26 +252,30 @@ to correlate flows from the source and destination Nodes and produce complete fl
 records.
 
 Connections initiated by the host network of a Node, e.g., kubelet probes or
-connections from `hostNetwork` Pods, towards Pods running on the same Node are
-not reported, including connections to Services whose Endpoint is such a Pod.
-On Linux Nodes, the Flow Exporter identifies these connections with the
-conntrack entry of the Node for the connection, whose original source address
-is an IP of the Node.
+connections from `hostNetwork` Pods, and addressed directly to the IP of a Pod
+running on the same Node are not reported. This includes the connections from
+clients which connect directly to the Endpoints of a Service, e.g., through a
+headless Service. On Linux Nodes, the Flow Exporter identifies these
+connections with the conntrack entry of the Node for the connection, whose
+original source address is an IP of the Node.
 
-Connections initiated by the host network of a Node towards Pods running on
-other Nodes are reported as From External flows, as their source is not a Pod.
-`hostNetwork` Pods cannot be told apart from the Node itself, so the source Pod
-information is empty. On Linux Nodes, when the connection goes through the
-Antrea gateway of the source Node, the flow is reported by that Node, and
-`sourceNodeName` is set to its name. This is the case when the traffic to the
-destination Node is tunneled (in `encap` mode, and in `hybrid` mode for Nodes
-in other subnets), including connections to Services whose Endpoint is such a
-Pod. With WireGuard encryption, this is only the case for connections to
-Services handled by AntreaProxy with `proxyAll` enabled. When the Node
-masquerades the connection, e.g., when it connects to a ClusterIP handled by
-kube-proxy, when it connects to a NodePort on its own IP, or when a client bound
-to its Node IP connects to a Pod or to a ClusterIP, the reported source is the
-IP that the Node used before masquerading.
+The other connections initiated by the host network of a Node towards Pods,
+e.g., the connections to Services, whatever the Node of their Endpoint, and the
+connections to Pods running on other Nodes, are reported as From External
+flows, as their source is not a Pod. `hostNetwork` Pods cannot be told apart
+from the Node itself, so the source Pod information is empty. On Linux Nodes,
+when the connection goes through the Antrea gateway of the source Node, the
+flow is reported by that Node, and `sourceNodeName` is set to its name. This is
+the case for connections to Services whose Endpoint runs on the same Node. This
+is also the case for connections to Pods running on other Nodes when the
+traffic to these Nodes is tunneled (in `encap` mode, and in `hybrid` mode for
+Nodes in other subnets), including connections to Services whose Endpoint is
+such a Pod; with WireGuard encryption, only for connections to Services
+handled by AntreaProxy with `proxyAll` enabled. When the Node masquerades the
+connection, e.g., when it connects to a ClusterIP handled by kube-proxy, when
+it connects to a NodePort on its own IP, or when a client bound to its Node IP
+connects to a ClusterIP or to a Pod running on another Node, the reported
+source is the IP that the Node used before masquerading.
 
 Only the Node IPs, the transport IPs and the gateway IPs of the Node are
 recognized as its own: the connections from its other local addresses (e.g.,
@@ -284,10 +288,10 @@ supported yet:
 
 * With `proxyAll` enabled, the Node does not track its connections to the
   LoadBalancer IPs and the external IPs of Services, so it neither masquerades
-  nor identifies them. The ones to a local Endpoint are reported nonetheless,
-  as From External flows, without `sourceNodeName`, from the gateway IP of the
-  Node, or from the Node IP when the client is bound to it (e.g., a
-  `hostNetwork` Pod using `status.hostIP`). The ones to an Endpoint running on another Node are
+  nor identifies them. The ones to a local Endpoint are reported as From
+  External flows, without `sourceNodeName`, from the gateway IP of the Node, or
+  from the Node IP when the client is bound to it (e.g., a `hostNetwork` Pod
+  using `status.hostIP`). The ones to an Endpoint running on another Node are
   reported as described in the next bullet in `noEncap` mode and in `hybrid`
   mode for Nodes in the same subnet, and otherwise are exported by the
   destination Node as Inter-Node flows from the gateway IP of the source Node,
@@ -303,15 +307,15 @@ supported yet:
   handled by AntreaProxy with `proxyAll` enabled. As `antrea-wg0` has the
   gateway IP of the source Node, the destination Node exports them as
   Inter-Node flows from that IP, which the Flow Aggregator drops.
-* A connection to a NodePort on the IP of another Node, whose Endpoint runs on
-  the same Node as the client, goes through the other Node, which sees the IP
-  of the client's Node as the address of an external client. It is reported as
-  a From External flow from that IP, without `sourceNodeName`.
+* A connection to a NodePort on the IP of another Node goes through the other
+  Node, which sees the IP of the client's Node as the address of an external
+  client. It is reported as a From External flow from that IP, without
+  `sourceNodeName`.
 * A connection is only identified if the conntrack entry of the Node for the
   connection is present when the Flow Exporter first polls the connection,
   which may not be the case if that entry expired first. A connection to a
   local Pod which is not identified is reported as a From External flow,
-  without `sourceNodeName`.
+  without `sourceNodeName`, even if it is addressed directly to the Pod.
 * In `networkPolicyOnly` mode, the connections to Pods running on other Nodes
   are not reported.
 * On Windows Nodes, the connections initiated by the host network are never
