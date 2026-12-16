@@ -17,6 +17,7 @@ package monitor
 import (
 	"context"
 	"errors"
+	"fmt"
 	"testing"
 	"time"
 
@@ -124,7 +125,7 @@ func initController(controller *fakeController, stopCh chan struct{}) {
 	controller.crdInformerFactory.WaitForCacheSync(stopCh)
 }
 
-func TestSyncExternalNode(t *testing.T) {
+func TestSyncAgentInfo(t *testing.T) {
 	ctx := context.Background()
 	en := &v1alpha1.ExternalNode{
 		ObjectMeta: metav1.ObjectMeta{
@@ -133,33 +134,42 @@ func TestSyncExternalNode(t *testing.T) {
 			Labels:    map[string]string{"en": "vm2"},
 		},
 	}
+	node := &v1.Node{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:   "TestNode",
+			Labels: map[string]string{"en": "vm2"},
+		},
+	}
 	tc := []struct {
 		name                 string
-		key                  string
+		targetName           string
+		existingNode         *v1.Node
 		existingExternalNode *v1alpha1.ExternalNode
 		expectedAgentCR      *v1beta1.AntreaAgentInfo
-		expectedError        string
 	}{
 		{
-			name:          "Invalid key format",
-			key:           "namespace/name/error",
-			expectedError: "unexpected key format: \"namespace/name/error\"",
+			name:       "Owner does not exist",
+			targetName: "vm2-e8be5",
 		},
 		{
-			name:          "Key does not exist",
-			key:           "default/vm2-e8be5",
-			expectedError: "",
-		},
-		{
-			name:                 "Key exists",
-			key:                  "ns1/TestExternalNode",
+			name:                 "ExternalNode exists",
+			targetName:           en.Name,
 			existingExternalNode: en,
 			expectedAgentCR: &v1beta1.AntreaAgentInfo{
 				ObjectMeta: metav1.ObjectMeta{
-					Name: "TestExternalNode",
+					Name: en.Name,
 				},
 			},
-			expectedError: "",
+		},
+		{
+			name:         "Node exists",
+			targetName:   node.Name,
+			existingNode: node,
+			expectedAgentCR: &v1beta1.AntreaAgentInfo{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: node.Name,
+				},
+			},
 		},
 	}
 	for _, tt := range tc {
@@ -177,77 +187,9 @@ func TestSyncExternalNode(t *testing.T) {
 				},
 			}
 			controller := newControllerMonitor(clientset)
-			stopCh := make(chan struct{})
-			initController(controller, stopCh)
-			defer close(stopCh)
-			err := controller.controllerMonitor.syncExternalNode(tt.key)
-			if tt.expectedError != "" {
-				assert.EqualError(t, err, tt.expectedError)
-			} else {
-				require.NoError(t, err)
-				if tt.expectedAgentCR == nil {
-					_, name, _ := splitKeyFunc(tt.key)
-					_, err := controller.controllerMonitor.client.CrdV1beta1().AntreaAgentInfos().Get(ctx, name, metav1.GetOptions{})
-					assert.True(t, errortesting.IsNotFound(err))
-				} else {
-					crd, err := controller.controllerMonitor.client.CrdV1beta1().AntreaAgentInfos().Get(ctx, tt.expectedAgentCR.Name, metav1.GetOptions{})
-					require.NoError(t, err)
-					assert.Equal(t, tt.expectedAgentCR, crd)
-				}
-			}
-		})
-	}
-}
-
-func TestSyncNode(t *testing.T) {
-	ctx := context.Background()
-	node := &v1.Node{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:   "TestNode",
-			Labels: map[string]string{"en": "vm2"},
-		},
-	}
-	tc := []struct {
-		name             string
-		key              string
-		existingNode     *v1.Node
-		expectedAgentCRD *v1beta1.AntreaAgentInfo
-		expectedError    string
-	}{
-		{
-			name:          "Invalid key format",
-			key:           "namespace/name/error",
-			expectedError: "unexpected key format: \"namespace/name/error\"",
-		},
-		{
-			name:          "Key does not exist",
-			key:           "default/vm2-e8be5",
-			expectedError: "",
-		},
-		{
-			name:         "Key exists",
-			key:          "default/TestNode",
-			existingNode: node,
-			expectedAgentCRD: &v1beta1.AntreaAgentInfo{
-				ObjectMeta: metav1.ObjectMeta{
-					Name: "TestNode",
-				},
-			},
-			expectedError: "",
-		},
-	}
-	for _, tt := range tc {
-		t.Run(tt.name, func(t *testing.T) {
-			clientset := fakeclientset.NewSimpleClientset()
-			clientset.Resources = []*metav1.APIResourceList{
-				{
-					GroupVersion: v1beta1.SchemeGroupVersion.String(),
-					APIResources: []metav1.APIResource{{Name: agentInfoResourceKind}},
-				},
-			}
-			controller := newControllerMonitor(clientset)
+			t.Cleanup(controller.controllerMonitor.queue.ShutDown)
 			if tt.existingNode != nil {
-				controller.client = fake.NewSimpleClientset(node)
+				controller.client = fake.NewSimpleClientset(tt.existingNode)
 				controller.informerFactory = informers.NewSharedInformerFactory(controller.client, informerDefaultResync)
 				controller.controllerMonitor.nodeInformer = controller.informerFactory.Core().V1().Nodes()
 				controller.controllerMonitor.nodeLister = controller.controllerMonitor.nodeInformer.Lister()
@@ -255,20 +197,15 @@ func TestSyncNode(t *testing.T) {
 			stopCh := make(chan struct{})
 			initController(controller, stopCh)
 			defer close(stopCh)
-			err := controller.controllerMonitor.syncNode(tt.key)
-			if tt.expectedError != "" {
-				assert.EqualError(t, err, tt.expectedError)
+			err := controller.controllerMonitor.syncAgentInfo(tt.targetName)
+			require.NoError(t, err)
+			if tt.expectedAgentCR == nil {
+				_, err := controller.controllerMonitor.client.CrdV1beta1().AntreaAgentInfos().Get(ctx, tt.targetName, metav1.GetOptions{})
+				assert.True(t, errortesting.IsNotFound(err))
 			} else {
+				crd, err := controller.controllerMonitor.client.CrdV1beta1().AntreaAgentInfos().Get(ctx, tt.expectedAgentCR.Name, metav1.GetOptions{})
 				require.NoError(t, err)
-				if tt.expectedAgentCRD == nil {
-					_, name, _ := splitKeyFunc(tt.key)
-					_, err := controller.controllerMonitor.client.CrdV1beta1().AntreaAgentInfos().Get(ctx, name, metav1.GetOptions{})
-					assert.True(t, errortesting.IsNotFound(err))
-				} else {
-					crd, err := controller.controllerMonitor.client.CrdV1beta1().AntreaAgentInfos().Get(ctx, tt.expectedAgentCRD.Name, metav1.GetOptions{})
-					require.NoError(t, err)
-					assert.Equal(t, tt.expectedAgentCRD, crd)
-				}
+				assert.Equal(t, tt.expectedAgentCR, crd)
 			}
 		})
 	}
@@ -306,7 +243,8 @@ func TestDeleteAgentCRD(t *testing.T) {
 			expectedError:  "",
 		},
 		{
-			name: "fail to delete CRD AntreaAgentInfo with given name due to error",
+			name:             "fail to delete CRD AntreaAgentInfo with given name due to error",
+			existingAgentCRD: testAgentCRD,
 			prepareReactor: func(clientset *fakeclientset.Clientset) {
 				clientset.PrependReactor("delete", "antreaagentinfos", func(action cgtesting.Action) (handled bool, ret runtime.Object, err error) {
 					return true, &v1beta1.AntreaAgentInfo{}, errors.New("error deleting agent crd")
@@ -333,6 +271,92 @@ func TestDeleteAgentCRD(t *testing.T) {
 				require.NoError(t, err)
 				_, err = controller.controllerMonitor.client.CrdV1beta1().AntreaAgentInfos().Get(ctx, "testAgentCRD", metav1.GetOptions{})
 				assert.True(t, errortesting.IsNotFound(err))
+			}
+		})
+	}
+}
+
+func TestDeleteStaleAgentCRDsRequeuesOnError(t *testing.T) {
+	for _, externalNodeEnabled := range []bool{false, true} {
+		t.Run(fmt.Sprintf("externalNode=%t", externalNodeEnabled), func(t *testing.T) {
+			report := &v1beta1.AntreaAgentInfo{
+				ObjectMeta: metav1.ObjectMeta{Name: "stale-node", UID: "report1", ResourceVersion: "10"},
+			}
+			controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+			t.Cleanup(controller.controllerMonitor.queue.ShutDown)
+			controller.controllerMonitor.externalNodeEnabled = externalNodeEnabled
+			failed := false
+			controller.crdClient.PrependReactor("delete", "antreaagentinfos", func(cgtesting.Action) (bool, runtime.Object, error) {
+				if failed {
+					return false, nil, nil
+				}
+				failed = true
+				return true, nil, errors.New("temporary API failure")
+			})
+			controller.controllerMonitor.deleteStaleAgentCRDs()
+			assert.True(t, failed)
+			assert.Equal(t, 1, controller.controllerMonitor.queue.NumRequeues(report.Name))
+			require.NoError(t, controller.controllerMonitor.syncAgentInfo(report.Name))
+			_, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+				context.Background(), report.Name, metav1.GetOptions{})
+			assert.True(t, errortesting.IsNotFound(err))
+		})
+	}
+}
+
+func TestStaleAgentRetryPreservesExternalNode(t *testing.T) {
+	report := &v1beta1.AntreaAgentInfo{ObjectMeta: metav1.ObjectMeta{Name: "external-node"}}
+	controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+	t.Cleanup(controller.controllerMonitor.queue.ShutDown)
+	require.NoError(t, controller.crdInformerFactory.Crd().V1alpha1().ExternalNodes().Informer().GetIndexer().Add(
+		&v1alpha1.ExternalNode{ObjectMeta: metav1.ObjectMeta{Name: report.Name, Namespace: "ns1"}}))
+	require.NoError(t, controller.controllerMonitor.syncAgentInfo(report.Name))
+	_, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+		context.Background(), report.Name, metav1.GetOptions{})
+	require.NoError(t, err)
+	assert.Zero(t, controller.controllerMonitor.queue.Len())
+}
+
+func TestStaleAgentRetryConvergesAfterExternalNodeCreation(t *testing.T) {
+	for _, removeOwner := range []bool{false, true} {
+		t.Run(fmt.Sprintf("removeOwner=%t", removeOwner), func(t *testing.T) {
+			report := &v1beta1.AntreaAgentInfo{
+				ObjectMeta: metav1.ObjectMeta{Name: "external-node", UID: "report1", ResourceVersion: "10"},
+			}
+			controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+			monitor := controller.controllerMonitor
+			t.Cleanup(monitor.queue.ShutDown)
+			externalNode := &v1alpha1.ExternalNode{
+				ObjectMeta: metav1.ObjectMeta{Name: report.Name, Namespace: "ns1"},
+			}
+			enqueued := false
+			controller.crdClient.PrependReactor("delete", "antreaagentinfos", func(cgtesting.Action) (bool, runtime.Object, error) {
+				if !enqueued {
+					enqueued = true
+					// The ExternalNode arrives while deletion is in flight.
+					// Because both Node and ExternalNode share one workqueue keyed by name,
+					// enqueueExternalNode marks the key dirty instead of running concurrently.
+					require.NoError(t, monitor.externalNodeInformer.Informer().GetIndexer().Add(externalNode))
+					monitor.enqueueExternalNode(externalNode)
+				}
+				return false, nil, nil
+			})
+			monitor.queue.Add(report.Name)
+			require.True(t, monitor.processNextWorkItem())
+			_, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+				context.Background(), report.Name, metav1.GetOptions{})
+			require.True(t, errortesting.IsNotFound(err), "stale report must be deleted before recreating")
+			require.Equal(t, 1, monitor.queue.Len(), "dirty key must be re-queued after Done")
+			if removeOwner {
+				require.NoError(t, monitor.externalNodeInformer.Informer().GetIndexer().Delete(externalNode))
+			}
+			require.True(t, monitor.processNextWorkItem())
+			_, err = controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(
+				context.Background(), report.Name, metav1.GetOptions{})
+			if removeOwner {
+				assert.True(t, errortesting.IsNotFound(err), "A deleted owner must not leave an orphan report")
+			} else {
+				require.NoError(t, err)
 			}
 		})
 	}
@@ -625,17 +649,17 @@ func TestSyncControllerCRD(t *testing.T) {
 func TestEnqueueNode(t *testing.T) {
 	node := &v1.Node{
 		ObjectMeta: metav1.ObjectMeta{
-			Name:      "TestNode",
-			Namespace: "ns1",
-			Labels:    map[string]string{"en": "vm2"},
+			Name:   "TestNode",
+			Labels: map[string]string{"en": "vm2"},
 		},
 	}
 	clientset := fakeclientset.NewSimpleClientset()
 	controller := newControllerMonitor(clientset)
+	t.Cleanup(controller.controllerMonitor.queue.ShutDown)
 	controller.controllerMonitor.enqueueNode(node)
-	expectedkey, _ := keyFunc(node)
-	key, _ := controller.controllerMonitor.nodeQueue.Get()
-	assert.Equal(t, expectedkey, key)
+	key, _ := controller.controllerMonitor.queue.Get()
+	assert.Equal(t, node.Name, key)
+	controller.controllerMonitor.queue.Done(key)
 }
 
 func TestEnqueueExternalNode(t *testing.T) {
@@ -648,10 +672,11 @@ func TestEnqueueExternalNode(t *testing.T) {
 	}
 	clientset := fakeclientset.NewSimpleClientset()
 	controller := newControllerMonitor(clientset)
+	t.Cleanup(controller.controllerMonitor.queue.ShutDown)
 	controller.controllerMonitor.enqueueExternalNode(externalNode)
-	expectedkey, _ := keyFunc(externalNode)
-	key, _ := controller.controllerMonitor.externalNodeQueue.Get()
-	assert.Equal(t, expectedkey, key)
+	key, _ := controller.controllerMonitor.queue.Get()
+	assert.Equal(t, externalNode.Name, key)
+	controller.controllerMonitor.queue.Done(key)
 }
 
 func TestAntreaAgentInfoAPIAvailable(t *testing.T) {
@@ -687,4 +712,69 @@ func TestAntreaAgentInfoAPIAvailable(t *testing.T) {
 			assert.Equal(t, tc.expectResult, c.antreaAgentInfoAPIAvailable(stopCh))
 		})
 	}
+}
+
+func TestSyncDeletedOwnerPreservesSurvivingSameNameOwnerReport(t *testing.T) {
+	ctx := context.Background()
+	const name = "shared-node"
+	for _, tt := range []struct {
+		name                  string
+		survivingNode         *v1.Node
+		survivingExternalNode *v1alpha1.ExternalNode
+	}{
+		{
+			name:                  "Node deleted with surviving ExternalNode",
+			survivingExternalNode: &v1alpha1.ExternalNode{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "vm-ns"}},
+		},
+		{
+			name:          "ExternalNode deleted with surviving Node",
+			survivingNode: &v1.Node{ObjectMeta: metav1.ObjectMeta{Name: name, UID: "node-uid"}},
+		},
+		{
+			name:                  "ExternalNode deleted with surviving ExternalNode in another namespace",
+			survivingExternalNode: &v1alpha1.ExternalNode{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "second"}},
+		},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			report := &v1beta1.AntreaAgentInfo{
+				ObjectMeta: metav1.ObjectMeta{Name: name, UID: "report-uid", ResourceVersion: "10"},
+			}
+			controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+			monitor := controller.controllerMonitor
+			t.Cleanup(monitor.queue.ShutDown)
+			if tt.survivingNode != nil {
+				require.NoError(t, monitor.nodeInformer.Informer().GetIndexer().Add(tt.survivingNode))
+			}
+			if tt.survivingExternalNode != nil {
+				require.NoError(t, monitor.externalNodeInformer.Informer().GetIndexer().Add(tt.survivingExternalNode))
+			}
+			controller.client.ClearActions()
+			controller.crdClient.ClearActions()
+			monitor.queue.Add(name)
+			require.True(t, monitor.processNextWorkItem())
+			actual, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, name, metav1.GetOptions{})
+			require.NoError(t, err)
+			assert.Equal(t, report, actual)
+			assert.Empty(t, controller.client.Actions(), "surviving owner in cache must not query Node apiserver")
+			assert.Zero(t, monitor.queue.Len())
+		})
+	}
+}
+
+func TestSyncDeletedExternalNodeDoesNotRequeueAbsentOwners(t *testing.T) {
+	ctx := context.Background()
+	const name = "vm-only"
+	report := &v1beta1.AntreaAgentInfo{
+		ObjectMeta: metav1.ObjectMeta{Name: name, UID: "report-uid", ResourceVersion: "10"},
+		NodeRef:    v1.ObjectReference{Kind: "Node", Name: name},
+	}
+	deletedEN := &v1alpha1.ExternalNode{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: "vm-ns"}}
+	controller := newControllerMonitor(fakeclientset.NewSimpleClientset(report))
+	monitor := controller.controllerMonitor
+	t.Cleanup(monitor.queue.ShutDown)
+	monitor.enqueueExternalNode(deletedEN)
+	require.True(t, monitor.processNextWorkItem())
+	_, err := controller.crdClient.CrdV1beta1().AntreaAgentInfos().Get(ctx, name, metav1.GetOptions{})
+	assert.True(t, errortesting.IsNotFound(err))
+	assert.Zero(t, monitor.queue.Len())
 }
