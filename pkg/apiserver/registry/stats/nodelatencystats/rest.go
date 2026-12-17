@@ -38,6 +38,9 @@ import (
 	statsv1alpha1 "antrea.io/antrea/v2/pkg/apis/stats/v1alpha1"
 )
 
+// Each peer Node can have at most 2 target IPs (single-stack or dual-stack).
+const maxTargetIPsPerPeer = 2
+
 type REST struct {
 	mutex      sync.Mutex
 	indexer    cache.Indexer
@@ -129,13 +132,13 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 				continue
 			}
 			delete(validPeerNames, peerNodeLatencyStats.NodeName)
-			validTargetIPs := make(map[string]struct{}, 2)
 			var filteredTargetIPs []statsv1alpha1.TargetIPLatencyStats
-			if len(peerNodeLatencyStats.TargetIPLatencyStats) > 0 {
-				filteredTargetIPs = make([]statsv1alpha1.TargetIPLatencyStats, 0, min(len(peerNodeLatencyStats.TargetIPLatencyStats), 2))
+			if numTargetIPs := len(peerNodeLatencyStats.TargetIPLatencyStats); numTargetIPs > 0 {
+				targetIPCapacity := min(numTargetIPs, maxTargetIPsPerPeer)
+				filteredTargetIPs = make([]statsv1alpha1.TargetIPLatencyStats, 0, targetIPCapacity)
 			}
 			for _, targetIPStats := range peerNodeLatencyStats.TargetIPLatencyStats {
-				if len(filteredTargetIPs) == 2 {
+				if len(filteredTargetIPs) == maxTargetIPsPerPeer {
 					break
 				}
 				parsedIP := net.ParseIP(targetIPStats.TargetIP)
@@ -143,10 +146,9 @@ func (r *REST) Create(ctx context.Context, obj runtime.Object, createValidation 
 					continue
 				}
 				ip := parsedIP.String()
-				if _, exists := validTargetIPs[ip]; exists {
+				if len(filteredTargetIPs) == 1 && filteredTargetIPs[0].TargetIP == ip {
 					continue
 				}
-				validTargetIPs[ip] = struct{}{}
 				targetIPStats.TargetIP = ip
 				filteredTargetIPs = append(filteredTargetIPs, targetIPStats)
 			}
