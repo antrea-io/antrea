@@ -243,7 +243,8 @@ func run(o *Options) error {
 	}
 
 	if features.DefaultFeatureGate.Enabled(features.Egress) {
-		egressController = egress.NewEgressController(crdClient, groupEntityIndex, egressInformer, externalIPPoolController, egressGroupStore)
+		egressController = egress.NewEgressController(
+			crdClient, groupEntityIndex, egressInformer, serviceInformer, externalIPPoolController, egressGroupStore)
 	}
 
 	if features.DefaultFeatureGate.Enabled(features.ServiceExternalIP) {

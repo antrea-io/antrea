@@ -74,6 +74,7 @@ func TestEgress(t *testing.T) {
 	t.Run("testEgressConditionsVersionConversion", func(t *testing.T) { testEgressConditionsVersionConversion(t, data) })
 	t.Run("testEgressLegacyClientCompatibility", func(t *testing.T) { testEgressLegacyClientCompatibility(t, data) })
 	t.Run("testEgressIPFamilySelection", func(t *testing.T) { testEgressIPFamilySelection(t, data) })
+	t.Run("testEgressDefaultIPFamily", func(t *testing.T) { testEgressDefaultIPFamily(t, data) })
 	t.Run("testEgressIPOverlap", func(t *testing.T) { testEgressIPOverlap(t, data) })
 	t.Run("testEgressUpdateEgressIP", func(t *testing.T) { testEgressUpdateEgressIP(t, data) })
 	t.Run("testEgressUpdateNodeSelector", func(t *testing.T) { testEgressUpdateNodeSelector(t, data) })
@@ -906,6 +907,73 @@ func testEgressIPFamilySelection(t *testing.T, data *TestData) {
 	egress, err = data.waitForEgressRealized(egress)
 	require.NoError(t, err)
 	assert.Equal(t, "2021:1::aab1", getEgressIP(egress))
+}
+
+func testEgressDefaultIPFamily(t *testing.T, data *TestData) {
+	skipIfNotIPv4Cluster(t)
+	skipIfNotIPv6Cluster(t)
+
+	service, err := data.clientset.CoreV1().Services(metav1.NamespaceDefault).Get(t.Context(), "kubernetes", metav1.GetOptions{})
+	require.NoError(t, err)
+	require.NotNil(t, net.ParseIP(service.Spec.ClusterIP))
+	primaryIP, secondaryIP := "169.254.105.10", "2021:1::aac1"
+	secondaryFamily := v1.IPv6Protocol
+	if utilnet.IsIPv6String(service.Spec.ClusterIP) {
+		primaryIP, secondaryIP = secondaryIP, primaryIP
+		secondaryFamily = v1.IPv4Protocol
+	}
+
+	egresses := data.CRDClient.CrdV1beta2().Egresses()
+	pools := data.CRDClient.CrdV1beta2().ExternalIPPools()
+	pool, err := pools.Create(t.Context(), &v1beta2.ExternalIPPool{
+		ObjectMeta: metav1.ObjectMeta{GenerateName: "default-egress-family-"},
+		Spec: v1beta2.ExternalIPPoolSpec{
+			IPRanges: []v1beta2.IPRange{
+				{Start: secondaryIP, End: secondaryIP},
+				{Start: primaryIP, End: primaryIP},
+			},
+			NodeSelector: metav1.LabelSelector{MatchLabels: map[string]string{v1.LabelHostname: nodeName(0)}},
+		},
+	}, metav1.CreateOptions{})
+	require.NoError(t, err)
+	t.Cleanup(func() {
+		assert.NoError(t, pools.Delete(context.Background(), pool.Name, metav1.DeleteOptions{}))
+	})
+
+	createEgress := func(families ...v1.IPFamily) *v1beta2.Egress {
+		t.Helper()
+		egress, err := egresses.Create(t.Context(), &v1beta2.Egress{
+			ObjectMeta: metav1.ObjectMeta{GenerateName: "default-egress-family-"},
+			Spec:       v1beta2.EgressSpec{ExternalIPPool: pool.Name, IPFamilies: families},
+		}, metav1.CreateOptions{})
+		require.NoError(t, err)
+		t.Cleanup(func() {
+			assert.NoError(t, egresses.Delete(context.Background(), egress.Name, metav1.DeleteOptions{}))
+		})
+		return egress
+	}
+	first, err := data.waitForEgressRealized(createEgress())
+	require.NoError(t, err)
+	require.Equal(t, []string{primaryIP}, first.Status.EgressIPs)
+
+	// The only primary-family address is occupied. The secondary range is still available.
+	second := createEgress()
+	err = wait.PollUntilContextTimeout(t.Context(), defaultInterval, defaultTimeout, true, func(ctx context.Context) (bool, error) {
+		current, err := egresses.Get(ctx, second.Name, metav1.GetOptions{})
+		if err != nil {
+			return false, err
+		}
+		if len(current.Spec.EgressIPs) != 0 {
+			return false, fmt.Errorf("allocated %v after exhausting the primary IP family", current.Spec.EgressIPs)
+		}
+		condition := meta.FindStatusCondition(current.Status.Conditions, v1beta2.IPAllocated)
+		return condition != nil && condition.Status == metav1.ConditionFalse, nil
+	})
+	require.NoError(t, err)
+
+	explicit, err := data.waitForEgressRealized(createEgress(secondaryFamily))
+	require.NoError(t, err)
+	assert.Equal(t, []string{secondaryIP}, explicit.Status.EgressIPs)
 }
 
 func testEgressUpdateEgressIP(t *testing.T, data *TestData) {
