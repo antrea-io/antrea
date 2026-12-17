@@ -90,6 +90,9 @@ type EgressController struct {
 	serviceLister       corelisters.ServiceLister
 	serviceListerSynced cache.InformerSynced
 
+	clusterPrimaryIPFamilyMutex sync.Mutex
+	clusterPrimaryIPFamily      v1.IPFamily
+
 	// ipAllocationMap tracks Egress IP reservations and detects changes to the requested addresses.
 	ipAllocationMap   map[string]*ipAllocation
 	ipAllocationMutex sync.RWMutex
@@ -190,6 +193,10 @@ func (c *EgressController) Run(stopCh <-chan struct{}) {
 	}
 	if !cache.WaitForNamedCacheSync(controllerName, stopCh, cacheSyncs...) {
 		return
+	}
+	// If discovery fails at startup, automatic allocation from a dual-stack pool can retry it.
+	if _, err := c.getClusterPrimaryIPFamily(); err != nil {
+		klog.ErrorS(err, "Failed to determine the cluster's primary IP family at startup")
 	}
 	egresses, _ := c.egressLister.List(labels.Everything())
 	c.restoreIPAllocations(egresses)
@@ -473,6 +480,16 @@ func (c *EgressController) defaultEgressIPFamily(poolName string, poolUID types.
 		// Keep the default allocator behavior for single-stack pools and empty pools.
 		return "", nil
 	}
+	return c.getClusterPrimaryIPFamily()
+}
+
+func (c *EgressController) getClusterPrimaryIPFamily() (v1.IPFamily, error) {
+	c.clusterPrimaryIPFamilyMutex.Lock()
+	defer c.clusterPrimaryIPFamilyMutex.Unlock()
+	if c.clusterPrimaryIPFamily != "" {
+		return c.clusterPrimaryIPFamily, nil
+	}
+
 	// The Kubernetes API Service's ClusterIP comes from the primary Service CIDR.
 	service, err := c.serviceLister.Services(metav1.NamespaceDefault).Get("kubernetes")
 	if err != nil {
@@ -483,9 +500,12 @@ func (c *EgressController) defaultEgressIPFamily(poolName string, poolUID types.
 		return "", fmt.Errorf("Service default/kubernetes has an invalid ClusterIP %q", service.Spec.ClusterIP)
 	}
 	if ip.To4() != nil {
-		return v1.IPv4Protocol, nil
+		c.clusterPrimaryIPFamily = v1.IPv4Protocol
+	} else {
+		c.clusterPrimaryIPFamily = v1.IPv6Protocol
 	}
-	return v1.IPv6Protocol, nil
+	klog.InfoS("Determined the cluster's primary IP family", "ipFamily", c.clusterPrimaryIPFamily)
+	return c.clusterPrimaryIPFamily, nil
 }
 
 // clearEgressIPs preserves both families when removing obsolete dual-stack addresses, so retries and

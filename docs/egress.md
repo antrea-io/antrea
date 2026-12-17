@@ -121,12 +121,12 @@ with Antrea v1.2, it can be allocated from an `ExternalIPPool` automatically.
 - If only `egressIP` is specified, Antrea will not manage the assignment of the
   IP and it must be assigned to an arbitrary interface of one Node manually.
 
-When `egressIP` is omitted in `v1beta1`, or both `egressIPs` and `ipFamilies`
-are omitted in `v1beta2`, Antrea allocates a single IP from the ExternalIPPool.
+When both `egressIPs` and `ipFamilies` are omitted, Antrea allocates a single
+IP from the ExternalIPPool.
 For a dual-stack pool, Antrea uses the cluster's primary IP family, determined
 by the ClusterIP of the `default/kubernetes` Service. Allocation fails if the
 pool has no available address of that family. To request automatic allocation
-for a specific family, set `ipFamilies` in `v1beta2`.
+for a specific family, set `ipFamilies`.
 
 **Starting with Antrea v1.2, high availability is provided automatically when
 the `egressIP` is allocated from an `externalIPPool`**, i.e. when the

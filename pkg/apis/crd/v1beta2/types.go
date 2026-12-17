@@ -54,7 +54,8 @@ type EgressSpec struct {
 	// IPFamilies specifies the IP families when allocating EgressIPs, in either order. One family requests a single-stack
 	// Egress; two families request a dual-stack Egress. When both EgressIPs and IPFamilies are specified, they must have
 	// the same length and EgressIPs[i] must have the family IPFamilies[i]. When both fields are omitted, Antrea allocates
-	// one IP from ExternalIPPool, using the Kubernetes cluster's primary IP family for dual-stack pools.
+	// one IP from the ExternalIPPool. For a single-stack pool, the allocated IP belongs to the pool's IP family.
+	// For a dual-stack pool, it belongs to the Kubernetes cluster's primary IP family.
 	// +optional
 	// +listType=atomic
 	IPFamilies []corev1.IPFamily `json:"ipFamilies,omitempty"`
