@@ -36,6 +36,7 @@ import (
 	"antrea.io/antrea/v2/pkg/client/clientset/versioned"
 	fakeversioned "antrea.io/antrea/v2/pkg/client/clientset/versioned/fake"
 	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions"
+	"antrea.io/antrea/v2/pkg/ipam/ipallocator"
 )
 
 func newExternalIPPool(name, cidr, start, end string) *antreacrds.ExternalIPPool {
@@ -751,6 +752,31 @@ func TestIPPoolIPFamilies(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestIPPoolIPFamiliesWithUID(t *testing.T) {
+	pool := newExternalIPPool("dual-stack", "10.10.10.0/24", "2001:db8::10", "2001:db8::20")
+	pool.UID = "current-pool"
+	controller := newController([]runtime.Object{pool})
+	client := controller.crdClient.(*fakeversioned.Clientset)
+	// Install the allocator while leaving the informer cache empty.
+	require.True(t, controller.createOrUpdateIPAllocator(pool))
+
+	families, err := controller.IPPoolIPFamilies(pool.Name, pool.UID)
+	require.NoError(t, err)
+	assert.Equal(t, sets.New(v1.IPv4Protocol, v1.IPv6Protocol), families)
+
+	_, err = controller.IPPoolIPFamilies(pool.Name, "old-pool")
+	assert.ErrorIs(t, err, ErrExternalIPPoolNotFound)
+
+	// A range with an unknown family must not be interpreted as IPv6.
+	entry := controller.ipAllocatorMap[pool.Name]
+	entry.allocator = append(entry.allocator, &ipallocator.SingleIPAllocator{})
+	controller.ipAllocatorMap[pool.Name] = entry
+	families, err = controller.IPPoolIPFamilies(pool.Name, pool.UID)
+	require.ErrorContains(t, err, "unsupported IP family")
+	assert.Nil(t, families)
+	assert.Empty(t, client.Actions())
 }
 
 func TestIPPoolHasIP(t *testing.T) {
