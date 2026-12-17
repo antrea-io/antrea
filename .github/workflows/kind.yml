@@ -864,6 +864,8 @@ jobs:
         with:
           show-progress: false
       - uses: ./.github/actions/setup-kind-test
+        with:
+          tag-coverage-images: 'true'
       - name: Create Kind Cluster
         run: |
           ./ci/kind/kind-setup.sh create kind --ip-family dual
