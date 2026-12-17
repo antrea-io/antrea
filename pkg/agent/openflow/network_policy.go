@@ -17,6 +17,7 @@ package openflow
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"strconv"
 	"strings"
@@ -1379,8 +1380,8 @@ func (f *featureNetworkPolicy) addActionToConjunctiveMatch(clause *clause, match
 
 // BatchInstallPolicyRuleFlows installs flows for NetworkPolicy rules in case of agent restart. It calculates and
 // accumulates all Openflow entry updates required and installs all of them on OVS bridge in one bundle.
-// It resets the global conjunctive match flow cache upon failure, and should NOT be used after any rule is installed
-// via the InstallPolicyRuleFlows method. Otherwise the cache would be out of sync.
+// It restores the global conjunctive match flow cache to its pre-call state upon failure, and should NOT be used
+// after any rule is installed via the InstallPolicyRuleFlows method. Otherwise the cache would be out of sync.
 func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) error {
 	c.replayMutex.RLock()
 	defer c.replayMutex.RUnlock()
@@ -1388,11 +1389,15 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 	var allFlowMessages []*openflow15.FlowMod
 	var conjunctions []*policyRuleConjunction
 
+	// Contexts already in the cache (e.g. those of the DNS interception conjunction) are realized on OVS and must
+	// survive a failed batch, as nothing else would recreate them.
+	restoreCache := c.featureNetworkPolicy.snapshotConjMatchFlowCache()
 	for _, rule := range ofPolicyRules {
 		conj := c.featureNetworkPolicy.calculateActionFlowChangesForRule(rule)
 		if err := c.featureNetworkPolicy.addRuleToConjunctiveMatch(conj, rule); err != nil {
-			// Reset the global conjunctive match flow cache since it may have been partially updated.
-			c.featureNetworkPolicy.globalConjMatchFlowCache = map[string]*conjMatchFlowContext{}
+			// Restore the global conjunctive match flow cache since it may have been partially updated, including
+			// by the failed rule.
+			restoreCache()
 			return fmt.Errorf("error calculating conjunctive match flows for %s: %w", conj.policyRuleString(), err)
 		}
 		allFlowMessages = append(allFlowMessages, append(conj.actionFlows, conj.metricFlows...)...)
@@ -1418,9 +1423,9 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 
 	// Send the changed Openflow entries to the OVS bridge.
 	if err := c.ofEntryOperations.AddAll(allFlowMessages); err != nil {
-		// Reset the global conjunctive match flow cache since the OpenFlow bundle, which contains
+		// Restore the global conjunctive match flow cache since the OpenFlow bundle, which contains
 		// all the match flows to be installed, was not applied successfully.
-		c.featureNetworkPolicy.globalConjMatchFlowCache = map[string]*conjMatchFlowContext{}
+		restoreCache()
 		return err
 	}
 	// Update conjMatchFlowContexts as the expected status.
@@ -1429,6 +1434,36 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 		c.featureNetworkPolicy.policyCache.Add(conj)
 	}
 	return nil
+}
+
+// snapshotConjMatchFlowCache records the current globalConjMatchFlowCache, with a copy of each of its contexts, and
+// returns a function which restores it. The restored cache holds the same context pointers, which the clauses of
+// installed policyRuleConjunctions (e.g. the DNS interception conjunction) reference, and each context gets back its
+// saved state. Contexts created after the snapshot are dropped.
+// Neither this method nor the returned function acquires locks. The caller must exclude flow replay and concurrent
+// cache updates throughout the snapshot, batch changes, and restoration. BatchInstallPolicyRuleFlows holds
+// replayMutex.RLock, which excludes ReplayFlows (taking the write lock), and runs before policy workers start.
+func (f *featureNetworkPolicy) snapshotConjMatchFlowCache() func() {
+	type ctxSnapshot struct {
+		ctx   *conjMatchFlowContext
+		saved conjMatchFlowContext
+	}
+	snapshots := make(map[string]ctxSnapshot, len(f.globalConjMatchFlowCache))
+	for key, ctx := range f.globalConjMatchFlowCache {
+		saved := *ctx
+		// The maps are updated in place, so they are copied too.
+		saved.actions = maps.Clone(ctx.actions)
+		saved.denyAllRules = maps.Clone(ctx.denyAllRules)
+		snapshots[key] = ctxSnapshot{ctx: ctx, saved: saved}
+	}
+	return func() {
+		cache := make(map[string]*conjMatchFlowContext, len(snapshots))
+		for key, s := range snapshots {
+			*s.ctx = s.saved
+			cache[key] = s.ctx
+		}
+		f.globalConjMatchFlowCache = cache
+	}
 }
 
 // applyConjunctiveMatchFlows installs OpenFlow entries on the OVS bridge, and then updates the conjMatchFlowContext.
