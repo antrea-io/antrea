@@ -15,10 +15,10 @@
 package certificatesigningrequest
 
 import (
-	"context"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/stretchr/testify/assert"
@@ -27,99 +27,107 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/wait"
 	"k8s.io/client-go/informers"
 	"k8s.io/client-go/kubernetes/fake"
 	certutil "k8s.io/client-go/util/cert"
+
+	pkitesting "antrea.io/antrea/v2/pkg/util/pki/testing"
 )
 
 func TestIPsecCertificateApproverAndSigner(t *testing.T) {
 	t.Setenv("POD_NAMESPACE", "kube-system")
-	validX509CertificateRequest := x509.CertificateRequest{
-		Subject: pkix.Name{
-			Organization: []string{"antrea.io"},
-			CommonName:   "worker-node-1",
-		},
-		DNSNames: []string{"worker-node-1"},
-	}
-	_, crBytes := x509CRtoPEM(t, &validX509CertificateRequest)
-	objects := []runtime.Object{
-		&corev1.Node{
+	synctest.Test(t, func(t *testing.T) {
+		validX509CertificateRequest := x509.CertificateRequest{
+			Subject: pkix.Name{
+				Organization: []string{"antrea.io"},
+				CommonName:   "worker-node-1",
+			},
+			DNSNames: []string{"worker-node-1"},
+		}
+		_, crBytes := x509CRtoPEM(t, &validX509CertificateRequest)
+		objects := []runtime.Object{
+			&corev1.Node{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "worker-node-1",
+				},
+			},
+			&corev1.Pod{
+				ObjectMeta: metav1.ObjectMeta{
+					Namespace: "kube-system",
+					Name:      "antrea-agent-8r5f9",
+					UID:       "1206ba75-7d75-474c-8110-99255502178c",
+				},
+				Spec: corev1.PodSpec{
+					NodeName: "worker-node-1",
+				},
+			},
+		}
+		csr := &certificatesv1.CertificateSigningRequest{
 			ObjectMeta: metav1.ObjectMeta{
-				Name: "worker-node-1",
+				Name: "worker-node-1-ipsec",
 			},
-		},
-		&corev1.Pod{
-			ObjectMeta: metav1.ObjectMeta{
-				Namespace: "kube-system",
-				Name:      "antrea-agent-8r5f9",
-				UID:       "1206ba75-7d75-474c-8110-99255502178c",
+			Spec: certificatesv1.CertificateSigningRequestSpec{
+				Request:    crBytes,
+				SignerName: "antrea.io/antrea-agent-ipsec-tunnel",
+				Extra: map[string]certificatesv1.ExtraValue{
+					"authentication.kubernetes.io/pod-name": {"antrea-agent-8r5f9"},
+					"authentication.kubernetes.io/pod-uid":  {"1206ba75-7d75-474c-8110-99255502178c"},
+				},
+				Usages: []certificatesv1.KeyUsage{
+					certificatesv1.UsageIPsecTunnel,
+				},
+				Username: "system:serviceaccount:kube-system:antrea-agent",
 			},
-			Spec: corev1.PodSpec{
-				NodeName: "worker-node-1",
+		}
+
+		clientset := fake.NewSimpleClientset(objects...)
+		informerFactory := informers.NewSharedInformerFactory(clientset, 0)
+		stopCh := make(chan struct{})
+		// The bubble only ends once the informers and the controllers have stopped.
+		defer informerFactory.Shutdown()
+		defer close(stopCh)
+		csrInformer := informerFactory.Certificates().V1().CertificateSigningRequests()
+
+		approvingController := NewCSRApprovingController(clientset, csrInformer.Informer(), csrInformer.Lister())
+		signingController := newIPsecCSRSigningController(clientset, csrInformer.Informer(), csrInformer.Lister(), true, 1*time.Second, maxRetryDelay)
+
+		informerFactory.Start(stopCh)
+		go approvingController.Run(stopCh)
+		go signingController.Run(stopCh)
+
+		csr, err := clientset.CertificatesV1().CertificateSigningRequests().Create(t.Context(), csr, metav1.CreateOptions{})
+		require.NoError(t, err)
+		// The signing controller cannot sign the CSR until it has generated its CA, and it then
+		// retries after 1 second. Generating the CA key takes CPU time, which does not advance the
+		// fake clock, so the CSR is signed by that first retry at the latest.
+		time.Sleep(10 * time.Second)
+		synctest.Wait()
+		csr, err = clientset.CertificatesV1().CertificateSigningRequests().Get(t.Context(), csr.Name, metav1.GetOptions{})
+		require.NoError(t, err)
+		require.True(t, isCertificateRequestApproved(csr), "the CSR should be approved")
+		require.NotEmpty(t, csr.Status.Certificate, "the CSR should be signed")
+		issued := csr.Status.Certificate
+		parsed, err := certutil.ParseCertsPEM(issued)
+		assert.NoError(t, err)
+		require.Len(t, parsed, 1)
+		ca := signingController.certificateAuthority.Load().(*certificateAuthority)
+		roots := x509.NewCertPool()
+		roots.AddCert(ca.Certificate)
+		verifyOptions := x509.VerifyOptions{
+			Roots: roots,
+			KeyUsages: []x509.ExtKeyUsage{
+				x509.ExtKeyUsageIPSECTunnel,
 			},
-		},
-	}
-	csr := &certificatesv1.CertificateSigningRequest{
-		ObjectMeta: metav1.ObjectMeta{
-			Name: "worker-node-1-ipsec",
-		},
-		Spec: certificatesv1.CertificateSigningRequestSpec{
-			Request:    crBytes,
-			SignerName: "antrea.io/antrea-agent-ipsec-tunnel",
-			Extra: map[string]certificatesv1.ExtraValue{
-				"authentication.kubernetes.io/pod-name": {"antrea-agent-8r5f9"},
-				"authentication.kubernetes.io/pod-uid":  {"1206ba75-7d75-474c-8110-99255502178c"},
-			},
-			Usages: []certificatesv1.KeyUsage{
-				certificatesv1.UsageIPsecTunnel,
-			},
-			Username: "system:serviceaccount:kube-system:antrea-agent",
-		},
-	}
+		}
+		_, err = parsed[0].Verify(verifyOptions)
+		assert.NoError(t, err)
 
-	clientset := fake.NewSimpleClientset(objects...)
-	informerFactory := informers.NewSharedInformerFactory(clientset, 0)
-	stopCh := make(chan struct{})
-	defer close(stopCh)
-	csrInformer := informerFactory.Certificates().V1().CertificateSigningRequests()
-
-	approvingController := NewCSRApprovingController(clientset, csrInformer.Informer(), csrInformer.Lister())
-	signingController := newIPsecCSRSigningController(clientset, csrInformer.Informer(), csrInformer.Lister(), true, 1*time.Second, maxRetryDelay)
-
-	informerFactory.Start(stopCh)
-	informerFactory.WaitForCacheSync(stopCh)
-
-	go approvingController.Run(stopCh)
-	go signingController.Run(stopCh)
-
-	csr, err := clientset.CertificatesV1().CertificateSigningRequests().Create(t.Context(), csr, metav1.CreateOptions{})
-	require.NoError(t, err)
-	err = wait.PollUntilContextTimeout(t.Context(), 200*time.Millisecond, 5*time.Second, true,
-		func(ctx context.Context) (done bool, err error) {
-			csr, err = clientset.CertificatesV1().CertificateSigningRequests().Get(t.Context(), csr.Name, metav1.GetOptions{})
-			require.NoError(t, err)
-			if !isCertificateRequestApproved(csr) {
-				return false, nil
-			}
-			if len(csr.Status.Certificate) == 0 {
-				return false, nil
-			}
-			return true, nil
-		})
-	require.NoError(t, err)
-	issued := csr.Status.Certificate
-	parsed, err := certutil.ParseCertsPEM(issued)
-	assert.NoError(t, err)
-	require.Len(t, parsed, 1)
-	roots := x509.NewCertPool()
-	roots.AddCert(signingController.certificateAuthority.Load().(*certificateAuthority).Certificate)
-	verifyOptions := x509.VerifyOptions{
-		Roots: roots,
-		KeyUsages: []x509.ExtKeyUsage{
-			x509.ExtKeyUsageIPSECTunnel,
-		},
-	}
-	_, err = parsed[0].Verify(verifyOptions)
-	assert.NoError(t, err)
+		// Check the self-signed CA generated by the controller, and the signature of the issued
+		// certificate. The key of the issued certificate is the one of the CSR, generated by the test.
+		pkitesting.AssertRSAKeySize(t, ca.PrivateKey, "unexpected CA key size")
+		pkitesting.AssertCertificateProfile(t, ca.Certificate)
+		assert.True(t, ca.Certificate.IsCA, "the CA certificate should be a CA")
+		assert.NoError(t, ca.Certificate.CheckSignatureFrom(ca.Certificate), "the CA certificate should be self-signed")
+		assert.Equal(t, x509.SHA384WithRSA, parsed[0].SignatureAlgorithm, "unexpected signature algorithm for the issued certificate")
+	})
 }

@@ -39,7 +39,6 @@ import (
 	timestamppb "google.golang.org/protobuf/types/known/timestamppb"
 	v1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/client-go/kubernetes"
 	"k8s.io/client-go/kubernetes/fake"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
@@ -1009,46 +1008,43 @@ func TestFlowAggregator_InitCollectors(t *testing.T) {
 		name                        string
 		aggregatorTransportProtocol flowaggregatorconfig.AggregatorTransportProtocol
 		flowAggregatorAddress       string
-		k8sClient                   kubernetes.Interface
 	}{
 		{
 			name:                        "TLS protocol",
 			aggregatorTransportProtocol: flowaggregatorconfig.AggregatorTransportProtocolTLS,
-			k8sClient:                   fake.NewSimpleClientset(),
 			flowAggregatorAddress:       "192.168.1.2",
 		},
 		{
 			name:                        "TCP protocol",
 			aggregatorTransportProtocol: flowaggregatorconfig.AggregatorTransportProtocolTCP,
-			k8sClient:                   fake.NewSimpleClientset(),
 		},
 		{
 			name:                        "UDP protocol",
 			aggregatorTransportProtocol: flowaggregatorconfig.AggregatorTransportProtocolUDP,
-			k8sClient:                   fake.NewSimpleClientset(),
 		},
 		{
 			name:                        "no IPFIX collector",
 			aggregatorTransportProtocol: flowaggregatorconfig.AggregatorTransportProtocolNone,
-			k8sClient:                   fake.NewSimpleClientset(),
 		},
 	}
+
+	// Generating the certificates is slow, and initCollectors only reads them from the
+	// certificate provider, so all the test cases share the same provider.
+	certificateProvider := certificate.NewProvider(fake.NewSimpleClientset(), "")
+	stopCh := make(chan struct{})
+	go func() {
+		certificateProvider.Run(stopCh)
+	}()
+	require.True(t, cache.WaitForCacheSync(stopCh, certificateProvider.HasSynced))
+	close(stopCh)
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			fa := &flowAggregator{
 				aggregatorTransportProtocol: tt.aggregatorTransportProtocol,
 				flowAggregatorAddress:       tt.flowAggregatorAddress,
-				k8sClient:                   tt.k8sClient,
-				certificateProvider:         certificate.NewProvider(tt.k8sClient, ""),
+				certificateProvider:         certificateProvider,
 			}
-			stopCh := make(chan struct{})
-			go func() {
-				fa.certificateProvider.Run(stopCh)
-			}()
-
-			require.True(t, cache.WaitForCacheSync(stopCh, fa.certificateProvider.HasSynced))
-			close(stopCh)
 
 			require.NoError(t, fa.initCollectors())
 			assert.NotNil(t, fa.grpcCollector)
