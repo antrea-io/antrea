@@ -255,6 +255,12 @@ message Flow {
 
   IPFIX ipfix = 2;
 
+  // The start time of the connection. In records exported by the Flow Aggregator in Aggregate
+  // mode, it is the same in every record of a connection, for its whole lifetime. For a flow
+  // correlated from the records of two Nodes, it is the value reported by the source Node (the
+  // ingress Node for an inter-Node flow from an external client). The exception is a denied flow
+  // exported without correlation, whose start time can be the time at which a Node first
+  // observed a denied packet, and can change between records.
   google.protobuf.Timestamp start_ts = 3;
   google.protobuf.Timestamp end_ts = 4;
 

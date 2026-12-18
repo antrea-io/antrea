@@ -455,6 +455,18 @@ func (a *aggregationProcess) addOrUpdateRecordInMap(flowKey *FlowKey, record *fl
 // copied only when set on the incoming record, so the two halves can be correlated regardless
 // of the order in which they are received.
 func (a *aggregationProcess) correlateRecords(incomingRecord, existingRecord *flowpb.Flow) {
+	// Each Node reports its own conntrack start time, and the two values differ by the network
+	// latency and the clock skew between the Nodes. Keep the source Node's value, whichever
+	// record arrived first, so that every aggregated record created for the connection (e.g.,
+	// again after the inactive timeout) carries the same start time, which consumers use to
+	// tell connections apart. The earlier of the two values would not do: for a flow dropped
+	// at ingress, the destination Node reports a packet-in time, which changes when its deny
+	// connection is created again. A record from the same Node keeps the existing value. This
+	// must run before the K8s fields are merged below, as they identify the Node of a record.
+	if isRecordFromSrc(incomingRecord) && !isRecordFromSrc(existingRecord) {
+		existingRecord.StartTs.Seconds = incomingRecord.StartTs.Seconds
+		existingRecord.StartTs.Nanos = incomingRecord.StartTs.Nanos
+	}
 	if sourcePodName := incomingRecord.K8S.SourcePodName; sourcePodName != "" {
 		existingRecord.K8S.SourcePodName = sourcePodName
 	}
@@ -559,11 +571,9 @@ func (a *aggregationProcess) aggregateRecords(incomingRecord, existingRecord *fl
 	var prevFlowEndSeconds, flowEndSecondsDiff int64
 	if incomingRecord.EndTs != nil && existingRecord.EndTs != nil {
 		incomingVal := incomingRecord.EndTs.Seconds
-		existingVal := existingRecord.EndTs.Seconds
-		if incomingVal >= existingVal {
-			isLatest = true
-			existingRecord.EndTs.Seconds = incomingVal
-		}
+		// Compare the end times at full precision. Records received over gRPC carry
+		// nanoseconds, and the two Nodes' records can end in the same second.
+		isLatest = !incomingRecord.EndTs.AsTime().Before(existingRecord.EndTs.AsTime())
 		// Update the flowEndSecondsFromSource/DestinationNode fields, and compute
 		// the time difference between the incoming record and the last record.
 		var firstFromNode bool
@@ -585,8 +595,13 @@ func (a *aggregationProcess) aggregateRecords(incomingRecord, existingRecord *fl
 	if existingRecord.EndReason != flowpb.FlowEndReason_FLOW_END_REASON_END_OF_FLOW {
 		existingRecord.EndReason = incomingRecord.EndReason
 	}
-	// Update tcpState when flow end timestamp is the latest.
+	// Update the end time and tcpState when flow end timestamp is the latest. The whole end time
+	// is copied, so that it does not combine the seconds of one record with the nanoseconds of
+	// another. It is only updated here, after duplicate records have been skipped, so that it
+	// stays consistent with the other fields.
 	if isLatest {
+		existingRecord.EndTs.Seconds = incomingRecord.EndTs.Seconds
+		existingRecord.EndTs.Nanos = incomingRecord.EndTs.Nanos
 		// This code will need to change if more fields are added to Transport.Protocol.
 		existingRecord.Transport.Protocol = incomingRecord.Transport.Protocol
 	}
