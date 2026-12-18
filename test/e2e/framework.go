@@ -3107,8 +3107,19 @@ func (data *TestData) gracefulExitFlowAggregators(covDir string) error {
 func (data *TestData) collectCovFiles(podName string, containerName string, nsName string, covDir string) error {
 	// copy antctl coverage files from Pod to the coverage directory
 	cmds := []string{"bash", "-c", "find /tmp/coverage  -mindepth 1"}
-	stdout, stderr, err := data.RunCommandFromPod(nsName, podName, containerName, cmds)
-	if err != nil {
+	var stdout, stderr string
+	var err error
+	// When the process was just sent SIGINT, the Node's network may be briefly unavailable
+	// (e.g., the Antrea Agent restores the uplink configuration when connectUplinkToBridge is
+	// enabled), causing the kube-apiserver to fail to reach the kubelet. Retry in that case.
+	if pollErr := wait.PollUntilContextTimeout(context.TODO(), 1*time.Second, 30*time.Second, true, func(ctx context.Context) (bool, error) {
+		stdout, stderr, err = data.RunCommandFromPod(nsName, podName, containerName, cmds)
+		if err != nil {
+			log.Infof("Failed to list coverage files in Pod '%s', retrying: %v", podName, err)
+			return false, nil
+		}
+		return true, nil
+	}); pollErr != nil {
 		return fmt.Errorf("error when running this find command '%s' on Pod '%s', stderr: <%v>, err: <%v>", cmds, podName, stderr, err)
 	}
 	covDir = filepath.Join(covDir, podName+"-coverage")
