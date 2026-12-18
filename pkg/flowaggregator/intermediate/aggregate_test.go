@@ -572,12 +572,16 @@ func TestPendingFlowCompletedByEgressDeny(t *testing.T) {
 			require.NoError(t, err)
 			src := createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false,
 				flowpb.NetworkPolicyRuleAction_NETWORK_POLICY_RULE_ACTION_NO_ACTION)
+			srcStart := time.Unix(100, 200000000).UTC()
+			src.StartTs = timestamppb.New(srcStart)
 			key, isIPv4 := getFlowKeyFromRecord(src)
 			ap.addOrUpdateRecordInMap(key, src, isIPv4)
 			deny := createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, true, action)
+			deny.StartTs = timestamppb.New(time.Unix(99, 100000000))
 			ap.addOrUpdateRecordInMap(key, deny, isIPv4)
 			agg := ap.flowKeyRecordMap[*key]
 			assert.True(t, agg.ReadyToSend, "a same-Node deny record must also complete the pending flow")
+			assert.Equal(t, srcStart, agg.Record.StartTs.AsTime(), "a record from the same Node must not change the start time")
 			assert.Equal(t, action, agg.Record.K8S.EgressNetworkPolicyRuleAction)
 			assert.Equal(t, clock.Now(), agg.PriorityQueueItem.activeExpireTime)
 			assert.False(t, agg.areCorrelatedFieldsFilled, "the destination metadata still needs enrichment")
@@ -1412,6 +1416,194 @@ func TestAddOrUpdateRecordInMap_FromExternalMerge(t *testing.T) {
 		assert.Equal(t, 1, len(ap.flowKeyRecordMap))
 		record := ap.flowKeyRecordMap[*flowKey]
 		assert.True(t, record.ReadyToSend, "Single-node FROM_EXTERNAL should be ReadyToSend immediately")
+	})
+}
+
+// TestCorrelatedFlowStartTime verifies that a flow correlated from the records of two Nodes is
+// exported with the start time of the source Node, whichever record is received first. The
+// aggregated record is deleted after the inactive timeout while the connection is idle, and created
+// again when the connection carries traffic again, possibly with the records received in the other
+// order: the start time must be the same in the records exported before and after.
+func TestCorrelatedFlowStartTime(t *testing.T) {
+	// The clock of the destination Node is behind, so that its start time is the earlier one.
+	srcStart := time.Unix(1700000000, 200000000).UTC()
+	dstStart := time.Unix(1699999999, 100000000).UTC()
+	noAction := flowpb.NetworkPolicyRuleAction_NETWORK_POLICY_RULE_ACTION_NO_ACTION
+	for _, tc := range []struct {
+		name       string
+		newRecords func() (src, dst *flowpb.Flow)
+	}{
+		{
+			name: "inter-Node",
+			newRecords: func() (*flowpb.Flow, *flowpb.Flow) {
+				return createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction),
+					createFlowRecordForDst(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction)
+			},
+		},
+		{
+			name: "inter-Node dropped at ingress",
+			newRecords: func() (*flowpb.Flow, *flowpb.Flow) {
+				return createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction),
+					createFlowRecordForDst(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false,
+						flowpb.NetworkPolicyRuleAction_NETWORK_POLICY_RULE_ACTION_DROP)
+			},
+		},
+		{
+			name: "inter-Node from external",
+			newRecords: func() (*flowpb.Flow, *flowpb.Flow) {
+				src, _ := generateSourceNodeFlowAndFlowKey()
+				dst, _ := generateDestinationNodeFlowAndFlowKey()
+				return src, dst
+			},
+		},
+		{
+			name: "host network to remote Pod",
+			newRecords: func() (*flowpb.Flow, *flowpb.Flow) {
+				src, _ := generateHostNetworkSourceNodeFlowAndFlowKey()
+				dst, _ := generateDestinationNodeFlowAndFlowKey()
+				return src, dst
+			},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, sourceFirst := range []bool{true, false} {
+				name := "destination first"
+				if sourceFirst {
+					name = "source first"
+				}
+				t.Run(name, func(t *testing.T) {
+					clock := clocktesting.NewFakeClock(time.Now())
+					ap, err := initAggregationProcessWithClock(AggregationInput{
+						RecordChan:            make(chan *flowpb.Flow),
+						WorkerNum:             1,
+						ActiveExpiryTimeout:   testActiveExpiry,
+						InactiveExpiryTimeout: testInactiveExpiry,
+					}, clock)
+					require.NoError(t, err)
+					var exported []time.Time
+					callback := func(_ FlowKey, record *AggregationFlowRecord) error {
+						exported = append(exported, record.Record.StartTs.AsTime())
+						return nil
+					}
+					// The records are received in one order, then in the other order once the
+					// aggregated record has been deleted after the inactive timeout.
+					for _, srcFirst := range []bool{sourceFirst, !sourceFirst} {
+						src, dst := tc.newRecords()
+						src.StartTs = timestamppb.New(srcStart)
+						src.EndTs = timestamppb.New(srcStart.Add(5 * time.Second))
+						dst.StartTs = timestamppb.New(dstStart)
+						dst.EndTs = timestamppb.New(dstStart.Add(5 * time.Second))
+						key, isIPv4 := getFlowKeyFromRecord(src)
+						dstKey, _ := getFlowKeyFromRecord(dst)
+						require.Equal(t, *key, *dstKey, "both records must share the same flow key")
+						first, second := src, dst
+						if !srcFirst {
+							first, second = dst, src
+						}
+						ap.addOrUpdateRecordInMap(key, first, isIPv4)
+						clock.Step(10 * time.Millisecond)
+						ap.addOrUpdateRecordInMap(key, second, isIPv4)
+						require.NoError(t, ap.ForAllExpiredFlowRecordsDo(callback))
+						clock.Step(testInactiveExpiry)
+						require.NoError(t, ap.ForAllExpiredFlowRecordsDo(callback))
+						require.Zero(t, ap.GetNumFlows(), "the aggregated record must be deleted after the inactive timeout")
+					}
+					assert.Equal(t, []time.Time{srcStart, srcStart}, exported)
+				})
+			}
+		})
+	}
+
+	t.Run("denied flow exported without correlation", func(t *testing.T) {
+		// An ingress Reject record is exported without waiting for the record of the source
+		// Node, which must not change the start time when it is received.
+		ap := newAggregationProcess()
+		src := createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction)
+		dst := createFlowRecordForDst(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false,
+			flowpb.NetworkPolicyRuleAction_NETWORK_POLICY_RULE_ACTION_REJECT)
+		src.StartTs = timestamppb.New(srcStart)
+		dst.StartTs = timestamppb.New(dstStart)
+		key, isIPv4 := getFlowKeyFromRecord(dst)
+		ap.addOrUpdateRecordInMap(key, dst, isIPv4)
+		require.True(t, ap.flowKeyRecordMap[*key].ReadyToSend)
+		ap.addOrUpdateRecordInMap(key, src, isIPv4)
+		assert.Equal(t, dstStart, ap.flowKeyRecordMap[*key].Record.StartTs.AsTime())
+	})
+}
+
+// TestAggregatedEndTime verifies that the end time of an aggregated record is the latest end time
+// received from either Node, compared and copied at full precision, and that the TCP state is
+// taken from the record with that end time.
+func TestAggregatedEndTime(t *testing.T) {
+	noAction := flowpb.NetworkPolicyRuleAction_NETWORK_POLICY_RULE_ACTION_NO_ACTION
+	for _, tc := range []struct {
+		name   string
+		srcEnd time.Time
+		dstEnd time.Time
+	}{
+		{"destination later in the same second", time.Unix(100, 300000000).UTC(), time.Unix(100, 700000000).UTC()},
+		{"destination earlier in the same second", time.Unix(100, 700000000).UTC(), time.Unix(100, 300000000).UTC()},
+		{"destination in a later second", time.Unix(100, 700000000).UTC(), time.Unix(101, 300000000).UTC()},
+		{"destination in an earlier second", time.Unix(101, 300000000).UTC(), time.Unix(100, 700000000).UTC()},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			for _, sourceFirst := range []bool{true, false} {
+				name := "destination first"
+				if sourceFirst {
+					name = "source first"
+				}
+				t.Run(name, func(t *testing.T) {
+					ap := newAggregationProcess()
+					src := createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction)
+					dst := createFlowRecordForDst(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction)
+					src.StartTs = timestamppb.New(time.Unix(90, 0))
+					src.EndTs = timestamppb.New(tc.srcEnd)
+					src.Transport.Protocol = &flowpb.Transport_TCP{TCP: &flowpb.TCP{StateName: "ESTABLISHED"}}
+					dst.StartTs = timestamppb.New(time.Unix(90, 0))
+					dst.EndTs = timestamppb.New(tc.dstEnd)
+					dst.Transport.Protocol = &flowpb.Transport_TCP{TCP: &flowpb.TCP{StateName: "TIME_WAIT"}}
+					key, isIPv4 := getFlowKeyFromRecord(src)
+					first, second := src, dst
+					if !sourceFirst {
+						first, second = dst, src
+					}
+					ap.addOrUpdateRecordInMap(key, first, isIPv4)
+					ap.addOrUpdateRecordInMap(key, second, isIPv4)
+					latestEnd, latestState := tc.srcEnd, "ESTABLISHED"
+					if tc.dstEnd.After(tc.srcEnd) {
+						latestEnd, latestState = tc.dstEnd, "TIME_WAIT"
+					}
+					record := ap.flowKeyRecordMap[*key].Record
+					assert.Equal(t, latestEnd, record.EndTs.AsTime())
+					assert.Equal(t, latestState, record.Transport.GetTCP().GetStateName())
+				})
+			}
+		})
+	}
+
+	t.Run("record skipped as a duplicate", func(t *testing.T) {
+		// A Node's records are deduplicated by their end time in seconds. A skipped record must
+		// not update the end time, even if it is later within the same second, as its other
+		// fields are ignored.
+		ap := newAggregationProcess()
+		src := createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction)
+		dst := createFlowRecordForDst(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, false, noAction)
+		srcEnd := time.Unix(100, 200000000).UTC()
+		src.StartTs = timestamppb.New(time.Unix(90, 0))
+		src.EndTs = timestamppb.New(srcEnd)
+		dst.StartTs = timestamppb.New(time.Unix(90, 0))
+		dst.EndTs = timestamppb.New(time.Unix(99, 500000000))
+		key, isIPv4 := getFlowKeyFromRecord(src)
+		ap.addOrUpdateRecordInMap(key, src, isIPv4)
+		ap.addOrUpdateRecordInMap(key, dst, isIPv4)
+		duplicate := createFlowRecordForSrc(false, flowpb.FlowType_FLOW_TYPE_INTER_NODE, true, noAction)
+		duplicate.StartTs = timestamppb.New(time.Unix(90, 0))
+		duplicate.EndTs = timestamppb.New(time.Unix(100, 700000000))
+		ap.addOrUpdateRecordInMap(key, duplicate, isIPv4)
+		record := ap.flowKeyRecordMap[*key].Record
+		assert.Equal(t, srcEnd, record.EndTs.AsTime())
+		assert.Equal(t, "ESTABLISHED", record.Transport.GetTCP().GetStateName())
+		assert.Equal(t, flowpb.FlowEndReason_FLOW_END_REASON_ACTIVE_TIMEOUT, record.EndReason)
 	})
 }
 

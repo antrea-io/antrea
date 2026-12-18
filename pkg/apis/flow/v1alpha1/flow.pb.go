@@ -1373,9 +1373,15 @@ func (x *Aggregation) GetReverseThroughput() uint64 {
 }
 
 type Flow struct {
-	state        protoimpl.MessageState `protogen:"open.v1"`
-	Id           string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
-	Ipfix        *IPFIX                 `protobuf:"bytes,2,opt,name=ipfix,proto3" json:"ipfix,omitempty"`
+	state protoimpl.MessageState `protogen:"open.v1"`
+	Id    string                 `protobuf:"bytes,1,opt,name=id,proto3" json:"id,omitempty"`
+	Ipfix *IPFIX                 `protobuf:"bytes,2,opt,name=ipfix,proto3" json:"ipfix,omitempty"`
+	// The start time of the connection. In records exported by the Flow Aggregator in Aggregate
+	// mode, it is the same in every record of a connection, for its whole lifetime. For a flow
+	// correlated from the records of two Nodes, it is the value reported by the source Node (the
+	// ingress Node for an inter-Node flow from an external client). The exception is a denied flow
+	// exported without correlation, whose start time can be the time at which a Node first
+	// observed a denied packet, and can change between records.
 	StartTs      *timestamppb.Timestamp `protobuf:"bytes,3,opt,name=start_ts,json=startTs,proto3" json:"start_ts,omitempty"`
 	EndTs        *timestamppb.Timestamp `protobuf:"bytes,4,opt,name=end_ts,json=endTs,proto3" json:"end_ts,omitempty"`
 	EndReason    FlowEndReason          `protobuf:"varint,5,opt,name=end_reason,json=endReason,proto3,enum=antrea_io.antrea.pkg.apis.flow.v1alpha1.FlowEndReason" json:"end_reason,omitempty"`
