@@ -207,6 +207,31 @@ func TestIPv6OffsetsDoNotWrap(t *testing.T) {
 	}
 }
 
+func TestIPv6RangeSize(t *testing.T) {
+	for _, tt := range []struct {
+		name  string
+		start string
+		end   string
+		total int
+	}{
+		// 2^63 addresses: Int64 conversion of the offset overflows to a negative size.
+		{"2^63 addresses", "2001:db8::", "2001:db8::7fff:ffff:ffff:ffff", 65536},
+		// The rest of a /64: the same conversion overflows and the range is rejected.
+		{"rest of a /64", "2001:db8::1", "2001:db8::ffff:ffff:ffff:ffff", 65536},
+		{"small range", "2001:db8::", "2001:db8::5", 6},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			allocator, err := NewIPRangeAllocator(net.ParseIP(tt.start), net.ParseIP(tt.end))
+			require.NoError(t, err)
+			assert.Equal(t, tt.total, allocator.Total())
+			assert.Equal(t, tt.total, allocator.Free())
+			ip, err := allocator.AllocateNext()
+			require.NoError(t, err)
+			assert.Equal(t, tt.start, ip.String())
+		})
+	}
+}
+
 func TestIPv6AddressInIPv4Range(t *testing.T) {
 	allocator := newCIDRAllocator("10.0.0.0/24", nil)
 	// Truncating this address's offset to 64 bits would alias 10.0.0.5.
