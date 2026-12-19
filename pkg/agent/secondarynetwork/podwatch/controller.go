@@ -53,6 +53,7 @@ import (
 	"antrea.io/antrea/v2/pkg/agent/types"
 	agentutil "antrea.io/antrea/v2/pkg/agent/util"
 	crdv1b1 "antrea.io/antrea/v2/pkg/apis/crd/v1beta1"
+	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions/crd/v1beta1"
 	crdlisters "antrea.io/antrea/v2/pkg/client/listers/crd/v1beta1"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 	"antrea.io/antrea/v2/pkg/util/channel"
@@ -117,6 +118,7 @@ type PodController struct {
 	queue               workqueue.TypedRateLimitingInterface[string]
 	podInformer         cache.SharedIndexInformer
 	podLister           corelisters.PodLister
+	ipPoolInformer      crdinformers.IPPoolInformer
 	ipPoolLister        crdlisters.IPPoolLister
 	podUpdateSubscriber channel.Subscriber
 	// bridgeMutex protects the OVS bridge lifecycle state, ovsBridgeClient, and
@@ -162,7 +164,7 @@ func NewPodController(
 	podUpdateSubscriber channel.Subscriber,
 	primaryInterfaceStore interfacestore.InterfaceStore,
 	nodeConfig *config.NodeConfig,
-	ipPoolLister crdlisters.IPPoolLister,
+	ipPoolInformer crdinformers.IPPoolInformer,
 ) (*PodController, error) {
 	ifaceStore := interfacestore.NewInterfaceStore()
 	interfaceConfigurator, err := cniserver.NewSecondaryInterfaceConfigurator(ifaceStore)
@@ -182,7 +184,8 @@ func NewPodController(
 		),
 		podInformer:           podInformer,
 		podLister:             podLister,
-		ipPoolLister:          ipPoolLister,
+		ipPoolInformer:        ipPoolInformer,
+		ipPoolLister:          ipPoolInformer.Lister(),
 		podUpdateSubscriber:   podUpdateSubscriber,
 		interfaceStore:        ifaceStore,
 		primaryInterfaceStore: primaryInterfaceStore,
@@ -254,9 +257,12 @@ func (pc *PodController) processCNIUpdate(e interface{}) {
 	if event.IsAdd {
 		pc.cniCache.Store(podKey, &podCNIInfo{containerID: event.ContainerID, netNS: event.NetNS})
 	} else {
-		pc.cniCache.Delete(podKey)
+		// A delayed DEL for an old sandbox can arrive after its replacement's ADD.
+		if current, loaded := pc.cniCache.Load(podKey); loaded && current.(*podCNIInfo).containerID == event.ContainerID {
+			pc.cniCache.CompareAndDelete(podKey, current)
+		}
 	}
-	pc.queue.Add(podKeyGet(event.PodName, event.PodNamespace))
+	pc.queue.Add(podKey)
 }
 
 // handleAddUpdatePod handles Pod Add, Update events and updates annotation if required.
@@ -313,7 +319,13 @@ func (pc *PodController) handleAddUpdatePod(pod *corev1.Pod, podCNIInfo *podCNII
 
 	var netStatus []netdefv1.NetworkStatus
 	if len(networkList) > 0 {
-		var err error
+		proceed, err := pc.cleanUpStaleIPAddressesForPod(pod, podCNIInfo.containerID)
+		if err != nil {
+			return err
+		}
+		if !proceed {
+			return nil
+		}
 		netStatus, err = pc.configurePodSecondaryNetwork(pod, networkList, podCNIInfo)
 		if err != nil {
 			return err
@@ -826,7 +838,7 @@ func (pc *PodController) Run(stopCh <-chan struct{}) {
 		pc.queue.ShutDown()
 	}()
 	klog.InfoS("Starting ", "controller", controllerName)
-	if !cache.WaitForNamedCacheSync(controllerName, stopCh, pc.podInformer.HasSynced) {
+	if !cache.WaitForNamedCacheSync(controllerName, stopCh, pc.podInformer.HasSynced, pc.ipPoolInformer.Informer().HasSynced) {
 		return
 	}
 	pc.eventBroadcaster.StartStructuredLogging(0)
@@ -839,20 +851,27 @@ func (pc *PodController) Run(stopCh <-chan struct{}) {
 		return
 	}
 
+	pc.reconcileSecondaryInterfaces()
+
+	// Clean up stale secondary IP allocations synchronously before starting workers, so
+	// that after a Node reboot (when OVSDB is lost and the interface store is empty)
+	// stale IPs from previous container IDs are released before workers allocate new IPs.
+	pc.cleanUpStaleIPAddressesInternal(false)
+
 	go func() {
-		if pc.cleanupInitialDelay > 0 {
-			timer := time.NewTimer(pc.cleanupInitialDelay)
-			defer timer.Stop()
-			select {
-			case <-stopCh:
-				return
-			case <-timer.C:
-			}
+		delay := pc.cleanupInitialDelay
+		if delay <= 0 {
+			delay = cleanupInterval
+		}
+		timer := time.NewTimer(delay)
+		defer timer.Stop()
+		select {
+		case <-stopCh:
+			return
+		case <-timer.C:
 		}
 		wait.NonSlidingUntil(pc.cleanUpStaleIPAddresses, cleanupInterval, stopCh)
 	}()
-
-	pc.reconcileSecondaryInterfaces()
 
 	for i := 0; i < numWorkers; i++ {
 		go wait.Until(pc.Worker, time.Second, stopCh)
@@ -887,12 +906,21 @@ func checkForPodSecondaryNetworkAttachment(pod *corev1.Pod) (string, bool) {
 // passes. Releases also synchronize with configuration, as a retry can reuse
 // an allocation which was already a candidate in the previous pass.
 func (pc *PodController) cleanUpStaleIPAddresses() {
+	pc.cleanUpStaleIPAddressesInternal(true)
+}
+
+func (pc *PodController) cleanUpStaleIPAddressesInternal(confirmStale bool) {
 	pools, err := pc.ipPoolLister.List(labels.Everything())
 	if err != nil {
 		klog.ErrorS(err, "Failed to list IPPools for stale IPAM allocation cleanup")
 		return
 	}
 	staleAllocations := make(map[staleAllocationKey]struct{})
+	type podVerification struct {
+		pod *corev1.Pod
+		err error
+	}
+	checkedPods := make(map[string]podVerification)
 	for _, ipPool := range pools {
 		for _, address := range ipPool.Status.IPAddresses {
 			stalePodOwner := address.Owner.Pod
@@ -907,6 +935,14 @@ func (pc *PodController) cleanUpStaleIPAddresses() {
 			interfaceKey := agentutil.GenerateContainerInterfaceKey(stalePodOwner.ContainerID, stalePodOwner.IFName)
 			if _, found := pc.interfaceStore.GetInterface(interfaceKey); found {
 				continue
+			}
+			if !confirmStale {
+				// At startup, skip active local sandboxes: their live VLAN or SR-IOV
+				// interfaces may not be in interfaceStore yet (e.g., while OVS bridge
+				// initialization retries or when NetworkStatus was not persisted).
+				if _, active := pc.primaryInterfaceStore.GetContainerInterface(stalePodOwner.ContainerID); active {
+					continue
+				}
 			}
 			// The IPPool cache is cluster-wide, but the Pod informer and interface
 			// store are local to this Node. Leave remote and deleted Pod allocations
@@ -929,20 +965,116 @@ func (pc *PodController) cleanUpStaleIPAddresses() {
 				containerID: stalePodOwner.ContainerID,
 				ifName:      stalePodOwner.IFName,
 			}
-			staleAllocations[key] = struct{}{}
-			if _, stale := pc.staleIPAllocations[key]; !stale {
-				// First time this allocation looks stale. It may belong to an
-				// interface which is still being configured; wait for the next
-				// pass to confirm.
+			if confirmStale {
+				staleAllocations[key] = struct{}{}
+				if _, stale := pc.staleIPAllocations[key]; !stale {
+					// First time this allocation looks stale. It may belong to an
+					// interface which is still being configured; wait for the next
+					// pass to confirm.
+					continue
+				}
+			}
+			// The IPPool watch may have seen a replacement Pod's IP on another Node
+			// before the local Pod watch sees deletion of the original Pod. Confirm
+			// with the API server once per Pod per pass before releasing.
+			podKey := podKeyGet(pod.Name, pod.Namespace)
+			verified, checked := checkedPods[podKey]
+			if !checked {
+				currentPod, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Get(context.TODO(), pod.Name, metav1.GetOptions{})
+				if err != nil {
+					if apierrors.IsNotFound(err) {
+						err = nil
+					} else {
+						klog.ErrorS(err, "Failed to verify local Pod before releasing stale IPAM allocation",
+							"Pod", klog.KObj(pod))
+					}
+					currentPod = nil
+				}
+				verified = podVerification{pod: currentPod, err: err}
+				checkedPods[podKey] = verified
+			}
+			if verified.err != nil {
+				if !confirmStale {
+					// Retain unverified startup candidates so the next periodic pass can
+					// retry without waiting for an extra confirmation pass.
+					staleAllocations[key] = struct{}{}
+				}
+				continue
+			}
+			if verified.pod == nil || verified.pod.Spec.NodeName != pc.nodeConfig.Name ||
+				(confirmStale && verified.pod.UID != pod.UID) {
 				continue
 			}
 			if err := pc.releaseStaleIPAllocation(stalePodOwner); err != nil {
+				if !confirmStale {
+					// Keep the failed startup candidate so the next periodic pass can
+					// retry it without waiting for another confirmation pass.
+					staleAllocations[key] = struct{}{}
+				}
 				klog.ErrorS(err, "Error when releasing IPAM allocation",
 					"Pod", klog.KRef(stalePodOwner.Namespace, stalePodOwner.Name), "interface", stalePodOwner.IFName)
 			}
 		}
 	}
 	pc.staleIPAllocations = staleAllocations
+}
+
+// cleanUpStaleIPAddressesForPod releases stale secondary IPAM allocations in IPPools
+// belonging to previous sandboxes of pod (containerID != activeContainerID) before
+// configuring new interfaces. When stale candidates exist, it verifies the live Pod
+// UID and Node with the API server so a stale local Pod watch cannot release a live
+// replacement Pod's allocation on another Node. Returns false when pod is confirmed
+// deleted or replaced and should not be configured.
+func (pc *PodController) cleanUpStaleIPAddressesForPod(pod *corev1.Pod, activeContainerID string) (bool, error) {
+	pools, err := ipam.GetIPPoolsForPod(pc.ipPoolInformer, pod.Namespace, pod.Name)
+	if err != nil {
+		return false, fmt.Errorf("failed to list IPPools for Pod %s/%s: %w", pod.Namespace, pod.Name, err)
+	}
+	var staleOwners []*crdv1b1.PodOwner
+	for _, ipPool := range pools {
+		for _, address := range ipPool.Status.IPAddresses {
+			podOwner := address.Owner.Pod
+			if podOwner == nil || podOwner.IFName == "" {
+				continue
+			}
+			if podOwner.Namespace != pod.Namespace || podOwner.Name != pod.Name || podOwner.ContainerID == activeContainerID {
+				continue
+			}
+			interfaceKey := agentutil.GenerateContainerInterfaceKey(podOwner.ContainerID, podOwner.IFName)
+			if _, found := pc.interfaceStore.GetInterface(interfaceKey); found {
+				continue
+			}
+			if _, active := pc.primaryInterfaceStore.GetContainerInterface(podOwner.ContainerID); active {
+				continue
+			}
+			staleOwners = append(staleOwners, podOwner)
+		}
+	}
+	if len(staleOwners) == 0 {
+		return true, nil
+	}
+	currentPod, err := pc.kubeClient.CoreV1().Pods(pod.Namespace).Get(context.TODO(), pod.Name, metav1.GetOptions{})
+	if err != nil {
+		if apierrors.IsNotFound(err) {
+			return false, nil
+		}
+		return false, fmt.Errorf("failed to verify Pod %s/%s before releasing stale IPAM allocations: %w", pod.Namespace, pod.Name, err)
+	}
+	if currentPod.UID != pod.UID || currentPod.Spec.NodeName != pc.nodeConfig.Name {
+		return false, nil
+	}
+	var releaseErr error
+	for _, podOwner := range staleOwners {
+		klog.V(2).InfoS("Releasing stale IPAM allocation for Pod before configuring new interfaces",
+			"Pod", klog.KObj(pod), "staleContainerID", podOwner.ContainerID,
+			"activeContainerID", activeContainerID, "interface", podOwner.IFName)
+		if err := pc.ipamAllocator.SecondaryNetworkRelease(podOwner); err != nil {
+			klog.ErrorS(err, "Error when releasing stale IPAM allocation for Pod",
+				"Pod", klog.KObj(pod), "containerID", podOwner.ContainerID, "interface", podOwner.IFName)
+			releaseErr = err
+		}
+	}
+	return releaseErr == nil, releaseErr
 }
 
 // releaseStaleIPAllocation rechecks interface state while excluding configuration.
