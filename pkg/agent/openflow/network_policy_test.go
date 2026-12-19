@@ -688,7 +688,14 @@ func TestBatchInstallPolicyRuleFlows(t *testing.T) {
 					newFlowModIgnoreTxIDMatcher(tt.expectedFlows),
 				),
 			)
-			mockOperations.EXPECT().AddAll(eq).Return(nil).Times(1)
+			mockOperations.EXPECT().AddAll(eq).DoAndReturn(func([]*openflow15.FlowMod) error {
+				// Traceflow can read globalConjMatchFlowCache during the batch, holding only conjMatchFlowLock.
+				if c.featureNetworkPolicy.conjMatchFlowLock.TryLock() {
+					c.featureNetworkPolicy.conjMatchFlowLock.Unlock()
+					t.Error("conjMatchFlowLock must be held while the rules are batch-installed")
+				}
+				return nil
+			}).Times(1)
 			err := c.BatchInstallPolicyRuleFlows(tt.rules)
 			require.Nil(t, err)
 		})
