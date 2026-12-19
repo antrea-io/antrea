@@ -1,0 +1,5 @@
+# SHA256 checksum of the Open vSwitch source archive (openvswitch-<version>.tar.gz)
+# for the version in ovs-version. The Linux OVS image builds verify the downloaded
+# archive against it before extracting it.
+# Update this file together with ovs-version.
+b8936c2e95a024d37123536ca843648bc2f1d2520921f991dd3d06248859b70f  openvswitch-3.7.1.tar.gz

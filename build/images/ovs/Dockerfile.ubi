@@ -16,6 +16,8 @@ FROM quay.io/centos/centos:stream9 AS ovs-rpms
 # Some patches may not apply cleanly if a non-default version is provided.
 # See build/images/deps/ovs-version for the default version.
 ARG OVS_VERSION
+# SHA256 of the OVS source archive. See build/images/deps/ovs-checksum.
+ARG OVS_SHA256
 
 # Install RPM tools and generic build dependencies.
 RUN yum clean all -y && yum -y install wget yum-utils python3 rpm-build && \
@@ -25,7 +27,9 @@ COPY charon-logging.conf /tmp
 COPY CentOS.repo /tmp
 
 # Download OVS source code
-RUN wget -q -O - https://www.openvswitch.org/releases/openvswitch-$OVS_VERSION.tar.gz | tar xz -C /tmp
+RUN wget -q -O /tmp/openvswitch.tar.gz https://www.openvswitch.org/releases/openvswitch-$OVS_VERSION.tar.gz && \
+    echo "${OVS_SHA256}  /tmp/openvswitch.tar.gz" | sha256sum -c - && \
+    tar xzf /tmp/openvswitch.tar.gz -C /tmp && rm /tmp/openvswitch.tar.gz
 RUN cd /tmp/openvswitch* && \
     sed -e "s/@VERSION@/$OVS_VERSION/" rhel/openvswitch-fedora.spec.in > /tmp/ovs.spec && \
     yum-builddep -y /tmp/ovs.spec && ./boot.sh && \
