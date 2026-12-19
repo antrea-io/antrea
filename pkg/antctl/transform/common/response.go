@@ -21,8 +21,10 @@ import (
 )
 
 type GroupMember struct {
-	Pod  *cpv1beta.PodReference  `json:"pod,omitempty"`
-	Node *cpv1beta.NodeReference `json:"node,omitempty"`
+	Pod            *cpv1beta.PodReference            `json:"pod,omitempty"`
+	Node           *cpv1beta.NodeReference           `json:"node,omitempty"`
+	ExternalEntity *cpv1beta.ExternalEntityReference `json:"externalEntity,omitempty"`
+	Service        *cpv1beta.ServiceReference        `json:"service,omitempty"`
 	// IP maintains the IPAddresses associated with the Pod.
 	IP string `json:"ip,omitempty"`
 	// Ports maintain the named port mapping of this Pod.
@@ -37,7 +39,14 @@ func GroupMemberTransform(member cpv1beta.GroupMember) GroupMember {
 		}
 		ipStr += net.IP(ip).String()
 	}
-	return GroupMember{Pod: member.Pod, IP: ipStr, Ports: member.Ports, Node: member.Node}
+	return GroupMember{
+		Pod:            member.Pod,
+		Node:           member.Node,
+		ExternalEntity: member.ExternalEntity,
+		Service:        member.Service,
+		IP:             ipStr,
+		Ports:          member.Ports,
+	}
 }
 
 type TableOutput interface {
