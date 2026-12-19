@@ -23,6 +23,7 @@ import (
 	"slices"
 	"time"
 
+	"github.com/mdlayher/netlink"
 	"github.com/ti-mo/conntrack"
 	"golang.org/x/sys/cpu"
 	"k8s.io/klog/v2"
@@ -74,9 +75,8 @@ func (ct *connTrackSystem) DumpFlows(zoneFilter uint16) ([]*connection.Connectio
 	}
 	defer ct.connTrack.Close()
 
-	// ZoneID filter is not supported currently in tl-mo/conntrack library.
-	// Link to issue: https://github.com/ti-mo/conntrack/issues/23
-	// Dump all flows in the conntrack table for now.
+	// The kernel only honors the zone filter of a dump request since Linux 6.8. Older
+	// kernels return the whole conntrack table, so filterAntreaConns also checks the zone.
 	conns, err := ct.connTrack.DumpFlowsInCtZone(zoneFilter)
 	if err != nil {
 		return nil, 0, fmt.Errorf("error when dumping flows from conntrack: %w", err)
@@ -95,13 +95,24 @@ type NetFilterConnTrack interface {
 	DumpFlowsInCtZone(zoneFilter uint16) ([]*connection.Connection, error)
 }
 
+// conntrackDumpBufferSize is the size of the fixed buffer used to receive netlink datagrams
+// when dumping conntrack. Without a fixed buffer, the netlink library peeks at every datagram
+// to size a new buffer, which costs an extra recvmsg call per datagram. The kernel also sizes
+// dump datagrams after the largest buffer passed to recvmsg, capped at a little under 32KiB
+// since Linux 4.9 (see netlink_recvmsg and netlink_dump in net/netlink/af_netlink.c), so a
+// large buffer means up to about 8 times fewer datagrams than with the default size (one
+// page, at most 8KiB). As the kernel never sends larger dump datagrams, 64KiB leaves ample
+// headroom; a datagram larger than the buffer would make the dump fail with an error rather
+// than silently drop entries.
+const conntrackDumpBufferSize = 64 * 1024
+
 type netFilterConnTrack struct {
 	netlinkConn *conntrack.Conn
 }
 
 func (nfct *netFilterConnTrack) Dial() error {
 	// Get netlink client in current namespace
-	conn, err := conntrack.Dial(nil)
+	conn, err := conntrack.Dial(&netlink.Config{MessageBufferSize: conntrackDumpBufferSize})
 	if err != nil {
 		return err
 	}
