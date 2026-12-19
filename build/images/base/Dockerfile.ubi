@@ -15,6 +15,8 @@
 FROM ubuntu:24.04 AS cni-binaries
 
 ARG CNI_BINARIES_VERSION
+ARG CNI_BINARIES_SHA256_AMD64
+ARG CNI_BINARIES_SHA256_ARM64
 
 RUN apt-get update && \
     apt-get install -y --no-install-recommends wget ca-certificates
@@ -26,12 +28,15 @@ ENV CNI_PLUGINS="./host-local ./loopback ./portmap ./bandwidth"
 RUN set -eux; \
     dpkgArch="$(dpkg --print-architecture)"; \
     case "${dpkgArch##*-}" in \
-         amd64) pluginsArch='amd64' ;; \
-	 arm64) pluginsArch='arm64' ;; \
+         amd64) pluginsArch='amd64'; pluginsSha256="${CNI_BINARIES_SHA256_AMD64}" ;; \
+         arm64) pluginsArch='arm64'; pluginsSha256="${CNI_BINARIES_SHA256_ARM64}" ;; \
          *) pluginsArch=''; echo >&2; echo >&2 "unsupported architecture '$dpkgArch'"; echo >&2 ; exit 1 ;; \
     esac; \
     mkdir -p /opt/cni/bin; \
-    wget -q -O - https://github.com/containernetworking/plugins/releases/download/$CNI_BINARIES_VERSION/cni-plugins-linux-${pluginsArch}-$CNI_BINARIES_VERSION.tgz | tar xz -C /opt/cni/bin $CNI_PLUGINS
+    wget -q -O /tmp/cni-plugins.tgz https://github.com/containernetworking/plugins/releases/download/$CNI_BINARIES_VERSION/cni-plugins-linux-${pluginsArch}-$CNI_BINARIES_VERSION.tgz; \
+    echo "${pluginsSha256}  /tmp/cni-plugins.tgz" | sha256sum -c -; \
+    tar xzf /tmp/cni-plugins.tgz -C /opt/cni/bin $CNI_PLUGINS; \
+    rm /tmp/cni-plugins.tgz
 
 FROM antrea-openvswitch
 
