@@ -26,6 +26,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/containernetworking/plugins/pkg/ip"
@@ -50,7 +51,40 @@ var (
 	getVethPeerIfindex = ip.GetVethPeerIfindex
 	netlinkAttrs       = netlink.Link.Attrs
 	execCommand        = exec.Command
+
+	pendingHostInterfaceRestoresMu sync.Mutex
+	pendingHostInterfaceRestores   = map[string]pendingHostInterfaceRestore{}
 )
+
+type pendingHostInterfaceRestore struct {
+	ips    []*net.IPNet
+	routes []interface{}
+}
+
+func savePendingHostInterfaceRestore(name string, ips []*net.IPNet, routes []interface{}) {
+	pendingHostInterfaceRestoresMu.Lock()
+	defer pendingHostInterfaceRestoresMu.Unlock()
+	pendingHostInterfaceRestores[name] = pendingHostInterfaceRestore{
+		ips:    append([]*net.IPNet(nil), ips...),
+		routes: append([]interface{}(nil), routes...),
+	}
+}
+
+func loadPendingHostInterfaceRestore(name string) ([]*net.IPNet, []interface{}) {
+	pendingHostInterfaceRestoresMu.Lock()
+	defer pendingHostInterfaceRestoresMu.Unlock()
+	pending, ok := pendingHostInterfaceRestores[name]
+	if !ok {
+		return nil, nil
+	}
+	return append([]*net.IPNet(nil), pending.ips...), append([]interface{}(nil), pending.routes...)
+}
+
+func clearPendingHostInterfaceRestore(name string) {
+	pendingHostInterfaceRestoresMu.Lock()
+	defer pendingHostInterfaceRestoresMu.Unlock()
+	delete(pendingHostInterfaceRestores, name)
+}
 
 func hostInterfaceRenameAltName(ifindex int) string {
 	// Reserve this per-interface-index altname for Antrea's rename marker.
@@ -612,19 +646,18 @@ func PrepareHostInterfaceConnection(
 }
 
 // RestoreHostInterfaceConfiguration restores the configuration from the bridge back to the host
-// interface, reverting the actions taken in PrepareHostInterfaceConnection. It returns an error
-// when the interface config cannot be read before the destructive steps, or when the host and
-// uplink OVS ports cannot be deleted atomically; the caller can then retry while the OVS ports
-// and the kernel interface are still intact. Failures of the subsequent sub-steps (rename and
-// IP/route restore) are logged but do not cause a return error: they represent best-effort
-// cleanup after the point of no return, where a retry could not restore the host connection
-// because the OVS ports are already gone.
+// interface, reverting the actions taken in PrepareHostInterfaceConnection. It returns errors
+// from reading the interface configuration, deleting the OVS ports, or renaming the physical
+// interface so callers can retry. If renaming fails after the OVS ports are deleted, the saved
+// IPs and routes are retained in memory and reapplied once a retry renames the interface back.
+// IP address and route restoration after the rename is best-effort, with failures logged.
 func RestoreHostInterfaceConfiguration(brName string, interfaceName string) error {
 	bridgedName := GenerateUplinkInterfaceName(interfaceName)
 	klog.InfoS("Restoring host interface from secondary OVS bridge",
 		"bridge", brName, "interface", interfaceName, "uplink", bridgedName)
 	// restore only when interface eth0~ exists
 	if !HostInterfaceExists(bridgedName) {
+		clearPendingHostInterfaceRestore(interfaceName)
 		klog.InfoS("Skipping host interface restoration because the uplink interface does not exist",
 			"bridge", brName, "interface", interfaceName, "uplink", bridgedName)
 		return nil
@@ -632,7 +665,8 @@ func RestoreHostInterfaceConfiguration(brName string, interfaceName string) erro
 
 	// Read the interface config before any destructive operation: if it cannot be
 	// read, return the error so the caller can retry while the OVS ports and the
-	// kernel interface are still intact.
+	// kernel interface are still intact. If a previous attempt already deleted the
+	// internal port before failing the rename, reuse the retained config.
 	var err error
 	var interfaceIPs []*net.IPNet
 	var interfaceRoutes []interface{}
@@ -641,6 +675,9 @@ func RestoreHostInterfaceConfiguration(brName string, interfaceName string) erro
 		if err != nil {
 			return fmt.Errorf("failed to get config of interface %s before restoring it: %w", interfaceName, err)
 		}
+		savePendingHostInterfaceRestore(interfaceName, interfaceIPs, interfaceRoutes)
+	} else {
+		interfaceIPs, interfaceRoutes = loadPendingHostInterfaceRestore(interfaceName)
 	}
 	// Delete the internal and uplink ports in one transaction. Running two ovs-vsctl commands
 	// can leave only the internal port deleted if the Agent is terminated between commands;
@@ -653,17 +690,16 @@ func RestoreHostInterfaceConfiguration(brName string, interfaceName string) erro
 		"bridge", brName, "interface", interfaceName, "uplink", bridgedName)
 	// rename host interface(eth0~ -> eth0)
 	if err = RenameInterface(bridgedName, interfaceName); err != nil {
-		klog.ErrorS(err, "Failed to restore physical interface name",
-			"bridge", brName, "oldName", bridgedName, "newName", interfaceName)
-		return nil
+		return fmt.Errorf("failed to restore physical interface name for bridge %s: %w", brName, err)
 	}
+	clearPendingHostInterfaceRestore(interfaceName)
 	if err = ClearHostInterfaceRenameMarker(interfaceName); err != nil {
 		klog.ErrorS(err, "Failed to clear host interface rename marker", "interface", interfaceName)
 	}
 	klog.InfoS("Restored physical interface name",
 		"bridge", brName, "oldName", bridgedName, "newName", interfaceName)
 	var link netlink.Link
-	if link, err = netlink.LinkByName(interfaceName); err != nil {
+	if link, err = netlinkUtil.LinkByName(interfaceName); err != nil {
 		klog.ErrorS(err, "Failed to get link", "interface", interfaceName)
 		return nil
 	}

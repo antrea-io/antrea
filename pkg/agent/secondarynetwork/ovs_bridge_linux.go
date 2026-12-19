@@ -131,11 +131,15 @@ func createOVSBridge(
 }
 
 // deleteBridge tears down any host-connection interfaces found on the
-// bridge and deletes it. PodController keeps the bridge in draining mode until
-// this function succeeds, preventing new container Ports from being added before
-// bridge deletion.
-func deleteBridge(client ovsconfig.OVSBridgeClient) error {
+// bridge (including any pending restorations whose OVS ports were already
+// deleted on an earlier failed attempt) and deletes it. PodController keeps
+// the bridge in draining mode until this function succeeds, preventing new
+// container Ports from being added before bridge deletion.
+func (c *Controller) deleteBridge(client ovsconfig.OVSBridgeClient) error {
 	brName := client.GetBridgeName()
+	if err := c.retryPendingHostRestores(brName); err != nil {
+		return err
+	}
 	// Query OVSDB to find and restore host-connection interfaces before
 	// deleting the bridge. These host/uplink ports are not Pod secondary
 	// interfaces and are not loaded into PodController's interfaceStore, which
@@ -152,7 +156,7 @@ func deleteBridge(client ovsconfig.OVSBridgeClient) error {
 		if p.IFType == "internal" && p.ExternalIDs[interfacestore.AntreaInterfaceTypeKey] == interfacestore.AntreaHost {
 			klog.InfoS("Restoring host interface before bridge deletion",
 				"interface", p.IFName, "bridge", brName)
-			if err := restoreHostInterfaceConfigFn(brName, p.IFName); err != nil {
+			if err := c.restoreHostInterface(brName, p.IFName); err != nil {
 				return fmt.Errorf("failed to restore host interface %s before deleting bridge %s: %w",
 					p.IFName, brName, err)
 			}
@@ -166,6 +170,14 @@ func deleteBridge(client ovsconfig.OVSBridgeClient) error {
 }
 
 func updatePhysicalInterfaces(client ovsconfig.OVSBridgeClient, desired *agenttypes.OVSBridgeConfig) error {
+	return updatePhysicalInterfacesWithRestore(client, desired, restoreHostInterfaceConfigFn)
+}
+
+func updatePhysicalInterfacesWithRestore(
+	client ovsconfig.OVSBridgeClient,
+	desired *agenttypes.OVSBridgeConfig,
+	restoreFn func(brName, ifaceName string) error,
+) error {
 	// Build a map of currently present ports on the bridge, keyed by interface name.
 	portList, err := client.GetPortList()
 	if err != nil {
@@ -176,7 +188,7 @@ func updatePhysicalInterfaces(client ovsconfig.OVSBridgeClient, desired *agentty
 		existingPorts[p.IFName] = p
 	}
 
-	if err := restoreStaleHostConnections(desired, portList, existingPorts); err != nil {
+	if err := restoreStaleHostConnectionsWithRestore(desired, portList, existingPorts, restoreFn); err != nil {
 		return err
 	}
 
@@ -300,6 +312,15 @@ func restoreStaleHostConnections(
 	portList []ovsconfig.OVSPortData,
 	existingPorts map[string]ovsconfig.OVSPortData,
 ) error {
+	return restoreStaleHostConnectionsWithRestore(desired, portList, existingPorts, restoreHostInterfaceConfigFn)
+}
+
+func restoreStaleHostConnectionsWithRestore(
+	desired *agenttypes.OVSBridgeConfig,
+	portList []ovsconfig.OVSPortData,
+	existingPorts map[string]ovsconfig.OVSPortData,
+	restoreFn func(brName, ifaceName string) error,
+) error {
 	desiredIfaces := sets.New[string]()
 	for _, pi := range desired.PhysicalInterfaces {
 		desiredIfaces.Insert(pi.Name)
@@ -327,7 +348,7 @@ func restoreStaleHostConnections(
 		}
 		klog.InfoS("Detected stale host-connection interface, restoring it before re-adding as uplink",
 			"interface", p.IFName, "bridge", desired.BridgeName)
-		if err := restoreHostInterfaceConfigFn(desired.BridgeName, p.IFName); err != nil {
+		if err := restoreFn(desired.BridgeName, p.IFName); err != nil {
 			return fmt.Errorf("failed to restore stale host-connection interface %s on bridge %s: %w",
 				p.IFName, desired.BridgeName, err)
 		}

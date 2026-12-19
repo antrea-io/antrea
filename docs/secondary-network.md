@@ -10,6 +10,8 @@
     - [OVS bridge configuration](#ovs-bridge-configuration)
     - [Secondary VLAN network configuration](#secondary-vlan-network-configuration)
     - [Per-Node OVS bridge configuration with AntreaNodeConfig](#per-node-ovs-bridge-configuration-with-antreanodeconfig)
+      - [Observing AntreaNodeConfig status](#observing-antreanodeconfig-status)
+      - [Status examples](#status-examples)
     - [Pod secondary interface configuration](#pod-secondary-interface-configuration)
   - [SR-IOV](#sr-iov)
     - [Creating network functions](#creating-network-functions)
@@ -211,6 +213,194 @@ effective bridge configuration changes, existing Pods are not automatically
 migrated to the new bridge. Recreate the affected Pods so their secondary
 network interfaces can connect to the new bridge.
 
+If a managed bridge is removed externally and is still required by the desired
+configuration, the Agent attempts to recreate it during the next bridge
+reconciliation. The Agent does not continuously poll for missing bridges.
+Recreating the bridge does not restore existing Pods' secondary ports; recreate
+the affected Pods to restore their secondary network connectivity.
+
+##### Observing AntreaNodeConfig status
+
+Antrea Controller watches `AntreaAgentInfo` reports and writes their aggregate
+realization into the `AntreaNodeConfig.status` subresource. Use
+`kubectl get anc` to see readiness and Node counts, and inspect each Node's
+`AntreaAgentInfo.antreaNodeConfig` and `AntreaAgentInfo.secondaryNetwork`
+(top-level fields, not under `status`) for per-Node details.
+`AntreaNodeConfig.status` stores only aggregate counts and Conditions, so its
+size does not grow with the number of selected Nodes.
+`status.observedGeneration` identifies the spec version processed by the
+Controller; check `Ready=True` for that same generation to confirm realization.
+
+- **Per-Node Agent reports**: The Agent reports secondary network realization in
+  `AntreaAgentInfo.secondaryNetwork`, including for static Agent bridges when
+  `AntreaNodeConfig` is disabled. `configSource` is `AgentConfig` for a static
+  bridge, `AntreaNodeConfig` for an ANC, or omitted when no source applies. The
+  selected ANC name and UID are reported separately in
+  `AntreaAgentInfo.antreaNodeConfig`, whose `Ready` Condition summarizes the
+  whole configuration with an empty `message` (inspect feature Conditions for
+  details).
+- **Generation matching and staleness**: The common `Ready.observedGeneration`
+  identifies the ANC generation evaluated by the Agent, while each feature's
+  `Ready.observedGeneration` identifies the generation that feature reconciled
+  (`0` for static config or a discarded stale result, which also omits
+  `configSource` and bridge names). The Agent accepts a feature result only when
+  its ANC UID and generation match the current target; while waiting for a
+  current secondary network result, the common Condition is `Unknown` with
+  reason `WaitingForSecondaryNetworkStatus` (and an initializing feature reports
+  `Unknown` / `ConfigurationUnavailable`). A current secondary network failure
+  produces common and aggregate `Ready=False` with reason
+  `SecondaryNetworkNotReady`. When no ANC matches, `antreaNodeConfig` is
+  omitted, while `secondaryNetwork` can still report static config or bridge
+  cleanup (and is omitted once idle).
+- **Freshness and Node identity**: The reporting Node incarnation is identified
+  by `nodeRef.uid`, and report freshness uses the existing `AgentHealthy`
+  Condition's `lastHeartbeatTime` (refreshed every minute; heartbeats older than
+  three minutes are considered stale). Missing `AntreaAgentInfo` resources,
+  expired heartbeats, unready Nodes, or `nodeRef.uid` mismatches produce ANC
+  `Ready=Unknown` with reason `AgentUnavailable`. A fresh `AntreaAgentInfo` on a
+  ready Node without `antreaNodeConfig` produces `Ready=Unknown` with reason
+  `ReportUnavailable` (for example during an Agent upgrade or when the Agent's
+  `AntreaNodeConfig` gate is disabled). Reports for a different ANC UID or
+  generation produce `Ready=Unknown` with reason `GenerationNotObserved`. Nodes
+  without a current realized report still count toward `desiredNodes` but not
+  `realizedNodes`.
+- **Precedence, overrides, and platform support**: ANC `Ready` covers only the
+  Nodes for which this ANC takes precedence; Nodes selecting an older ANC are
+  excluded from `desiredNodes`. An ANC with no selected Nodes reports
+  `Ready=False` with reason `NoMatchingNodes`, or `ConfigurationNotSelected` if
+  all matching Nodes select an older ANC. An invalid selector produces
+  `Ready=False` with reason `InvalidNodeSelector`, and an ANC with a
+  `deletionTimestamp` reports `Ready=False` with reason `Deleting`. Static
+  bridge readiness and ANC readiness are independent: a static bridge reports
+  `secondaryNetwork` `Ready=True` (or its own failure) with
+  `configSource: AgentConfig`, while a matching ANC that also configures a
+  secondary bridge reports `Ready=False` with reason `OverriddenByStaticConfig`
+  (an ANC without secondary bridge config can still report `Ready=True`).
+  `AntreaNodeConfig` and `SecondaryNetwork` are unsupported on Windows: enabling
+  either causes Agent startup to fail, Windows Agents omit both fields, and an
+  ANC selecting a Windows Node reports `Ready=False` with reason
+  `UnsupportedNode`. On Linux with `SecondaryNetwork` disabled, the Agent omits
+  `secondaryNetwork`, reporting `Ready=False` (`SecondaryNetworkDisabled`) if
+  the ANC configures a secondary bridge, or `Ready=True` otherwise.
+- **Cleanup, deletion, and scope**: To observe secondary bridge removal, retain
+  the ANC and remove only `spec.secondaryNetwork`. While Pod secondary
+  interfaces remain, the Agent rejects new VLAN secondary interfaces and reports
+  feature `Ready=False` with reason `BridgeInUse` (existing interfaces remain
+  available until removed). Once interfaces are released, host networking is
+  restored, and bridge cleanup succeeds, the Agent reports `Ready=True`.
+  Operational errors produce feature `Ready=False` with reason
+  `ReconcileFailed` and the error in the feature Condition message. Keep both
+  `AntreaNodeConfig` and `SecondaryNetwork` enabled until cleanup completes. An
+  ANC stops participating in selection as soon as `deletionTimestamp` is set
+  (even if a finalizer retains it), and Antrea does not add a finalizer or track
+  former Nodes after deletion or selector migration. `Ready` reflects the latest
+  reconciliation result (not continuous OVS health checks or end-to-end
+  connectivity), and after an Agent restart the new Agent publishes its own
+  reconciliation result.
+
+##### Status examples
+
+Inspect the aggregate status and an individual Agent's report with:
+
+```bash
+kubectl get anc secondary-network-all-linux -o yaml
+kubectl get antreaagentinfo node-a -o yaml
+```
+
+The following excerpts omit unrelated fields. Assume the ANC selects two Linux
+Nodes, `node-a` and `node-b`, and both have realized generation 1. The aggregate
+status is:
+
+```yaml
+apiVersion: crd.antrea.io/v1alpha1
+kind: AntreaNodeConfig
+metadata:
+  name: secondary-network-all-linux
+  uid: 11111111-1111-4111-8111-111111111111
+  generation: 1
+status:
+  observedGeneration: 1
+  desiredNodes: 2
+  realizedNodes: 2
+  conditions:
+  - type: Ready
+    status: "True"
+    observedGeneration: 1
+    lastTransitionTime: "2026-10-29T09:00:00Z"
+    reason: Reconciled
+    message: Configuration has been realized on all selected Nodes
+```
+
+The corresponding Agent report on `node-a` could be:
+
+```yaml
+apiVersion: crd.antrea.io/v1beta1
+kind: AntreaAgentInfo
+metadata:
+  name: node-a
+nodeRef:
+  uid: aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa
+agentConditions:
+- type: AgentHealthy
+  status: "True"
+  lastHeartbeatTime: "2026-10-29T09:01:00Z"
+antreaNodeConfig:
+  name: secondary-network-all-linux
+  uid: 11111111-1111-4111-8111-111111111111
+  conditions:
+  - type: Ready
+    status: "True"
+    observedGeneration: 1
+    lastTransitionTime: "2026-10-29T09:00:00Z"
+    reason: Reconciled
+    message: ""
+secondaryNetwork:
+  configSource: AntreaNodeConfig
+  currentBridge: br1
+  desiredBridge: br1
+  conditions:
+  - type: Ready
+    status: "True"
+    observedGeneration: 1
+    lastTransitionTime: "2026-10-29T09:00:00Z"
+    reason: Reconciled
+    message: Secondary network configuration has been realized
+```
+
+Suppose `spec.secondaryNetwork` is removed, `node-b` has completed cleanup, and
+a Pod on `node-a` still uses `br1`. The retained ANC's aggregate output could
+be:
+
+```yaml
+apiVersion: crd.antrea.io/v1alpha1
+kind: AntreaNodeConfig
+metadata:
+  name: secondary-network-all-linux
+  uid: 11111111-1111-4111-8111-111111111111
+  generation: 2
+spec:
+  nodeSelector:
+    matchLabels:
+      kubernetes.io/os: linux
+status:
+  observedGeneration: 2
+  desiredNodes: 2
+  realizedNodes: 1
+  conditions:
+  - type: Ready
+    status: "False"
+    observedGeneration: 2
+    lastTransitionTime: "2026-10-29T09:05:05Z"
+    reason: SecondaryNetworkNotReady
+    message: Secondary network configuration is not ready; check secondaryNetwork conditions in the selected Nodes' AntreaAgentInfo resources
+```
+
+The `AntreaAgentInfo` for `node-a` identifies the same configuration UID. Its
+`secondaryNetwork` object has `currentBridge: br1`, no desired bridge, and
+`Ready=False` with reason `BridgeInUse` and `observedGeneration: 2`. After the
+Pod interface is removed and cleanup succeeds, `realizedNodes` becomes 2 and
+`Ready=True`.
+
 The AntreaNodeConfig CRD spec includes the following fields:
 
 - `nodeSelector` - standard Kubernetes `LabelSelector` that selects the Nodes to
@@ -230,7 +420,10 @@ The AntreaNodeConfig CRD spec includes the following fields:
 
 **Selection precedence**: if multiple AntreaNodeConfig CRs match a Node, the
 oldest one (determined by `creationTimestamp`, with `name` as a tiebreaker)
-takes effect.
+takes effect. Configurations with a `deletionTimestamp` are excluded, even if a finalizer
+keeps the object present. When deletion starts, the Agent selects the next matching
+configuration, or removes the ANC-managed bridge if none remains. Static configuration
+continues to take precedence.
 
 **Example 1** — apply a single-interface bridge to all Linux Nodes:
 

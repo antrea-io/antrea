@@ -15,6 +15,8 @@
 package antreanodeconfig
 
 import (
+	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
 )
 
@@ -24,21 +26,27 @@ import (
 // static configuration.
 type Snapshot struct {
 	// AntreaNodeConfig is a deep copy of the effective AntreaNodeConfig for this
-	// Node at snapshot build time, or nil when none matches or the list failed.
+	// Node at snapshot build time, or nil when none matches or Ready is false.
 	AntreaNodeConfig *crdv1alpha1.AntreaNodeConfig
-	// AntreaNodeConfigListError is err.Error() from the lister List call when non-empty.
-	AntreaNodeConfigListError string
+	// Ready indicates whether the AntreaNodeConfig snapshot is ready to be consumed.
+	// It is false when listing AntreaNodeConfigs failed.
+	Ready bool
 }
 
 // NewSnapshot returns a snapshot with deep-copied API objects suitable for
 // passing to subscribers and for reflect.DeepEqual deduplication.
-func NewSnapshot(antreaNodeConfig *crdv1alpha1.AntreaNodeConfig, listErr error) *Snapshot {
-	s := &Snapshot{}
-	if listErr != nil {
-		s.AntreaNodeConfigListError = listErr.Error()
-	}
-	if antreaNodeConfig != nil {
+func NewSnapshot(antreaNodeConfig *crdv1alpha1.AntreaNodeConfig, ready bool) *Snapshot {
+	s := &Snapshot{Ready: ready}
+	if ready && antreaNodeConfig != nil {
 		s.AntreaNodeConfig = antreaNodeConfig.DeepCopy()
+		// Status and metadata-only updates must not trigger data-plane reconciliation.
+		s.AntreaNodeConfig.ObjectMeta = metav1.ObjectMeta{
+			Name:              antreaNodeConfig.Name,
+			UID:               antreaNodeConfig.UID,
+			Generation:        antreaNodeConfig.Generation,
+			CreationTimestamp: antreaNodeConfig.CreationTimestamp,
+		}
+		s.AntreaNodeConfig.Status = crdv1alpha1.AntreaNodeConfigStatus{}
 	}
 	return s
 }
@@ -48,7 +56,7 @@ func (s *Snapshot) DeepCopy() *Snapshot {
 	if s == nil {
 		return nil
 	}
-	out := &Snapshot{AntreaNodeConfigListError: s.AntreaNodeConfigListError}
+	out := &Snapshot{Ready: s.Ready}
 	if s.AntreaNodeConfig != nil {
 		out.AntreaNodeConfig = s.AntreaNodeConfig.DeepCopy()
 	}

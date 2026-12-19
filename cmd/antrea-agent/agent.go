@@ -668,6 +668,8 @@ func run(o *Options) error {
 
 	var secondaryNetworkController *secondarynetwork.Controller
 	var antreaNodeConfigController *antreanodeconfig.Controller
+	var secondaryNetworkStatusProvider monitor.SecondaryNetworkStatusProvider
+	var antreaNodeConfigSnapshotProvider monitor.AntreaNodeConfigSnapshotProvider
 	var cniDeleteChecker agenttypes.CNIDeleteChecker
 	cniDeleteChecker = nil
 	var ancSubscriber channel.Subscriber
@@ -682,6 +684,7 @@ func run(o *Options) error {
 			antreaNodeConfigUpdateChannel,
 		)
 		ancSubscriber = antreaNodeConfigUpdateChannel
+		antreaNodeConfigSnapshotProvider = antreaNodeConfigController
 	}
 
 	// Secondary network controller should be created before CNIServer.Run() to make sure no Pod CNI updates will be missed.
@@ -697,6 +700,7 @@ func run(o *Options) error {
 		}
 		if secondaryNetworkController != nil {
 			cniDeleteChecker = secondaryNetworkController
+			secondaryNetworkStatusProvider = secondaryNetworkController
 		}
 	}
 
@@ -1142,7 +1146,8 @@ func run(o *Options) error {
 	// the agentQuerier. This is to avoid a circular dependency between apiServer and
 	// agentQuerier. The apiServer already depends on the agentQuerier to implement some API
 	// handlers. The certificate data is only available after initializing the apiServer.
-	agentMonitor := monitor.NewAgentMonitor(crdClient, agentQuerier, agentAPICertData)
+	agentMonitor := monitor.NewAgentMonitor(crdClient, agentQuerier, agentAPICertData,
+		secondaryNetworkStatusProvider, antreaNodeConfigSnapshotProvider)
 	go agentMonitor.Run(stopCh)
 
 	// Start PacketIn and OVS meter stats collection for Prometheus
