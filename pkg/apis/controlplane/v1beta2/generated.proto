@@ -475,6 +475,10 @@ message NodeStatsSummary {
 
   // Multicast group information collected from the Node.
   repeated MulticastGroupInfo multicast = 5;
+
+  // The TrafficStats of Kubernetes ClusterNetworkPolicies (policy.networking.k8s.io) collected
+  // from the Node.
+  repeated NetworkPolicyStats clusterNetworkPolicies = 6;
 }
 
 message PaginationGetOptions {
