@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -373,6 +374,84 @@ func (c *ovsCtlClient) DumpGroups() ([]string, error) {
 		groupList = append(groupList, strings.TrimSpace(scanner.Text()))
 	}
 	return groupList, nil
+}
+
+var (
+	groupStatsRegex = regexp.MustCompile(`^group_id=(\d+),(?:.*,)?ref_count=(\d+),`)
+	meterRegex      = regexp.MustCompile(`^meter=(\d+) `)
+)
+
+// runOfctlDumpCmd runs an ovs-ofctl command which dumps entries, and returns an error if the output may
+// be incomplete. ovs-ofctl can succeed even if it failed to decode a reply from ovs-vswitchd, in which
+// case the entries are replaced by a message such as "***parse error***".
+func (c *ovsCtlClient) runOfctlDumpCmd(cmd string) (string, error) {
+	out, err := c.ovsOfctlRunner.RunOfctlCmd(cmd)
+	if err != nil {
+		return "", err
+	}
+	if strings.Contains(string(out), "***") {
+		return "", fmt.Errorf("ovs-ofctl %s could not decode a reply", cmd)
+	}
+	return string(out), nil
+}
+
+func (c *ovsCtlClient) DumpGroupRefCounts() (map[uint32]uint32, error) {
+	// Do not use dump-groups to list groups: when the description of a group does not fit in an
+	// OpenFlow message (64KB, i.e. around 1000 buckets), ovs-vswitchd can crash on a failed
+	// assertion. The statistics of a group are much smaller. They do not fit either when the group
+	// has more than 4092 buckets, but ovs-vswitchd does not crash. Instead, it sends an invalid
+	// reply, which this function reports as an error, unless the only part which cannot be decoded
+	// is the statistics of the buckets of the last group.
+	out, err := c.runOfctlDumpCmd("dump-group-stats")
+	if err != nil {
+		return nil, fmt.Errorf("failed to dump group stats: %w", err)
+	}
+	refCounts := make(map[uint32]uint32)
+	// The line for a group with many buckets exceeds the default limit of bufio.Scanner.
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "group_id=") {
+			continue
+		}
+		var groupID, refCount uint64
+		matches := groupStatsRegex.FindStringSubmatch(line)
+		if matches != nil {
+			groupID, err = strconv.ParseUint(matches[1], 10, 32)
+			if err == nil {
+				refCount, err = strconv.ParseUint(matches[2], 10, 32)
+			}
+		}
+		if matches == nil || err != nil {
+			return nil, fmt.Errorf("failed to parse group stats: %.100s", line)
+		}
+		refCounts[uint32(groupID)] = uint32(refCount)
+	}
+	return refCounts, nil
+}
+
+func (c *ovsCtlClient) DumpMeterIDs() ([]uint32, error) {
+	out, err := c.runOfctlDumpCmd("dump-meters")
+	if err != nil {
+		return nil, fmt.Errorf("failed to dump meters: %w", err)
+	}
+	var meterIDs []uint32
+	for line := range strings.Lines(out) {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "meter=") {
+			// This is the header, or a band of the previous meter.
+			continue
+		}
+		matches := meterRegex.FindStringSubmatch(line)
+		if matches == nil {
+			return nil, fmt.Errorf("failed to parse meter: %.100s", line)
+		}
+		meterID, err := strconv.ParseUint(matches[1], 10, 32)
+		if err != nil {
+			return nil, fmt.Errorf("failed to parse meter ID: %w", err)
+		}
+		meterIDs = append(meterIDs, uint32(meterID))
+	}
+	return meterIDs, nil
 }
 
 func (c *ovsCtlClient) DumpPortsDesc() ([][]string, error) {

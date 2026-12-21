@@ -15,6 +15,8 @@
 package ovsctl
 
 import (
+	"bufio"
+	"errors"
 	"fmt"
 	"net"
 	"strconv"
@@ -467,4 +469,134 @@ func TestOfCtl(t *testing.T) {
 		})
 		assert.Equal(expectedDesc, out)
 	})
+}
+
+func TestDumpGroupRefCounts(t *testing.T) {
+	const header = "OFPST_GROUP reply (OF1.5) (xid=0x6):\n"
+	// The line for this group is longer than bufio.MaxScanTokenSize.
+	var largeGroup strings.Builder
+	largeGroup.WriteString(" group_id=2,duration=1.5s,ref_count=3,packet_count=0,byte_count=0")
+	for i := range 4000 {
+		fmt.Fprintf(&largeGroup, ",bucket%d:packet_count=0,byte_count=0", i)
+	}
+	largeGroup.WriteString("\n")
+	require.Greater(t, largeGroup.Len(), bufio.MaxScanTokenSize)
+
+	testCases := []struct {
+		name          string
+		output        string
+		cmdErr        error
+		expected      map[uint32]uint32
+		expectedError string
+	}{
+		{
+			name:     "no group",
+			output:   header,
+			expected: map[uint32]uint32{},
+		},
+		{
+			name: "multiple groups",
+			output: header +
+				" group_id=4294967040,duration=0.044s,ref_count=0,packet_count=0,byte_count=0\n" +
+				" group_id=1,duration=0.044s,ref_count=12,packet_count=2,byte_count=108,bucket0:packet_count=2,byte_count=108\n",
+			expected: map[uint32]uint32{1: 12, 4294967040: 0},
+		},
+		{
+			name: "large group",
+			output: header +
+				" group_id=1,duration=1.5s,ref_count=1,packet_count=0,byte_count=0\n" +
+				largeGroup.String() +
+				" group_id=3,duration=1.5s,ref_count=0,packet_count=0,byte_count=0\n",
+			expected: map[uint32]uint32{1: 1, 2: 3, 3: 0},
+		},
+		{
+			name:          "command failure",
+			cmdErr:        errors.New("exit status 1"),
+			expectedError: "failed to dump group stats: exit status 1",
+		},
+		{
+			// This is the output when the last group has 4094 buckets. The command succeeds.
+			name: "undecodable reply",
+			output: "OFPST_GROUP reply (OF1.5) (xid=0x6): flags=[more]\n" +
+				" group_id=1,duration=0.044s,ref_count=1,packet_count=0,byte_count=0\n" +
+				"OFPST_GROUP reply (OF1.5) (xid=0x6): ***parse error***\n***decode error: OFPBRC_BAD_LEN***\n",
+			expectedError: "failed to dump group stats: ovs-ofctl dump-group-stats could not decode a reply",
+		},
+		{
+			name:          "missing reference count",
+			output:        header + " group_id=1,duration=0.044s,packet_count=0,byte_count=0\n",
+			expectedError: "failed to parse group stats: group_id=1,duration=0.044s",
+		},
+		{
+			name:          "invalid group ID",
+			output:        header + " group_id=4294967296,duration=0.044s,ref_count=0,packet_count=0,byte_count=0\n",
+			expectedError: "failed to parse group stats",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := NewMockOVSOfctlRunner(gomock.NewController(t))
+			client := &ovsCtlClient{bridge: "br-int", ovsOfctlRunner: runner}
+			runner.EXPECT().RunOfctlCmd("dump-group-stats").Return([]byte(tc.output), tc.cmdErr)
+			refCounts, err := client.DumpGroupRefCounts()
+			if tc.expectedError != "" {
+				require.ErrorContains(t, err, tc.expectedError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, refCounts)
+		})
+	}
+}
+
+func TestDumpMeterIDs(t *testing.T) {
+	const header = "OFPST_METER_CONFIG reply (OF1.5) (xid=0x2):\n"
+	testCases := []struct {
+		name          string
+		output        string
+		cmdErr        error
+		expected      []uint32
+		expectedError string
+	}{
+		{
+			name:   "no meter",
+			output: header,
+		},
+		{
+			name: "multiple meters",
+			output: header +
+				"meter=256 pktps burst bands=\ntype=drop rate=500 burst_size=1000\n\n" +
+				"meter=5 kbps burst bands=\ntype=drop rate=100 burst_size=200\n",
+			expected: []uint32{256, 5},
+		},
+		{
+			name:          "command failure",
+			cmdErr:        errors.New("exit status 1"),
+			expectedError: "failed to dump meters: exit status 1",
+		},
+		{
+			name:          "undecodable reply",
+			output:        "OFPST_METER_CONFIG reply (OF1.5) (xid=0x2): ***decode error: OFPBRC_BAD_LEN***\n",
+			expectedError: "failed to dump meters: ovs-ofctl dump-meters could not decode a reply",
+		},
+		{
+			name:          "invalid meter",
+			output:        header + "meter=controller pktps bands=\n",
+			expectedError: "failed to parse meter",
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			runner := NewMockOVSOfctlRunner(gomock.NewController(t))
+			client := &ovsCtlClient{bridge: "br-int", ovsOfctlRunner: runner}
+			runner.EXPECT().RunOfctlCmd("dump-meters").Return([]byte(tc.output), tc.cmdErr)
+			meterIDs, err := client.DumpMeterIDs()
+			if tc.expectedError != "" {
+				require.ErrorContains(t, err, tc.expectedError)
+				return
+			}
+			require.NoError(t, err)
+			assert.Equal(t, tc.expected, meterIDs)
+		})
+	}
 }

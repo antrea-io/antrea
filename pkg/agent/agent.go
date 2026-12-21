@@ -153,6 +153,8 @@ type Initializer struct {
 	// Components that must not observe stale flows from a previous agent round
 	// should wait on this group before starting.
 	staleFlowsDeletedWait *utilwait.Group
+	// roundNum is the round number used by the current run of the Agent.
+	roundNum              uint64
 	stopCh                <-chan struct{}
 	nodeType              config.NodeType
 	externalNodeNamespace string
@@ -216,6 +218,12 @@ func NewInitializer(
 // GetNodeConfig returns the NodeConfig.
 func (i *Initializer) GetNodeConfig() *config.NodeConfig {
 	return i.nodeConfig
+}
+
+// GetRoundNum returns the round number used by the current run of the Agent. It must be called after
+// Initialize.
+func (i *Initializer) GetRoundNum() uint64 {
+	return i.roundNum
 }
 
 // GetWireGuardClient returns the Wireguard client.
@@ -549,7 +557,8 @@ func (i *Initializer) deleteStaleFlowsWithRetry() bool {
 //     is deleted.
 //  3. all required flows are installed, using the round number obtained from step 1.
 //  4. after convergence, all existing flows for which the round number matches the previous round
-//     number (i.e. the round number which was persisted in OVSDB, if any) are deleted.
+//     number (i.e. the round number which was persisted in OVSDB, if any) are deleted, and then
+//     the groups and meters which only these flows referenced.
 //  5. the new round number obtained from step 1 is persisted to OVSDB.
 //
 // The rationale for not persisting the new round number until after all previous flows have been
@@ -559,6 +568,7 @@ func (i *Initializer) deleteStaleFlowsWithRetry() bool {
 // time.
 func (i *Initializer) initOpenFlowPipeline() error {
 	roundInfo := getRoundInfo(i.ovsBridgeClient)
+	i.roundNum = roundInfo.RoundNum
 
 	// Set up all basic flows.
 	ofConnCh, err := i.ofClient.Initialize(roundInfo, i.nodeConfig, i.networkConfig, i.egressConfig, i.serviceConfig, i.l7NetworkPolicyConfig)

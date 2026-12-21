@@ -24,6 +24,9 @@ type GroupAllocator interface {
 	Allocate() binding.GroupIDType
 	Next() binding.GroupIDType
 	Release(id binding.GroupIDType)
+	// Reserve prevents the given IDs from being allocated until they are released. It must be
+	// called before any ID is allocated.
+	Reserve(ids ...binding.GroupIDType)
 }
 
 type groupAllocator struct {
@@ -32,6 +35,19 @@ type groupAllocator struct {
 
 	groupIDCounter binding.GroupIDType
 	recycled       []binding.GroupIDType
+	// reserved stores the IDs which are in use without having been allocated.
+	reserved map[binding.GroupIDType]struct{}
+}
+
+// next returns the first ID after groupIDCounter which is not reserved.
+func (a *groupAllocator) next() binding.GroupIDType {
+	id := a.groupIDCounter + 1
+	for {
+		if _, ok := a.reserved[id]; !ok {
+			return id
+		}
+		id++
+	}
 }
 
 // Allocate allocates a new group ID. It allocates id from the "recycled" slices first, then increases the groupIDCounter if no
@@ -44,8 +60,8 @@ func (a *groupAllocator) Allocate() binding.GroupIDType {
 		id = a.recycled[len(a.recycled)-1]
 		a.recycled = a.recycled[:len(a.recycled)-1]
 	} else {
-		a.groupIDCounter += 1
-		id = a.groupIDCounter
+		id = a.next()
+		a.groupIDCounter = id
 	}
 	return id
 }
@@ -58,7 +74,7 @@ func (a *groupAllocator) Next() binding.GroupIDType {
 	if len(a.recycled) != 0 {
 		id = a.recycled[len(a.recycled)-1]
 	} else {
-		id = a.groupIDCounter + 1
+		id = a.next()
 	}
 	return id
 }
@@ -67,9 +83,25 @@ func (a *groupAllocator) Release(id binding.GroupIDType) {
 	a.mu.Lock()
 	defer a.mu.Unlock()
 
+	if _, ok := a.reserved[id]; ok {
+		delete(a.reserved, id)
+		if id > a.groupIDCounter {
+			// The ID will be allocated when groupIDCounter reaches it.
+			return
+		}
+	}
 	a.recycled = append(a.recycled, id)
 }
 
+func (a *groupAllocator) Reserve(ids ...binding.GroupIDType) {
+	a.mu.Lock()
+	defer a.mu.Unlock()
+
+	for _, id := range ids {
+		a.reserved[id] = struct{}{}
+	}
+}
+
 func NewGroupAllocator() GroupAllocator {
-	return &groupAllocator{}
+	return &groupAllocator{reserved: make(map[binding.GroupIDType]struct{})}
 }
