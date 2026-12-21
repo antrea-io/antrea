@@ -105,6 +105,14 @@ func newIDAllocator(asyncRuleDeleteInterval time.Duration, allocatedIDs ...uint3
 	return newIDAllocatorWithClock(asyncRuleDeleteInterval, clock.RealClock{}, allocatedIDs...)
 }
 
+// skipTo makes the allocator allocate IDs starting from the provided ID. It must be called before any
+// ID is allocated.
+func (a *idAllocator) skipTo(id uint32) {
+	a.Lock()
+	defer a.Unlock()
+	a.lastAllocatedID = max(a.lastAllocatedID, id-1)
+}
+
 // allocateForRule allocates an uint32 ID for a given rule if it's available, otherwise
 // an error is returned. It will try to reuse the IDs that have been released first,
 // then allocate a new ID by incrementing the last allocated one.

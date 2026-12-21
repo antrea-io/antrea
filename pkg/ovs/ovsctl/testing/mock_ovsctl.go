@@ -122,6 +122,21 @@ func (mr *MockOVSCtlClientMockRecorder) DumpGroup(groupID any) *gomock.Call {
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DumpGroup", reflect.TypeOf((*MockOVSCtlClient)(nil).DumpGroup), groupID)
 }
 
+// DumpGroupRefCounts mocks base method.
+func (m *MockOVSCtlClient) DumpGroupRefCounts() (map[uint32]uint32, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DumpGroupRefCounts")
+	ret0, _ := ret[0].(map[uint32]uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DumpGroupRefCounts indicates an expected call of DumpGroupRefCounts.
+func (mr *MockOVSCtlClientMockRecorder) DumpGroupRefCounts() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DumpGroupRefCounts", reflect.TypeOf((*MockOVSCtlClient)(nil).DumpGroupRefCounts))
+}
+
 // DumpGroups mocks base method.
 func (m *MockOVSCtlClient) DumpGroups() ([]string, error) {
 	m.ctrl.T.Helper()
@@ -150,6 +165,21 @@ func (m *MockOVSCtlClient) DumpMatchedFlow(matchStr string) (string, error) {
 func (mr *MockOVSCtlClientMockRecorder) DumpMatchedFlow(matchStr any) *gomock.Call {
 	mr.mock.ctrl.T.Helper()
 	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DumpMatchedFlow", reflect.TypeOf((*MockOVSCtlClient)(nil).DumpMatchedFlow), matchStr)
+}
+
+// DumpMeterIDs mocks base method.
+func (m *MockOVSCtlClient) DumpMeterIDs() ([]uint32, error) {
+	m.ctrl.T.Helper()
+	ret := m.ctrl.Call(m, "DumpMeterIDs")
+	ret0, _ := ret[0].([]uint32)
+	ret1, _ := ret[1].(error)
+	return ret0, ret1
+}
+
+// DumpMeterIDs indicates an expected call of DumpMeterIDs.
+func (mr *MockOVSCtlClientMockRecorder) DumpMeterIDs() *gomock.Call {
+	mr.mock.ctrl.T.Helper()
+	return mr.mock.ctrl.RecordCallWithMethodType(mr.mock, "DumpMeterIDs", reflect.TypeOf((*MockOVSCtlClient)(nil).DumpMeterIDs))
 }
 
 // DumpPortsDesc mocks base method.

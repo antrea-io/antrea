@@ -40,6 +40,7 @@ import (
 	binding "antrea.io/antrea/v2/pkg/ovs/openflow"
 	ovsoftest "antrea.io/antrea/v2/pkg/ovs/openflow/testing"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
+	ovsctltest "antrea.io/antrea/v2/pkg/ovs/ovsctl/testing"
 	utilip "antrea.io/antrea/v2/pkg/util/ip"
 	"antrea.io/antrea/v2/pkg/util/runtime"
 	"antrea.io/antrea/v2/third_party/proxy"
@@ -3312,6 +3313,221 @@ func Test_client_ReplayFlowsOrphanedGroups(t *testing.T) {
 		require.NoError(t, fc.InstallServiceGroup(groupID, false, endpoints))
 		// DeleteOFEntries is not expected.
 		require.NoError(t, replay(fc, bridge))
+	})
+}
+
+// Test_client_StaleGroupsAndMeters verifies how the groups and meters which exist when the Agent starts
+// are handled, first by preserveExistingGroupsAndMeters and then by DeleteStaleFlows.
+func Test_client_StaleGroupsAndMeters(t *testing.T) {
+	ofctlErr := errors.New("ovs-ofctl error")
+	deleteErr := ofctrl.ErrBundleCommitReplyTimeout
+	prevRoundNum := uint64(1)
+	for _, tc := range []struct {
+		name            string
+		enableMeters    bool
+		noPrevRound     bool
+		groupRefCounts  map[uint32]uint32
+		dumpGroupsErr   error
+		meterIDs        []uint32
+		dumpMetersErr   error
+		deleteUnusedErr error
+		// expectedUnusedGroups are deleted immediately, and expectedStaleGroups are deleted by
+		// DeleteStaleFlows.
+		expectedUnusedGroups, expectedStaleGroups []binding.GroupIDType
+		// expectedStaleMeters are deleted by DeleteStaleFlows.
+		expectedStaleMeters []uint32
+		// expectedNextGroupIDs are the first IDs allocated before DeleteStaleFlows.
+		expectedNextGroupIDs []binding.GroupIDType
+	}{
+		{
+			name:                 "nothing exists",
+			enableMeters:         true,
+			expectedNextGroupIDs: []binding.GroupIDType{1, 2},
+		},
+		{
+			name:                 "unused groups are deleted immediately",
+			groupRefCounts:       map[uint32]uint32{1: 2, 2: 0, 3: 1, 5: 0},
+			expectedUnusedGroups: []binding.GroupIDType{2, 5},
+			expectedStaleGroups:  []binding.GroupIDType{1, 3},
+			expectedNextGroupIDs: []binding.GroupIDType{2, 4, 5, 6},
+		},
+		{
+			name:                 "unused groups cannot be deleted immediately",
+			groupRefCounts:       map[uint32]uint32{1: 2, 2: 0},
+			deleteUnusedErr:      deleteErr,
+			expectedUnusedGroups: []binding.GroupIDType{2},
+			expectedStaleGroups:  []binding.GroupIDType{1, 2},
+			expectedNextGroupIDs: []binding.GroupIDType{3},
+		},
+		{
+			name:                 "groups are deleted without previous round",
+			noPrevRound:          true,
+			groupRefCounts:       map[uint32]uint32{1: 1},
+			expectedStaleGroups:  []binding.GroupIDType{1},
+			expectedNextGroupIDs: []binding.GroupIDType{2},
+		},
+		{
+			name:                 "groups cannot be listed",
+			enableMeters:         true,
+			dumpGroupsErr:        ofctlErr,
+			meterIDs:             []uint32{3},
+			expectedStaleMeters:  []uint32{3},
+			expectedNextGroupIDs: []binding.GroupIDType{1},
+		},
+		{
+			name:         "only meters which are not in use are deleted",
+			enableMeters: true,
+			// Meter 1 is used by an Egress in the new round.
+			meterIDs:             []uint32{uint32(PacketInMeterIDNP), 1, uint32(PacketInMeterIDTF), 2, 1000},
+			expectedStaleMeters:  []uint32{2, 1000},
+			expectedNextGroupIDs: []binding.GroupIDType{1},
+		},
+		{
+			name:                 "meters cannot be listed",
+			enableMeters:         true,
+			dumpMetersErr:        ofctlErr,
+			groupRefCounts:       map[uint32]uint32{1: 1},
+			expectedStaleGroups:  []binding.GroupIDType{1},
+			expectedNextGroupIDs: []binding.GroupIDType{2},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			m := opstest.NewMockOFEntryOperations(ctrl)
+			bridge := ovsoftest.NewMockBridge(ctrl)
+			ovsctlClient := ovsctltest.NewMockOVSCtlClient(ctrl)
+			var options []clientOptionsFn
+			if tc.enableMeters {
+				options = append(options, enableEgressTrafficShaping)
+			}
+			fc := newFakeClientWithBridge(m, true, false, config.K8sNode, config.TrafficEncapModeEncap, bridge, options...)
+			defer resetPipelines()
+			fc.ovsctlClient = ovsctlClient
+			fc.roundInfo = types.RoundInfo{RoundNum: prevRoundNum + 1}
+			if !tc.noPrevRound {
+				fc.roundInfo.PrevRoundNum = &prevRoundNum
+			}
+			bridge.EXPECT().NewGroup(gomock.Any()).DoAndReturn(binding.NewOFBridge(bridgeName, bridgeMgmtAddr).NewGroup).AnyTimes()
+			expectDeleteGroups := func(groupIDs []binding.GroupIDType, err error) *gomock.Call {
+				return m.EXPECT().DeleteOFEntries(gomock.Any()).DoAndReturn(func(entries []binding.OFEntry) error {
+					var deleted []binding.GroupIDType
+					for _, entry := range entries {
+						deleted = append(deleted, entry.(binding.Group).GetID())
+					}
+					assert.ElementsMatch(t, groupIDs, deleted)
+					return err
+				})
+			}
+
+			ovsctlClient.EXPECT().DumpGroupRefCounts().Return(tc.groupRefCounts, tc.dumpGroupsErr)
+			if tc.dumpGroupsErr != nil {
+				bridge.EXPECT().DeleteGroupAll().Return(nil)
+			}
+			if tc.enableMeters {
+				ovsctlClient.EXPECT().DumpMeterIDs().Return(tc.meterIDs, tc.dumpMetersErr)
+			}
+			if tc.dumpMetersErr != nil {
+				bridge.EXPECT().DeleteMeterAll().Return(nil)
+			}
+			if len(tc.expectedUnusedGroups) > 0 {
+				expectDeleteGroups(tc.expectedUnusedGroups, tc.deleteUnusedErr)
+			}
+			require.NoError(t, fc.preserveExistingGroupsAndMeters())
+
+			for _, groupID := range tc.expectedNextGroupIDs {
+				assert.Equal(t, groupID, fc.groupIDAllocator.Allocate())
+			}
+			if tc.enableMeters {
+				fc.featureEgress.cachedMeter.Store(uint32(1), ovsoftest.NewMockMeter(ctrl))
+			}
+
+			// Stale groups must be deleted after stale flows, including when the deletion is
+			// retried after a failure.
+			var calls []any
+			for _, err := range []error{deleteErr, nil} {
+				if !tc.noPrevRound {
+					calls = append(calls, bridge.EXPECT().DeleteFlowsByCookie(uint64(0x1000000000000), uint64(0xffff000000000000)).Return(nil))
+				}
+				if len(tc.expectedStaleGroups) == 0 {
+					break
+				}
+				calls = append(calls, expectDeleteGroups(tc.expectedStaleGroups, err))
+			}
+			for _, meterID := range tc.expectedStaleMeters {
+				meter := ovsoftest.NewMockMeter(ctrl)
+				bridge.EXPECT().NewMeter(binding.MeterIDType(meterID), ofctrl.MeterFlag(0)).Return(meter)
+				calls = append(calls, meter.EXPECT().Delete().Return(nil))
+			}
+			gomock.InOrder(calls...)
+			if len(tc.expectedStaleGroups) > 0 {
+				require.ErrorIs(t, fc.DeleteStaleFlows(), deleteErr)
+			}
+			require.NoError(t, fc.DeleteStaleFlows())
+			// All the IDs can now be allocated: the next ones are the released ones.
+			var released []binding.GroupIDType
+			for range tc.expectedStaleGroups {
+				released = append(released, fc.groupIDAllocator.Allocate())
+			}
+			assert.ElementsMatch(t, tc.expectedStaleGroups, released)
+
+			// Calling DeleteStaleFlows again does not delete the new groups and meters.
+			if !tc.noPrevRound {
+				bridge.EXPECT().DeleteFlowsByCookie(gomock.Any(), gomock.Any()).Return(nil)
+			}
+			require.NoError(t, fc.DeleteStaleFlows())
+		})
+	}
+}
+
+func Test_client_StaleGroupsAndMetersError(t *testing.T) {
+	testErr := errors.New("connection error")
+	prevRoundNum := uint64(1)
+	setup := func(t *testing.T) (*client, *ovsoftest.MockBridge, *ovsctltest.MockOVSCtlClient) {
+		ctrl := gomock.NewController(t)
+		bridge := ovsoftest.NewMockBridge(ctrl)
+		ovsctlClient := ovsctltest.NewMockOVSCtlClient(ctrl)
+		fc := newFakeClientWithBridge(opstest.NewMockOFEntryOperations(ctrl), true, false, config.K8sNode, config.TrafficEncapModeEncap, bridge, enableEgressTrafficShaping)
+		t.Cleanup(resetPipelines)
+		fc.ovsctlClient = ovsctlClient
+		fc.roundInfo = types.RoundInfo{RoundNum: prevRoundNum + 1, PrevRoundNum: &prevRoundNum}
+		return fc, bridge, ovsctlClient
+	}
+	t.Run("groups cannot be listed or deleted", func(t *testing.T) {
+		fc, bridge, ovsctlClient := setup(t)
+		ovsctlClient.EXPECT().DumpGroupRefCounts().Return(nil, testErr)
+		bridge.EXPECT().DeleteGroupAll().Return(testErr)
+		assert.ErrorIs(t, fc.preserveExistingGroupsAndMeters(), testErr)
+	})
+	t.Run("meters cannot be listed or deleted", func(t *testing.T) {
+		fc, bridge, ovsctlClient := setup(t)
+		ovsctlClient.EXPECT().DumpGroupRefCounts().Return(nil, nil)
+		ovsctlClient.EXPECT().DumpMeterIDs().Return(nil, testErr)
+		bridge.EXPECT().DeleteMeterAll().Return(testErr)
+		assert.ErrorIs(t, fc.preserveExistingGroupsAndMeters(), testErr)
+	})
+	t.Run("stale flows cannot be deleted", func(t *testing.T) {
+		fc, bridge, _ := setup(t)
+		// The group must not be deleted, as flows may still reference it.
+		fc.staleGroupIDs = []binding.GroupIDType{1}
+		bridge.EXPECT().DeleteFlowsByCookie(gomock.Any(), gomock.Any()).Return(testErr)
+		assert.ErrorIs(t, fc.DeleteStaleFlows(), testErr)
+		assert.Equal(t, []binding.GroupIDType{1}, fc.staleGroupIDs)
+	})
+	t.Run("stale meter cannot be deleted", func(t *testing.T) {
+		fc, bridge, _ := setup(t)
+		fc.staleMeterIDs = []uint32{1, 2}
+		bridge.EXPECT().DeleteFlowsByCookie(gomock.Any(), gomock.Any()).Return(nil).Times(2)
+		expectDelete := func(meterID binding.MeterIDType, err error) *gomock.Call {
+			meter := ovsoftest.NewMockMeter(gomock.NewController(t))
+			bridge.EXPECT().NewMeter(meterID, ofctrl.MeterFlag(0)).Return(meter)
+			return meter.EXPECT().Delete().Return(err)
+		}
+		expectDelete(1, nil)
+		expectDelete(2, testErr)
+		assert.ErrorIs(t, fc.DeleteStaleFlows(), testErr)
+		// Only the remaining meter is deleted by the retry.
+		expectDelete(2, nil)
+		assert.NoError(t, fc.DeleteStaleFlows())
 	})
 }
 

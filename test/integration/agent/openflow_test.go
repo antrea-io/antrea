@@ -438,14 +438,21 @@ func runOVSCommand(t *testing.T, name string, args ...string) {
 	require.NoError(t, err, "Error when running %s %v: %s", name, args, out)
 }
 
-// requireNoFlowDeletion verifies that OVS does not delete any flow while fn runs, even if the flow is
-// added again afterwards. Replacing a flow in place is not a deletion.
-func requireNoFlowDeletion(t *testing.T, fn func()) {
+// requireNoFlowDeletion verifies that OVS does not delete any flow of the bridge while fn runs, even if
+// the flow is added again afterwards.
+func requireNoFlowDeletion(t *testing.T, bridge string, fn func()) {
+	t.Helper()
+	require.Empty(t, flowDeletions(t, bridge, fn), "Unexpected flow deletions")
+}
+
+// flowDeletions returns the deletions of flows reported by OVS for the bridge while fn runs, including
+// those of flows which are added again afterwards. Replacing a flow in place is not a deletion.
+func flowDeletions(t *testing.T, bridge string, fn func()) []string {
 	t.Helper()
 	// The timeout is only reached on failure: it unblocks the reads below by killing the command.
-	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
-	cmd := exec.CommandContext(ctx, "ovs-ofctl", "-O", "OpenFlow15", "monitor", br, "watch:!initial,!add,!modify")
+	cmd := exec.CommandContext(ctx, "ovs-ofctl", "-O", "OpenFlow15", "monitor", bridge, "watch:!initial,!add,!modify")
 	stdout, err := cmd.StdoutPipe()
 	require.NoError(t, err)
 	// ovs-ofctl prints the reply to the monitor request to stdout, and the events to stderr.
@@ -465,19 +472,21 @@ func requireNoFlowDeletion(t *testing.T, fn func()) {
 	// Events are ordered, so all the deletions made by fn are reported before the deletion of this
 	// marker flow.
 	const markerCookie = "cookie=0xaaaa1111"
-	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "add-flow", br, "table=253,"+markerCookie+",actions=drop")
-	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "del-flows", br, markerCookie+"/-1")
+	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "add-flow", bridge, "table=253,"+markerCookie+",actions=drop")
+	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "del-flows", bridge, markerCookie+"/-1")
+	var deletions []string
 	for output.Scan() {
 		line := output.Text()
 		if !strings.Contains(line, "event=DELETED") {
 			continue
 		}
 		if strings.Contains(line, markerCookie) {
-			return
+			return deletions
 		}
-		assert.Fail(t, "Unexpected flow deletion", line)
+		deletions = append(deletions, line)
 	}
 	require.Fail(t, "No event received for the deletion of the marker flow")
+	return nil
 }
 
 func testReplayFlows(t *testing.T) {
@@ -514,7 +523,7 @@ func testReplayFlows(t *testing.T) {
 	// Replaying again on the same connection, as the Agent does when it retries a failed replay.
 	// Existing entries must be replaced in place: deleting a group or meter would also delete the
 	// flows which reference it, and disrupt traffic until they are replayed.
-	requireNoFlowDeletion(t, func() {
+	requireNoFlowDeletion(t, br, func() {
 		require.NoError(t, c.ReplayFlows())
 	})
 	checkReplayOnSameConnection()
@@ -529,7 +538,7 @@ func testReplayFlows(t *testing.T) {
 	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "--strict", "del-flows", br, "table=0,priority=0")
 	runOVSCommand(t, "ovs-vsctl", "--", "--id=@ft", "create", "Flow_Table", "flow_limit=0", "overflow_policy=refuse",
 		"--", "set", "Bridge", br, "flow_tables:0=@ft")
-	requireNoFlowDeletion(t, func() {
+	requireNoFlowDeletion(t, br, func() {
 		err = c.ReplayFlows()
 	})
 	removeFlowLimit()
@@ -538,7 +547,7 @@ func testReplayFlows(t *testing.T) {
 	assert.Len(t, failedState.flows, len(state.flows)-1, "Only the deleted flow should be missing after the failed replay")
 	assert.Equal(t, state.groups, failedState.groups, "The failed replay should preserve groups")
 	assert.Equal(t, state.meters, failedState.meters, "The failed replay should preserve meters")
-	requireNoFlowDeletion(t, func() {
+	requireNoFlowDeletion(t, br, func() {
 		require.NoError(t, c.ReplayFlows())
 	})
 	checkReplayOnSameConnection()

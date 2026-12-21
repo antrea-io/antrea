@@ -64,6 +64,9 @@ const (
 	// It is a special OVS rule which intercepts DNS query responses from DNS
 	// services to the workloads that have FQDN policy rules applied.
 	dnsInterceptRuleID = uint32(1)
+	// oddRoundFirstRuleID is the first ID allocated to a rule in odd rounds, see firstRuleID. It is
+	// much larger than the number of rules which can be realized on a Node.
+	oddRoundFirstRuleID = uint32(1 << 24)
 )
 
 const (
@@ -175,6 +178,19 @@ type Controller struct {
 	storeDenyConnectionAction packetInAction
 }
 
+// firstRuleID returns the first ID which can be allocated to a rule in the given round. Consecutive
+// rounds use different ranges. After the Agent restarts, the flows from the previous round are only
+// deleted once the new flows have been installed. The ID of a rule is matched by its action flows
+// (conj_id), regardless of the priority of its other flows. If the ID of an old rule was allocated to
+// a new one, traffic which matches the new rule could therefore hit the action flow of the old one,
+// e.g. be dropped instead of allowed.
+func firstRuleID(roundNum uint64) uint32 {
+	if roundNum%2 == 1 {
+		return oddRoundFirstRuleID
+	}
+	return dnsInterceptRuleID + 1
+}
+
 // NewNetworkPolicyController returns a new *Controller.
 func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 	ofClient openflow.Client,
@@ -203,8 +219,10 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 	podNetworkWait *utilwait.Group,
 	l7Reconciler *l7engine.Reconciler,
 	fqdnCacheMinTTL uint32,
-	requireControllerForNewPodNetworkPolicies bool) (*Controller, error) {
+	requireControllerForNewPodNetworkPolicies bool,
+	roundNum uint64) (*Controller, error) {
 	idAllocator := newIDAllocator(asyncRuleDeleteInterval, dnsInterceptRuleID)
+	idAllocator.skipTo(firstRuleID(roundNum))
 	c := &Controller{
 		antreaClientProvider: antreaClientGetter,
 		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
