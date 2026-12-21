@@ -37,15 +37,16 @@ import (
 // (ovsRestoreMaxRetryDelay).
 const replayRetryTimeout = 30 * time.Second
 
-// TestFlowReplayRetry verifies that the Agent recovers when replaying flows after a reconnection
-// to OVS fails. Every replay starts by deleting all OVS groups, so a replay that fails before
-// reinstalling the NetworkPolicy logging groups leaves the Drop rules with logging enabled
-// unenforced, and prevents any such new rule from being installed, until the replay succeeds.
+// TestFlowReplayRetry verifies that a failed flow replay after a reconnection to OVS preserves the
+// existing OVS groups, and the Drop rules with logging enabled which depend on them, and that the
+// Agent recovers by retrying the replay.
 //
 // To make the replay fail deterministically, the test limits the number of flows in table 0 so
 // that OVS rejects the bundle of default flows, and then makes ovs-vswitchd drop its OpenFlow
-// connections, so that the Agent reconnects. When the limit is removed, the Agent is expected to
-// recover by retrying the replay, without any further reconnection.
+// connections, so that the Agent reconnects. As ovs-vswitchd does not restart, the Drop rule must
+// still be enforced after the failure. The test then deletes all the groups, which leaves the Drop
+// rule unenforced, as if ovs-vswitchd had restarted. When the limit is removed, the Agent is
+// expected to restore them by retrying the replay, without any further reconnection.
 func TestFlowReplayRetry(t *testing.T) {
 	skipIfHasWindowsNodes(t)
 	skipIfNotRequired(t, "mode-irrelevant")
@@ -224,9 +225,9 @@ func TestFlowReplayRetry(t *testing.T) {
 		if recovered {
 			return
 		}
-		// Only a replay restores the flow deleted below, and the Agent may be waiting to retry a
-		// failed replay, or may not have reconnected to OVS yet. Force a reconnection, so that
-		// the Agent replays flows right away.
+		// Only a replay restores the flow and the groups deleted below, and the Agent may be
+		// waiting to retry a failed replay, or may not have reconnected to OVS yet. Force a
+		// reconnection, so that the Agent replays flows right away.
 		status, err := getReplayStatus(context.Background())
 		if !assert.NoError(t, err, "Failed to get the Agent logs") {
 			return
@@ -263,17 +264,31 @@ func TestFlowReplayRetry(t *testing.T) {
 	})
 	require.NoError(t, err, "The Agent should reconnect to OVS")
 
-	t.Logf("Waiting for the flow replay to fail and leave OVS without NetworkPolicy logging groups")
+	t.Logf("Waiting for the flow replay to fail")
 	err = wait.PollUntilContextTimeout(context.Background(), time.Second, 30*time.Second, true, func(ctx context.Context) (bool, error) {
-		// Groups disappear during every replay. Wait for the attempt to fail before
-		// removing the fault, so recovery must come from a subsequent retry.
+		// Wait for the attempt to fail before removing the fault, so recovery must come from
+		// a subsequent retry.
 		status, err := getReplayStatus(ctx)
 		return status.failures > initialStatus.failures, err
 	})
 	require.NoError(t, err, "The Agent should report a failed flow replay")
 	n, err := countLoggingGroups()
 	require.NoError(t, err)
-	require.Zero(t, n, "NetworkPolicy logging groups should be deleted by the failed flow replay")
+	require.Equal(t, numLoggingGroups, n, "NetworkPolicy logging groups should be preserved by the failed flow replay")
+	// Nothing listens on this port, so the server refuses connections unless a rule drops them.
+	const anotherPort = 8080
+	require.Equal(t, Rejected, probe(anotherPort), "The server should still be reachable after the failed flow replay")
+	require.Equal(t, Dropped, probe(80), "The ANNP should still be enforced after the failed flow replay")
+
+	t.Logf("Deleting all the groups, which only a successful flow replay can restore")
+	// OVS also deletes the flows which reference the groups. The attempts which fail do not restore
+	// the logging groups, as they are installed after the default flows.
+	_, err = runOVSCommand("ovs-ofctl", "-O", "OpenFlow15", "del-groups", defaultBridgeName)
+	require.NoError(t, err)
+	require.NoError(t, waitForConnectivity(80, Connected, defaultTimeout), "The ANNP should not be enforced without logging groups")
+	n, err = countLoggingGroups()
+	require.NoError(t, err)
+	require.Zero(t, n, "NetworkPolicy logging groups should not be restored while the flow replay fails")
 
 	t.Logf("Removing the flow limit, the Agent should recover without reconnecting to OVS")
 	require.NoError(t, removeFlowLimit())
@@ -297,8 +312,6 @@ func TestFlowReplayRetry(t *testing.T) {
 	require.Equal(t, faultStatus.reconnections, recoveredStatus.reconnections, "The Agent should recover without reconnecting to OVS")
 
 	t.Logf("Creating another ANNP with a Drop rule with logging enabled")
-	// Nothing listens on this port, so the server refuses connections until the rule is enforced.
-	const anotherPort = 8080
 	require.NoError(t, waitForConnectivity(anotherPort, Rejected, defaultTimeout), "Connection should be refused before installing the second ANNP")
 	annp2, err := data.CreateOrUpdateANNP(newDropRuleWithLogging(randName("drop-logged-"), anotherPort))
 	require.NoError(t, err)

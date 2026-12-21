@@ -195,6 +195,8 @@ const (
 )
 
 type OFEntry interface {
+	// Add installs the entry. If the entry already exists, it is replaced in place. In
+	// particular, the flows which reference an existing group or meter are preserved.
 	Add() error
 	Modify() error
 	Delete() error
