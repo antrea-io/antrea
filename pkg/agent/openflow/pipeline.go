@@ -412,6 +412,9 @@ type client struct {
 	cookieAllocator            cookie.Allocator
 	bridge                     binding.Bridge
 	groupIDAllocator           GroupAllocator
+	// orphanedGroups stores the groups which may exist in OVS even though their installation
+	// failed, keyed by group ID. They are not in any group cache, and are deleted by ReplayFlows.
+	orphanedGroups sync.Map
 
 	featurePodConnectivity          *featurePodConnectivity
 	featureService                  *featureService

@@ -612,13 +612,14 @@ func (i *Initializer) initOpenFlowPipeline() error {
 //     last reconnection (see below).
 //
 // A step can fail, e.g. a flow replay can fail part way if OVS is too slow to acknowledge a
-// bundle before it times out. Because ReplayFlows starts by deleting all groups and meters, a
-// failed replay can leave OVS without entries that are never installed again otherwise, such as
-// the NetworkPolicy logging groups, which would cause all subsequent installations of flows
-// referencing them to fail. Failed steps are therefore retried with exponential backoff, with
-// no limit on the number of retries, until they succeed. A step which succeeded is not run again
-// until the next reconnection, which runs all the steps again and resets the backoff. No step is
-// retried while the OpenFlow connection is down, as the next reconnection runs all of them.
+// bundle before it times out. If ovs-vswitchd restarted, a failed replay can leave OVS without
+// entries that are never installed again otherwise, such as the NetworkPolicy logging groups, which
+// would cause all subsequent installations of flows referencing them to fail. Retrying is safe, as
+// ReplayFlows replaces existing entries in place. Failed steps are therefore retried with
+// exponential backoff, with no limit on the number of retries, until they succeed. A step which
+// succeeded is not run again until the next reconnection, which runs all the steps again and resets
+// the backoff. No step is retried while the OpenFlow connection is down, as the next reconnection
+// runs all of them.
 //
 // The flow-restore-wait config is set by start_ovs whenever it starts ovs-vswitchd, which then
 // has empty flow tables. After a reconnection to an ovs-vswitchd which did not restart, there is

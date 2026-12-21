@@ -3058,8 +3058,6 @@ func Test_client_ReplayFlows(t *testing.T) {
 	expectedFlows = append(expectedFlows, replayedFlows...)
 
 	bridge.EXPECT().ResetFlowTableStatus()
-	bridge.EXPECT().DeleteGroupAll().Return(nil).Times(1)
-	bridge.EXPECT().DeleteMeterAll().Return(nil).Times(1)
 
 	actualGroups := make([]string, 0)
 	m.EXPECT().AddOFEntries(gomock.Any()).Do(func(ofEntries []binding.OFEntry) {
@@ -3195,9 +3193,7 @@ func Test_client_ReplayFlowsError(t *testing.T) {
 			require.Equal(t, "PodConnectivity", fc.activatedFeatures[0].getFeatureName())
 
 			bridge.EXPECT().ResetFlowTableStatus()
-			bridge.EXPECT().DeleteGroupAll().Return(nil)
 			if tc.enableMeters {
-				bridge.EXPECT().DeleteMeterAll().Return(nil)
 				// The PacketIn meters are installed by initialize.
 				for _, id := range []binding.MeterIDType{PacketInMeterIDNP, PacketInMeterIDTF, PacketInMeterIDDNS, PacketInMeterIDIGMP} {
 					meter := ovsoftest.NewMockMeter(ctrl)
@@ -3259,6 +3255,64 @@ func Test_client_ReplayFlowsError(t *testing.T) {
 			assert.ErrorContains(t, err, tc.expectedErrString)
 		})
 	}
+}
+
+// Test_client_ReplayFlowsOrphanedGroups verifies that ReplayFlows deletes a group which OVS may have
+// even though its installation failed, unless the group ID has been reused.
+func Test_client_ReplayFlowsOrphanedGroups(t *testing.T) {
+	groupID := binding.GroupIDType(100)
+	endpoints := []proxy.Endpoint{
+		proxy.NewBaseEndpointInfo("10.10.0.100", 80, false, true, false, false, nil, nil),
+	}
+	replay := func(fc *client, bridge *ovsoftest.MockBridge) error {
+		bridge.EXPECT().ResetFlowTableStatus()
+		return fc.ReplayFlows()
+	}
+	// setup returns a client for which the installation of the group timed out, and the cleanup
+	// failed.
+	setup := func(t *testing.T) (*client, *opstest.MockOFEntryOperations, *ovsoftest.MockBridge) {
+		ctrl := gomock.NewController(t)
+		m := opstest.NewMockOFEntryOperations(ctrl)
+		bridge := ovsoftest.NewMockBridge(ctrl)
+		bridge.EXPECT().NewGroup(gomock.Any()).DoAndReturn(binding.NewOFBridge(bridgeName, bridgeMgmtAddr).NewGroup).AnyTimes()
+		bridge.EXPECT().NewGroupTypeAll(gomock.Any()).DoAndReturn(binding.NewOFBridge(bridgeName, bridgeMgmtAddr).NewGroupTypeAll).AnyTimes()
+		fc := newFakeClientWithBridge(m, true, false, config.K8sNode, config.TrafficEncapModeEncap, bridge)
+		t.Cleanup(resetPipelines)
+
+		m.EXPECT().AddOFEntries(gomock.Any()).Return(ofctrl.ErrBundleCommitReplyTimeout)
+		m.EXPECT().DeleteOFEntries(gomock.Any()).Return(ofctrl.ErrBundleReplyTimeout)
+		require.Error(t, fc.InstallServiceGroup(groupID, false, endpoints))
+
+		m.EXPECT().AddOFEntries(gomock.Any()).Return(nil).AnyTimes()
+		m.EXPECT().AddAll(gomock.Any()).Return(nil).AnyTimes()
+		return fc, m, bridge
+	}
+
+	t.Run("deleted by replay", func(t *testing.T) {
+		fc, m, bridge := setup(t)
+		expectDelete := func(err error) {
+			m.EXPECT().DeleteOFEntries(gomock.Len(1)).DoAndReturn(func(entries []binding.OFEntry) error {
+				assert.Equal(t, groupID, entries[0].(binding.Group).GetID())
+				return err
+			})
+		}
+		// A failure is reported, so that the caller retries.
+		expectDelete(ofctrl.ErrBundleCommitReplyTimeout)
+		err := replay(fc, bridge)
+		require.ErrorIs(t, err, ofctrl.ErrBundleCommitReplyTimeout)
+		assert.ErrorContains(t, err, "failed to delete orphaned group 100")
+		expectDelete(nil)
+		require.NoError(t, replay(fc, bridge))
+		// The group is only deleted once.
+		require.NoError(t, replay(fc, bridge))
+	})
+
+	t.Run("group ID reused", func(t *testing.T) {
+		fc, _, bridge := setup(t)
+		require.NoError(t, fc.InstallServiceGroup(groupID, false, endpoints))
+		// DeleteOFEntries is not expected.
+		require.NoError(t, replay(fc, bridge))
+	})
 }
 
 func TestCachedFlowIsDrop(t *testing.T) {

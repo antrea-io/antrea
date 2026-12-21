@@ -27,6 +27,10 @@ var (
 	MaxBucketsPerMessage = 700
 )
 
+// groupCommandAddOrMod is OFPGC15_ADD_OR_MOD, an Open vSwitch extension which creates the group if
+// it does not exist, and modifies it otherwise. It is not defined in libOpenflow.
+const groupCommandAddOrMod = 0x8000
+
 type ofGroup struct {
 	ofctrl *ofctrl.Group
 	bridge *OFBridge
@@ -65,7 +69,9 @@ func (g *ofGroup) GetBundleMessages(entryOper OFOperation) ([]ofctrl.OpenFlowMod
 	var operation int
 	switch entryOper {
 	case AddMessage:
-		operation = openflow15.OFPGC_ADD
+		// OFPGC_ADD fails if the group exists. Deleting the group first would also delete all the
+		// flows which reference it, while modifying it in place preserves them.
+		operation = groupCommandAddOrMod
 	case ModifyMessage:
 		operation = openflow15.OFPGC_MODIFY
 	case DeleteMessage:
@@ -98,7 +104,13 @@ func (g *ofGroup) GetBundleMessages(entryOper OFOperation) ([]ofctrl.OpenFlowMod
 			Buckets:   g.ofctrl.Buckets[start:end],
 		}
 
-		messages = append(messages, groupMessage.GetBundleMessage(operation))
+		message := groupMessage.GetBundleMessage(operation)
+		if operation == groupCommandAddOrMod {
+			// OVS rejects the command with any other value. libOpenflow only sets it for the
+			// standard commands.
+			message.GetMessage().(*openflow15.GroupMod).CommandBucketId = openflow15.OFPG_BUCKET_ALL
+		}
+		messages = append(messages, message)
 	}
 	return messages, nil
 }

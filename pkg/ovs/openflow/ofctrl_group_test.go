@@ -165,3 +165,62 @@ func TestBucketBuilder(t *testing.T) {
 		})
 	}
 }
+
+func TestGroupGetBundleMessages(t *testing.T) {
+	defer func(n int) { MaxBucketsPerMessage = n }(MaxBucketsPerMessage)
+	MaxBucketsPerMessage = 2
+
+	type message struct {
+		command         uint16
+		commandBucketID uint32
+		numBuckets      int
+	}
+	testCases := []struct {
+		name             string
+		operation        OFOperation
+		expectedMessages []message
+	}{
+		{
+			name:      "Add",
+			operation: AddMessage,
+			expectedMessages: []message{
+				{0x8000, openflow15.OFPG_BUCKET_ALL, 2},
+				{openflow15.OFPGC_INSERT_BUCKET, openflow15.OFPG_BUCKET_LAST, 1},
+			},
+		},
+		{
+			name:      "Modify",
+			operation: ModifyMessage,
+			expectedMessages: []message{
+				{openflow15.OFPGC_MODIFY, openflow15.OFPG_BUCKET_ALL, 2},
+				{openflow15.OFPGC_INSERT_BUCKET, openflow15.OFPG_BUCKET_LAST, 1},
+			},
+		},
+		{
+			name:      "Delete",
+			operation: DeleteMessage,
+			expectedMessages: []message{
+				{openflow15.OFPGC_DELETE, openflow15.OFPG_BUCKET_ALL, 0},
+			},
+		},
+	}
+	for _, tc := range testCases {
+		t.Run(tc.name, func(t *testing.T) {
+			var g Group = &ofGroup{ofctrl: &ofctrl.Group{ID: 1, GroupType: ofctrl.GroupSelect}}
+			for range 3 {
+				g = g.Bucket().Weight(100).ResubmitToTable(tableID1).Done()
+			}
+			msgs, err := g.GetBundleMessages(tc.operation)
+			require.NoError(t, err)
+			var messages []message
+			for _, msg := range msgs {
+				groupMod := msg.GetMessage().(*openflow15.GroupMod)
+				// Marshalling sets the command bucket ID for the standard commands.
+				_, err := groupMod.MarshalBinary()
+				require.NoError(t, err)
+				messages = append(messages, message{groupMod.Command, groupMod.CommandBucketId, len(groupMod.Buckets)})
+			}
+			assert.Equal(t, tc.expectedMessages, messages)
+		})
+	}
+}
