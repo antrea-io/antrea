@@ -546,3 +546,37 @@ func TestRamStoreWatchTimeout(t *testing.T) {
 		assert.Equal(t, 1, store.GetWatchersNum(), "unexpected watchers number")
 	})
 }
+
+func TestStopWatchersByField(t *testing.T) {
+	store := NewStore(cache.MetaNamespaceKeyFunc, cache.Indexers{}, testGenEvent, testSelectFunc, func() runtime.Object { return new(v1.Pod) })
+	defer store.Stop()
+
+	wNode1, err := store.Watch(context.Background(), "", labels.Everything(), fields.OneTermEqualSelector("nodeName", "node1"))
+	require.NoError(t, err)
+	defer wNode1.Stop()
+	<-wNode1.ResultChan()
+
+	wNode2, err := store.Watch(context.Background(), "", labels.Everything(), fields.OneTermEqualSelector("nodeName", "node2"))
+	require.NoError(t, err)
+	defer wNode2.Stop()
+	<-wNode2.ResultChan()
+
+	wAll, err := store.Watch(context.Background(), "", labels.Everything(), fields.Everything())
+	require.NoError(t, err)
+	defer wAll.Stop()
+	<-wAll.ResultChan()
+
+	require.Equal(t, 3, store.GetWatchersNum())
+
+	store.StopWatchersByField("nodeName", "node1")
+
+	assert.Equal(t, 2, store.GetWatchersNum())
+	select {
+	case _, ok := <-wNode1.ResultChan():
+		assert.False(t, ok, "expected node1 watcher channel to be closed")
+	case <-time.After(time.Second):
+		t.Fatal("timed out waiting for node1 watcher channel to close")
+	}
+	assert.False(t, isClosed(wNode2.(*storeWatcher).done), "node2 watcher should remain active")
+	assert.False(t, isClosed(wAll.(*storeWatcher).done), "unfiltered watcher should remain active")
+}

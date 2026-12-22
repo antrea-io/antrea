@@ -18,6 +18,7 @@ import (
 	"context"
 	"time"
 
+	corev1 "k8s.io/api/core/v1"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
@@ -28,6 +29,7 @@ import (
 	"k8s.io/client-go/informers"
 	coreinformers "k8s.io/client-go/informers/core/v1"
 	"k8s.io/client-go/kubernetes"
+	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
 	"k8s.io/kube-aggregator/pkg/client/clientset_generated/clientset"
 
@@ -282,6 +284,16 @@ func (c completedConfig) New() (*APIServer, error) {
 		return nil, err
 	}
 	installHandlers(c.extraConfig, s.GenericAPIServer)
+	if err := registerNodeDeleteWatcherCleanup(
+		c.extraConfig.nodeInformer,
+		c.extraConfig.addressGroupStore,
+		c.extraConfig.appliedToGroupStore,
+		c.extraConfig.networkPolicyStore,
+		c.extraConfig.egressGroupStore,
+		c.extraConfig.bundleCollectionStore,
+	); err != nil {
+		return nil, err
+	}
 
 	return s, nil
 }
@@ -398,4 +410,31 @@ func DefaultCAConfig() *certificate.CAConfig {
 		ServiceName:                  apis.AntreaServiceName,
 		PairName:                     "antrea-controller",
 	}
+}
+
+// registerNodeDeleteWatcherCleanup proactively stops controlplane watches scoped to a deleted Node
+// so orphaned connections do not wait for TCP retransmission timeouts to close.
+func registerNodeDeleteWatcherCleanup(nodeInformer coreinformers.NodeInformer, stores ...storage.Interface) error {
+	onDelete := func(obj interface{}) {
+		node, ok := obj.(*corev1.Node)
+		if !ok {
+			tombstone, ok := obj.(cache.DeletedFinalStateUnknown)
+			if !ok {
+				klog.ErrorS(nil, "Unexpected object in Node delete handler for watcher cleanup", "obj", obj)
+				return
+			}
+			node, ok = tombstone.Obj.(*corev1.Node)
+			if !ok {
+				klog.ErrorS(nil, "Unexpected tombstone object in Node delete handler for watcher cleanup", "obj", tombstone.Obj)
+				return
+			}
+		}
+		for _, s := range stores {
+			s.StopWatchersByField("nodeName", node.Name)
+		}
+	}
+	_, err := nodeInformer.Informer().AddEventHandler(cache.ResourceEventHandlerFuncs{
+		DeleteFunc: onDelete,
+	})
+	return err
 }

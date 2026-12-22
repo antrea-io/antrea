@@ -111,5 +111,9 @@ type Interface interface {
 	// GetWatchersNum gets the number of watchers for the store.
 	GetWatchersNum() int
 
+	// StopWatchersByField stops all active watchers whose field selector has an exact match
+	// for the given field and value.
+	StopWatchersByField(field, value string)
+
 	Stop()
 }

@@ -283,6 +283,31 @@ func (s *store) GetWatchersNum() int {
 	return len(s.watchers)
 }
 
+// StopWatchersByField stops all active watchers whose field selector has an exact match
+// for the given field and value.
+func (s *store) StopWatchersByField(field, value string) {
+	var matchingWatchers []*storeWatcher
+	func() {
+		s.watcherMutex.RLock()
+		defer s.watcherMutex.RUnlock()
+
+		for _, w := range s.watchers {
+			if w.selectors.Field == nil {
+				continue
+			}
+			if v, ok := w.selectors.Field.RequiresExactMatch(field); ok && v == value {
+				matchingWatchers = append(matchingWatchers, w)
+			}
+		}
+	}()
+
+	// Stop matching watchers outside watcherMutex since watcher.Stop acquires the lock.
+	for _, w := range matchingWatchers {
+		klog.V(2).InfoS("Stopping watcher for matching field selector", "field", field, "value", value, "selectors", w.selectors)
+		w.Stop()
+	}
+}
+
 func forgetWatcher(s *store, index int) func() {
 	return func() {
 		s.watcherMutex.Lock()
