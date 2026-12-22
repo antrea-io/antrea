@@ -53,6 +53,7 @@ import (
 )
 
 const (
+	watchStartTimeout = 10 * time.Second
 	// How long to wait before retrying the processing of a network policy change.
 	minRetryDelay = 5 * time.Second
 	maxRetryDelay = 300 * time.Second
@@ -299,12 +300,12 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 
 	c.networkPolicyWatcher = &watcher{
 		objectType: "NetworkPolicy",
-		watchFunc: func() (watch.Interface, error) {
+		watchFunc: func(ctx context.Context) (watch.Interface, error) {
 			antreaClient, err := c.antreaClientProvider.GetAntreaClient()
 			if err != nil {
 				return nil, err
 			}
-			return antreaClient.ControlplaneV1beta2().NetworkPolicies().Watch(context.TODO(), options)
+			return antreaClient.ControlplaneV1beta2().NetworkPolicies().Watch(ctx, options)
 		},
 		AddFunc: func(obj runtime.Object) error {
 			policy, ok := obj.(*v1beta2.NetworkPolicy)
@@ -402,12 +403,12 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 
 	c.appliedToGroupWatcher = &watcher{
 		objectType: "AppliedToGroup",
-		watchFunc: func() (watch.Interface, error) {
+		watchFunc: func(ctx context.Context) (watch.Interface, error) {
 			antreaClient, err := c.antreaClientProvider.GetAntreaClient()
 			if err != nil {
 				return nil, err
 			}
-			return antreaClient.ControlplaneV1beta2().AppliedToGroups().Watch(context.TODO(), options)
+			return antreaClient.ControlplaneV1beta2().AppliedToGroups().Watch(ctx, options)
 		},
 		AddFunc: func(obj runtime.Object) error {
 			group, ok := obj.(*v1beta2.AppliedToGroup)
@@ -473,12 +474,12 @@ func NewNetworkPolicyController(antreaClientGetter client.AntreaClientProvider,
 
 	c.addressGroupWatcher = &watcher{
 		objectType: "AddressGroup",
-		watchFunc: func() (watch.Interface, error) {
+		watchFunc: func(ctx context.Context) (watch.Interface, error) {
 			antreaClient, err := c.antreaClientProvider.GetAntreaClient()
 			if err != nil {
 				return nil, err
 			}
-			return antreaClient.ControlplaneV1beta2().AddressGroups().Watch(context.TODO(), options)
+			return antreaClient.ControlplaneV1beta2().AddressGroups().Watch(ctx, options)
 		},
 		AddFunc: func(obj runtime.Object) error {
 			group, ok := obj.(*v1beta2.AddressGroup)
@@ -1021,7 +1022,7 @@ type watcher struct {
 	// objectType is the type of objects being watched, used for logging.
 	objectType string
 	// watchFunc is the function that starts the watch.
-	watchFunc func() (watch.Interface, error)
+	watchFunc func(ctx context.Context) (watch.Interface, error)
 	// AddFunc is the function that handles added event.
 	AddFunc func(obj runtime.Object) error
 	// UpdateFunc is the function that handles modified event.
@@ -1083,7 +1084,12 @@ func (w *watcher) onFullSync() {
 
 func (w *watcher) watch() {
 	klog.InfoS("Starting watch", "objectType", w.objectType)
-	watcher, err := w.watchFunc()
+	// Limit connection setup while keeping an established watch alive.
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	timer := time.AfterFunc(watchStartTimeout, cancel)
+	watcher, err := w.watchFunc(ctx)
+	timer.Stop()
 	if err != nil {
 		klog.ErrorS(err, "Failed to start watch", "objectType", w.objectType)
 		w.fallback()
