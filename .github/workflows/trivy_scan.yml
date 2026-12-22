@@ -40,6 +40,10 @@ jobs:
         docker pull antrea/antrea-agent-ubuntu:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
         docker pull antrea/antrea-controller-ubuntu:latest
         docker pull antrea/antrea-controller-ubuntu:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
+        docker pull antrea/antrea-mc-controller:latest
+        docker pull antrea/antrea-mc-controller:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
+        docker pull antrea/flow-aggregator:latest
+        docker pull antrea/flow-aggregator:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
     - name: Install Trivy
       uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567  # v0.3.1
     - name: Get current UTC date
@@ -110,6 +114,48 @@ jobs:
     - name: Show Trivy vulnerability scan report of latest antrea-controller Docker image
       if: ${{ always() && steps.pull.conclusion == 'success' }}
       run: cat trivy.controller.latest.txt || true
+    - name: Run Trivy vulnerability scanner on latest antrea-mc-controller Docker image
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+      # we cannot use .trivy.yml as we need to override some config parameters
+      # and that is not supported by aquasecurity/trivy-action
+      with:
+        scan-type: 'image'
+        image-ref: 'antrea/antrea-mc-controller:latest'
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: 'CRITICAL,HIGH'
+        format: 'table'
+        output: 'trivy.mc-controller.latest.txt'
+        skip-setup-trivy: true
+        cache: 'false'
+      env:
+        TRIVY_SKIP_DB_UPDATE: true
+        TRIVY_SKIP_JAVA_DB_UPDATE: true
+    - name: Show Trivy vulnerability scan report of latest antrea-mc-controller Docker image
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      run: cat trivy.mc-controller.latest.txt || true
+    - name: Run Trivy vulnerability scanner on latest flow-aggregator Docker image
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+      # we cannot use .trivy.yml as we need to override some config parameters
+      # and that is not supported by aquasecurity/trivy-action
+      with:
+        scan-type: 'image'
+        image-ref: 'antrea/flow-aggregator:latest'
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: 'CRITICAL,HIGH'
+        format: 'table'
+        output: 'trivy.flow-aggregator.latest.txt'
+        skip-setup-trivy: true
+        cache: 'false'
+      env:
+        TRIVY_SKIP_DB_UPDATE: true
+        TRIVY_SKIP_JAVA_DB_UPDATE: true
+    - name: Show Trivy vulnerability scan report of latest flow-aggregator Docker image
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      run: cat trivy.flow-aggregator.latest.txt || true
     - name: Run Trivy vulnerability scanner on antrea-agent Docker image for latest released version
       if: ${{ always() && steps.pull.conclusion == 'success' }}
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
@@ -148,6 +194,44 @@ jobs:
     - name: Show Trivy vulnerability scan report of latest released antrea-controller Docker image
       if: ${{ always() && steps.pull.conclusion == 'success' }}
       run: cat trivy.controller.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt || true
+    - name: Run Trivy vulnerability scanner on antrea-mc-controller Docker image for latest released version
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+      with:
+        scan-type: 'image'
+        image-ref: 'antrea/antrea-mc-controller:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}'
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: 'CRITICAL,HIGH'
+        format: 'table'
+        output: 'trivy.mc-controller.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt'
+        skip-setup-trivy: true
+        cache: 'false'
+      env:
+        TRIVY_SKIP_DB_UPDATE: true
+        TRIVY_SKIP_JAVA_DB_UPDATE: true
+    - name: Show Trivy vulnerability scan report of latest released antrea-mc-controller Docker image
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      run: cat trivy.mc-controller.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt || true
+    - name: Run Trivy vulnerability scanner on flow-aggregator Docker image for latest released version
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+      with:
+        scan-type: 'image'
+        image-ref: 'antrea/flow-aggregator:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}'
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: 'CRITICAL,HIGH'
+        format: 'table'
+        output: 'trivy.flow-aggregator.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt'
+        skip-setup-trivy: true
+        cache: 'false'
+      env:
+        TRIVY_SKIP_DB_UPDATE: true
+        TRIVY_SKIP_JAVA_DB_UPDATE: true
+    - name: Show Trivy vulnerability scan report of latest released flow-aggregator Docker image
+      if: ${{ always() && steps.pull.conclusion == 'success' }}
+      run: cat trivy.flow-aggregator.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt || true
     - name: Upload Trivy scan reports
       if: ${{ always() && steps.pull.conclusion == 'success' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
