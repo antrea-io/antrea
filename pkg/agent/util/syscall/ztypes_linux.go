@@ -1,5 +1,6 @@
-//go:build linux
+//go:build linux && (arm64 || amd64)
 // +build linux
+// +build arm64 amd64
 
 // Copyright 2021 Antrea Authors
 //
@@ -49,18 +50,19 @@ type Vifctl struct {
 	Rmt_addr    [4]byte /* in_addr */
 }
 
-// SiocSgReq is the Golang version of Linux kernel struct sioc_sg_req.
+// SiocSgReq is the Golang version of Linux kernel struct sioc_sg_req on 64-bit Linux.
 // Please check https://github.com/torvalds/linux/blob/master/include/uapi/linux/mroute.h#L92.
-// The struct encodes the packet count and byte count of a multicast route
-// identified by Src(source) and Grp(group).
-type SiocSgReq = struct {
+// Note that pktcnt, bytecnt, and wrong_if are "unsigned long" in the kernel UAPI, which are
+// 64-bit (8 bytes each, total struct size 32 bytes) on LP64 Linux architectures (amd64/arm64).
+type SiocSgReq struct {
 	Src      [4]byte /* in_addr */
 	Grp      [4]byte /* in_addr */
-	Pktcnt   uint32
-	Bytecnt  uint32
-	Wrong_if uint32 /* number wrong of iif hits */
+	Pktcnt   uint64
+	Bytecnt  uint64
+	Wrong_if uint64 /* number wrong of iif hits */
 }
 
 const SizeofMfcctl = 0x3c
 const SizeofVifctl = 0x10
+const SizeofSiocSgReq = 0x20
 const SizeofIgmpmsg = 0x14

@@ -19,8 +19,24 @@
 package syscall
 
 import (
+	"runtime"
 	"syscall"
 	"unsafe"
+)
+
+// Compile-time assertions verifying Go struct sizes match the Linux kernel UAPI sizes.
+var (
+	_ [SizeofMfcctl - unsafe.Sizeof(Mfcctl{})]byte
+	_ [unsafe.Sizeof(Mfcctl{}) - SizeofMfcctl]byte
+	_ [SizeofVifctl - unsafe.Sizeof(Vifctl{})]byte
+	_ [unsafe.Sizeof(Vifctl{}) - SizeofVifctl]byte
+	_ [SizeofSiocSgReq - unsafe.Sizeof(SiocSgReq{})]byte
+	_ [unsafe.Sizeof(SiocSgReq{}) - SizeofSiocSgReq]byte
+)
+
+var (
+	setsockoptFunc = setsockopt
+	ioctlPtrFunc   = ioctlPtr
 )
 
 // setsockopt is modified from https://github.com/golang/sys/blob/5a964db013201115fcba5c3d31ade965d0969335/unix/zsyscall_linux_amd64.go#L520.
@@ -28,6 +44,7 @@ import (
 // Change of build tag directly may won't work.
 func setsockopt(s int, level int, name int, val unsafe.Pointer, vallen uintptr) (err error) {
 	_, _, e1 := syscall.Syscall6(syscall.SYS_SETSOCKOPT, uintptr(s), uintptr(level), uintptr(name), uintptr(val), uintptr(vallen), 0)
+	runtime.KeepAlive(val)
 	if e1 != 0 {
 		return e1
 	}
@@ -36,6 +53,7 @@ func setsockopt(s int, level int, name int, val unsafe.Pointer, vallen uintptr) 
 
 func ioctlPtr(fd int, req uint, arg unsafe.Pointer) (err error) {
 	_, _, e1 := syscall.Syscall(syscall.SYS_IOCTL, uintptr(fd), uintptr(req), uintptr(arg))
+	runtime.KeepAlive(arg)
 	if e1 != 0 {
 		return e1
 	}
@@ -43,13 +61,19 @@ func ioctlPtr(fd int, req uint, arg unsafe.Pointer) (err error) {
 }
 
 func SetsockoptMfcctl(fd, level, opt int, mfcctl *Mfcctl) error {
-	return setsockopt(fd, level, opt, unsafe.Pointer(mfcctl), SizeofMfcctl)
+	err := setsockoptFunc(fd, level, opt, unsafe.Pointer(mfcctl), SizeofMfcctl)
+	runtime.KeepAlive(mfcctl)
+	return err
 }
 
 func SetsockoptVifctl(fd, level, opt int, vifctl *Vifctl) error {
-	return setsockopt(fd, level, opt, unsafe.Pointer(vifctl), SizeofVifctl)
+	err := setsockoptFunc(fd, level, opt, unsafe.Pointer(vifctl), SizeofVifctl)
+	runtime.KeepAlive(vifctl)
+	return err
 }
 
 func IoctlGetSiocSgReq(fd int, siocsgreq *SiocSgReq) error {
-	return ioctlPtr(fd, SIOCGETSGCNT, unsafe.Pointer(siocsgreq))
+	err := ioctlPtrFunc(fd, SIOCGETSGCNT, unsafe.Pointer(siocsgreq))
+	runtime.KeepAlive(siocsgreq)
+	return err
 }
