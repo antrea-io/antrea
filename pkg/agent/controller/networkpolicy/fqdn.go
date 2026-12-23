@@ -16,18 +16,22 @@ package networkpolicy
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"os"
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
+	"syscall"
 	"time"
 
 	"antrea.io/libOpenflow/protocol"
 	"antrea.io/ofnet/ofctrl"
 	"github.com/miekg/dns"
-	"k8s.io/apimachinery/pkg/util/errors"
+	"golang.org/x/time/rate"
+	utilerrors "k8s.io/apimachinery/pkg/util/errors"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 	"k8s.io/utils/clock"
@@ -45,6 +49,11 @@ const (
 
 	ruleRealizationTimeout = 2 * time.Second
 	dnsRequestTimeout      = 10 * time.Second
+	// dnsErrorLogBurst and dnsErrorLogInterval allow small bursts of distinct FQDN
+	// DNS failures to be logged individually while rate-limiting error storms (e.g.
+	// during a cluster DNS outage) to one Error log per interval.
+	dnsErrorLogInterval = 10 * time.Second
+	dnsErrorLogBurst    = 5
 )
 
 // fqdnSelectorItem is a selector that selects FQDNs,
@@ -172,6 +181,9 @@ type fqdnController struct {
 	ipv4Enabled           bool
 	ipv6Enabled           bool
 	gwPort                uint32
+	dnsErrorLogLimiter    *rate.Limiter
+	dnsErrorSuppressed    atomic.Int64
+
 	// clock allows injecting a custom (fake) clock in unit tests.
 	clock clock.Clock
 }
@@ -189,6 +201,7 @@ func newFQDNController(client openflow.Client, allocator *idAllocator, dnsServer
 		ipv4Enabled:            v4Enabled,
 		ipv6Enabled:            v6Enabled,
 		gwPort:                 gwPort,
+		dnsErrorLogLimiter:     rate.NewLimiter(rate.Every(dnsErrorLogInterval), dnsErrorLogBurst),
 		clock:                  clock,
 		minTTL:                 fqdnCacheMinTTL,
 	}
@@ -767,13 +780,39 @@ func (f *fqdnController) worker(stopCh <-chan struct{}) {
 		err := f.makeDNSRequest(ctx, entry.fqdn)
 		cancel()
 		if err != nil {
-			klog.ErrorS(err, "Error syncing FQDN, retrying", "fqdn", entry.fqdn)
+			f.logDNSSyncError(entry.fqdn, err)
 		}
 		// This reschedules the query on failure, and is a no-op if the FQDN stopped
 		// being tracked while the query was in flight, in which case the query is simply
 		// not made again.
 		f.fqdnCache.doneQuerying(entry, err)
 	}
+}
+
+const dnsEPERMHint = "UDP write rejected locally (EPERM), check DNS Service endpoints or host firewall"
+
+func (f *fqdnController) prepareDNSSyncErrorLog(fqdn string, err error) (bool, []any) {
+	keysAndValues := []any{"fqdn", fqdn}
+	if errors.Is(err, syscall.EPERM) {
+		keysAndValues = append(keysAndValues, "hint", dnsEPERMHint)
+	}
+	if !f.dnsErrorLogLimiter.AllowN(f.clock.Now(), 1) {
+		f.dnsErrorSuppressed.Add(1)
+		return false, keysAndValues
+	}
+	if suppressed := f.dnsErrorSuppressed.Swap(0); suppressed > 0 {
+		keysAndValues = append(keysAndValues, "suppressedErrorsSinceLastLog", suppressed)
+	}
+	return true, keysAndValues
+}
+
+func (f *fqdnController) logDNSSyncError(fqdn string, err error) {
+	logAtError, keysAndValues := f.prepareDNSSyncErrorLog(fqdn, err)
+	if !logAtError {
+		klog.V(2).ErrorS(err, "Error syncing FQDN, retrying", keysAndValues...)
+		return
+	}
+	klog.ErrorS(err, "Error syncing FQDN, retrying", keysAndValues...)
 }
 
 func (f *fqdnController) lookupIP(ctx context.Context, fqdn string) error {
@@ -808,7 +847,7 @@ func (f *fqdnController) lookupIP(ctx context.Context, fqdn string) error {
 		}
 	}
 
-	return errors.NewAggregate(errs)
+	return utilerrors.NewAggregate(errs)
 }
 
 // makeDNSRequest makes a proactive query for a FQDN to the coreDNS service.
@@ -848,7 +887,7 @@ func (f *fqdnController) makeDNSRequest(ctx context.Context, fqdn string) error 
 			errs = append(errs, fmt.Errorf("DNS request failed for IPv6: %w", err))
 		}
 	}
-	return errors.NewAggregate(errs)
+	return utilerrors.NewAggregate(errs)
 }
 
 // HandlePacketIn implements openflow.PacketInHandler

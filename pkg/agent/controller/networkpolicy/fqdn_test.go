@@ -18,6 +18,7 @@ import (
 	"context"
 	"fmt"
 	"net"
+	"syscall"
 	"testing"
 	"time"
 
@@ -1848,4 +1849,50 @@ func TestParseDNSResponseOnFQDNCacheMinTTL(t *testing.T) {
 			assert.Equal(t, expectedExpirationTime, responseIPs[testIPv6].expirationTime)
 		})
 	}
+}
+
+func TestPrepareDNSSyncErrorLog(t *testing.T) {
+	currentTime := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
+	fakeClock := newFakeClock(currentTime)
+	controller := gomock.NewController(t)
+	f, _ := newMockFQDNController(t, controller, nil, fakeClock, 0)
+
+	sampleErr := fmt.Errorf("DNS request failed")
+	epermErr := fmt.Errorf("DNS request failed for IPv4: %w", syscall.EPERM)
+
+	// Initial burst up to dnsErrorLogBurst logs every FQDN at Error level without suppression.
+	logAtError, kvs := f.prepareDNSSyncErrorLog("burst-0.example.com", epermErr)
+	assert.True(t, logAtError)
+	assert.Equal(t, []any{"fqdn", "burst-0.example.com", "hint", dnsEPERMHint}, kvs)
+
+	for i := 1; i < dnsErrorLogBurst; i++ {
+		fqdn := fmt.Sprintf("burst-%d.example.com", i)
+		logAtError, kvs = f.prepareDNSSyncErrorLog(fqdn, sampleErr)
+		assert.True(t, logAtError)
+		assert.Equal(t, []any{"fqdn", fqdn}, kvs)
+	}
+
+	// Excess errors before the next token refills are suppressed, counted, and still include the EPERM hint.
+	logAtError, kvs = f.prepareDNSSyncErrorLog("storm-0.example.com", epermErr)
+	assert.False(t, logAtError)
+	assert.Equal(t, []any{"fqdn", "storm-0.example.com", "hint", dnsEPERMHint}, kvs)
+
+	logAtError, kvs = f.prepareDNSSyncErrorLog("storm-1.example.com", sampleErr)
+	assert.False(t, logAtError)
+	assert.Equal(t, []any{"fqdn", "storm-1.example.com"}, kvs)
+
+	logAtError, kvs = f.prepareDNSSyncErrorLog("storm-2.example.com", sampleErr)
+	assert.False(t, logAtError)
+	assert.Equal(t, []any{"fqdn", "storm-2.example.com"}, kvs)
+
+	// Advancing past dnsErrorLogInterval allows one Error log with the suppressed count and resets it.
+	fakeClock.Step(dnsErrorLogInterval)
+	logAtError, kvs = f.prepareDNSSyncErrorLog("after-interval.example.com", epermErr)
+	assert.True(t, logAtError)
+	assert.Equal(t, []any{"fqdn", "after-interval.example.com", "hint", dnsEPERMHint, "suppressedErrorsSinceLastLog", int64(3)}, kvs)
+
+	fakeClock.Step(dnsErrorLogInterval)
+	logAtError, kvs = f.prepareDNSSyncErrorLog("next-interval.example.com", sampleErr)
+	assert.True(t, logAtError)
+	assert.Equal(t, []any{"fqdn", "next-interval.example.com"}, kvs)
 }
