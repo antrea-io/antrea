@@ -90,14 +90,14 @@ func NewCIDRAllocator(cidr *net.IPNet, reservedIPs []net.IP) (*SingleIPAllocator
 func NewIPRangeAllocator(startIP, endIP net.IP, reservedIPs ...net.IP) (*SingleIPAllocator, error) {
 	ipRangeStr := fmt.Sprintf("%s-%s", startIP.String(), endIP.String())
 	base := utilnet.BigForIP(startIP)
-	offset := big.NewInt(0).Sub(utilnet.BigForIP(endIP), base).Int64()
-	if offset < 0 {
+	offset := new(big.Int).Sub(utilnet.BigForIP(endIP), base)
+	if offset.Sign() < 0 {
 		return nil, fmt.Errorf("invalid IP range %s", ipRangeStr)
 	}
-	max := offset + 1
-	// In case a big range occupies too much memory, allow at most 65536 IP for each ipset.
-	if max > 65536 {
-		max = 65536
+	// Apply the capacity limit before converting the offset to avoid overflowing on large IPv6 ranges.
+	max := int64(65536)
+	if offset.Cmp(big.NewInt(max)) < 0 {
+		max = offset.Int64() + 1
 	}
 
 	allocator := &SingleIPAllocator{

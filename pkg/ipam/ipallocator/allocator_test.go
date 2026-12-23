@@ -38,6 +38,28 @@ func newIPRangeAllocator(start, end string) *SingleIPAllocator {
 	return allocator
 }
 
+func TestNewIPRangeAllocatorLargeIPv6Ranges(t *testing.T) {
+	tests := []struct {
+		name  string
+		start string
+		end   string
+	}{
+		{name: "IPv6 /64-sized range", start: "fd00:64::", end: "fd00:64::ffff:ffff:ffff:ffff"},
+		{name: "IPv6 /65-sized range", start: "fd00:65::", end: "fd00:65::7fff:ffff:ffff:ffff"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			start := net.ParseIP(tt.start)
+			allocator, err := NewIPRangeAllocator(start, net.ParseIP(tt.end))
+			require.NoError(t, err)
+			assert.Equal(t, 65536, allocator.Total())
+			ip, err := allocator.AllocateNext()
+			require.NoError(t, err)
+			assert.Equal(t, start, ip)
+		})
+	}
+}
+
 func TestAllocateNext(t *testing.T) {
 	tests := []struct {
 		name        string
