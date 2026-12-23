@@ -293,6 +293,7 @@ var (
 	ControllerGates = sets.New(
 		AdminNetworkPolicy,
 		AntreaIPAM,
+		AntreaNodeConfig,
 		AntreaPolicy,
 		ClusterNetworkPolicy,
 		Egress,
