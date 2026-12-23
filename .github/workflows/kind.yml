@@ -467,7 +467,8 @@ jobs:
       run: |
         mkdir log
         mkdir test-e2e-ipv6-ds-coverage
-        ANTREA_LOG_DIR=$PWD/log ANTREA_COV_DIR=$PWD/test-e2e-ipv6-ds-coverage ./ci/kind/test-e2e-kind.sh --encap-mode encap --ip-family dual --coverage
+        ANTREA_LOG_DIR=$PWD/log ANTREA_COV_DIR=$PWD/test-e2e-ipv6-ds-coverage ./ci/kind/test-e2e-kind.sh \
+          --encap-mode encap --ip-family dual --coverage --extra-vlan
     - name: Tar coverage files
       run: tar -czf test-e2e-ipv6-ds-coverage.tar.gz test-e2e-ipv6-ds-coverage
     - name: Upload coverage for test-e2e-ipv6-ds-coverage

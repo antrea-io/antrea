@@ -47,8 +47,7 @@ const (
 	hopLimit = 255
 )
 
-// NeighborAdvertisement sends an unsolicited Neighbor Advertisement ICMPv6 multicast packet,
-// over interface 'iface' from 'srcIP', announcing a given IPv6 address('srcIP') to all IPv6 nodes as per RFC4861.
+// NeighborAdvertisement announces srcIP to all IPv6 nodes on iface using an unsolicited Neighbor Advertisement.
 func NeighborAdvertisement(srcIP net.IP, iface *net.Interface) error {
 	if !utilnet.IsIPv6(srcIP) {
 		return fmt.Errorf("invalid IPv6 address: %v", srcIP)
@@ -65,11 +64,18 @@ func NeighborAdvertisement(srcIP net.IP, iface *net.Interface) error {
 	}
 	defer syscall.Close(sockInet6)
 
-	syscall.SetsockoptInt(sockInet6, syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_HOPS, hopLimit)
+	if err := syscall.SetsockoptInt(sockInet6, syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_HOPS, hopLimit); err != nil {
+		return err
+	}
+	// Only peers on the link need to receive this announcement.
+	if err := syscall.SetsockoptInt(sockInet6, syscall.IPPROTO_IPV6, syscall.IPV6_MULTICAST_LOOP, 0); err != nil {
+		return err
+	}
 
 	var r [16]byte
 	copy(r[:], net.IPv6linklocalallnodes.To16())
-	toSockAddrInet6 := syscall.SockaddrInet6{Addr: r}
+	// Scope the link-local multicast destination to the interface being advertised on.
+	toSockAddrInet6 := syscall.SockaddrInet6{Addr: r, ZoneId: uint32(iface.Index)}
 	if err := syscall.Sendto(sockInet6, mb, 0, &toSockAddrInet6); err != nil {
 		return err
 	}
