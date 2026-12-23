@@ -797,8 +797,6 @@ func TestConfigurePodSecondaryNetwork(t *testing.T) {
 			networkType: vlanNetworkType,
 			draining:    true,
 			expectedCalls: func(mockIPAM *podwatchtesting.MockIPAMAllocator, mockIC *podwatchtesting.MockInterfaceConfigurator) {
-				mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner, gomock.Any()).Return(testIPAMResult("148.14.24.100/24", 0), nil)
-				mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner).Return(nil)
 			},
 			expectedErr: "OVS bridge br-old is draining",
 		},
@@ -808,8 +806,6 @@ func TestConfigurePodSecondaryNetwork(t *testing.T) {
 			draining:       true,
 			noBridgeClient: true,
 			expectedCalls: func(mockIPAM *podwatchtesting.MockIPAMAllocator, mockIC *podwatchtesting.MockInterfaceConfigurator) {
-				mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner, gomock.Any()).Return(testIPAMResult("148.14.24.100/24", 0), nil)
-				mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner).Return(nil)
 			},
 			// The nil check must come before the draining check, otherwise the
 			// draining error message would dereference a nil bridge client.
@@ -3051,7 +3047,7 @@ func TestPodControllerRunCleansUpStaleIPsBeforeWorkers(t *testing.T) {
 	assert.True(t, allocatedAfterRelease.Load(), "stale IP cleanup must complete before workers allocate new IPs")
 }
 
-func TestStartupStaleIPCleanup(t *testing.T) {
+func TestCleanUpStaleIPAddressesOnStartup(t *testing.T) {
 	localPod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: testNamespace, UID: "local-pod-uid"},
 		Spec:       corev1.PodSpec{NodeName: testNode},
@@ -3115,7 +3111,7 @@ func TestStartupStaleIPCleanup(t *testing.T) {
 				mockIPAM.EXPECT().SecondaryNetworkRelease(owner).Return(tt.releaseErr)
 			}
 
-			pc.cleanUpStaleIPAddressesInternal(false)
+			pc.cleanUpStaleIPAddressesOnStartup()
 
 			if tt.expectRetained {
 				assert.Contains(t, pc.staleIPAllocations, staleKey)
@@ -3134,6 +3130,43 @@ func TestStartupStaleIPCleanup(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestPreserveActiveVLANAllocationWithoutBridge(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	pc, _, _, _ := testPodController(ctrl)
+	pc.nodeConfig.Name = testNode
+	pc.ovsBridgeClient = nil
+
+	pod, _ := testPod(podName, containerID, podIP, netdefv1.NetworkSelectionElement{
+		Name: networkName, InterfaceRequest: interfaceName,
+	})
+	pod.Spec.NodeName = testNode
+
+	owner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: interfaceName,
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{{
+			IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: owner},
+		}}},
+	}
+
+	require.NoError(t, pc.podInformer.GetIndexer().Add(pod))
+	require.NoError(t, pc.ipPoolInformer.Informer().GetIndexer().Add(pool))
+	_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(
+		t.Context(), testNetwork(networkName, vlanNetworkType), metav1.CreateOptions{})
+	require.NoError(t, err)
+	pc.primaryInterfaceStore.AddInterface(interfacestore.NewContainerInterface(
+		"host-primary", containerID, podName, testNamespace, "eth0", containerNetNS(containerID), nil, nil, 0))
+	pc.initializeCNICache()
+
+	// Bridge initialization failed and is retrying: ovsBridgeClient is nil and interfaceStore is empty.
+	// Neither startup cleanup nor worker sync may allocate or release the active sandbox's IP.
+	pc.cleanUpStaleIPAddressesOnStartup()
+	err = pc.syncPod(podKeyGet(podName, testNamespace))
+	require.ErrorContains(t, err, "OVS bridge not available")
 }
 
 func TestCleanUpStaleIPAddressesForPod(t *testing.T) {
@@ -3180,7 +3213,7 @@ func TestCleanUpStaleIPAddressesForPod(t *testing.T) {
 		releaseErr error
 	}{
 		{name: "releases stale secondary IP via Pod index"},
-		{name: "returns error when release fails", releaseErr: errors.New("api error")},
+		{name: "continues when release fails after verifying Pod", releaseErr: errors.New("api error")},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			ctrl := gomock.NewController(t)
@@ -3197,13 +3230,8 @@ func TestCleanUpStaleIPAddressesForPod(t *testing.T) {
 			mockIPAM.EXPECT().SecondaryNetworkRelease(staleOwner).Return(tt.releaseErr).Times(1)
 
 			proceed, err := pc.cleanUpStaleIPAddressesForPod(localPod, containerID)
-			if tt.releaseErr != nil {
-				require.ErrorIs(t, err, tt.releaseErr)
-				assert.False(t, proceed)
-			} else {
-				require.NoError(t, err)
-				assert.True(t, proceed)
-			}
+			require.NoError(t, err)
+			assert.True(t, proceed)
 		})
 	}
 
