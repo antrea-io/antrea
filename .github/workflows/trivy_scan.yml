@@ -57,7 +57,8 @@ jobs:
       # Need to specify the correct location for the download (using --cache-dir), so that
       # aquasecurity/trivy-action can find it.
       run: |
-        for i in {1..5}; do trivy image --download-db-only --cache-dir $GITHUB_WORKSPACE/.cache/trivy && break || sleep 1; done
+        for i in {1..5}; do trivy image --download-db-only --cache-dir "$GITHUB_WORKSPACE/.cache/trivy" && exit 0; sleep 1; done
+        exit 1
     - name: Save Trivy DB cache
       if: ${{ !inputs.no-cache && steps.restore-db-cache.outputs.cache-hit != 'true' }}
       uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0

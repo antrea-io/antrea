@@ -35,7 +35,8 @@ jobs:
       # Need to specify the correct location for the download (using --cache-dir), so that
       # aquasecurity/trivy-action can find it.
       run: |
-        for i in {1..5}; do trivy image --download-db-only --cache-dir $GITHUB_WORKSPACE/.cache/trivy && break || sleep 1; done
+        for i in {1..5}; do trivy image --download-db-only --cache-dir "$GITHUB_WORKSPACE/.cache/trivy" && exit 0; sleep 1; done
+        exit 1
     - name: Run Trivy vulnerability scanner on the antrea-agent Docker image
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       with:
