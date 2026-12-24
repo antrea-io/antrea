@@ -218,7 +218,7 @@ func TestIPv6RangeSize(t *testing.T) {
 		// The offset (2^63-1) fits in an int64, but the +1 after it wraps to a
 		// negative size.
 		{"2^63 addresses", "2001:db8::", "2001:db8::7fff:ffff:ffff:ffff", 65536, false},
-		// The rest of a /64: the offset itself is 2^64-1 and overflows the Int64 conversion.
+		// The rest of a /64: the offset (2^64-2) overflows the Int64 conversion.
 		{"rest of a /64", "2001:db8::1", "2001:db8::ffff:ffff:ffff:ffff", 65536, false},
 		// More than 2^64 addresses: the old code silently returned an allocator of 6 IPs.
 		{"more than 2^64 addresses", "2001:db8::", "2001:db8:1::5", 65536, false},
