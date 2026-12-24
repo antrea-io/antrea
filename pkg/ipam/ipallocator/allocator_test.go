@@ -209,19 +209,29 @@ func TestIPv6OffsetsDoNotWrap(t *testing.T) {
 
 func TestIPv6RangeSize(t *testing.T) {
 	for _, tt := range []struct {
-		name  string
-		start string
-		end   string
-		total int
+		name    string
+		start   string
+		end     string
+		total   int
+		wantErr bool
 	}{
-		// 2^63 addresses: Int64 conversion of the offset overflows to a negative size.
-		{"2^63 addresses", "2001:db8::", "2001:db8::7fff:ffff:ffff:ffff", 65536},
-		// The rest of a /64: the same conversion overflows and the range is rejected.
-		{"rest of a /64", "2001:db8::1", "2001:db8::ffff:ffff:ffff:ffff", 65536},
-		{"small range", "2001:db8::", "2001:db8::5", 6},
+		// The offset (2^63-1) fits in an int64, but the +1 after it wraps to a
+		// negative size.
+		{"2^63 addresses", "2001:db8::", "2001:db8::7fff:ffff:ffff:ffff", 65536, false},
+		// The rest of a /64: the offset itself is 2^64-1 and overflows the Int64 conversion.
+		{"rest of a /64", "2001:db8::1", "2001:db8::ffff:ffff:ffff:ffff", 65536, false},
+		// More than 2^64 addresses: the old code silently returned an allocator of 6 IPs.
+		{"more than 2^64 addresses", "2001:db8::", "2001:db8:1::5", 65536, false},
+		{"small range", "2001:db8::", "2001:db8::5", 6, false},
+		// Reversed range: the old truncation accepted it as 6 IPs starting at the start address.
+		{"reversed range", "2001:db8:0:1::", "2001:db8::5", 0, true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
 			allocator, err := NewIPRangeAllocator(net.ParseIP(tt.start), net.ParseIP(tt.end))
+			if tt.wantErr {
+				require.ErrorContains(t, err, "invalid IP range")
+				return
+			}
 			require.NoError(t, err)
 			assert.Equal(t, tt.total, allocator.Total())
 			assert.Equal(t, tt.total, allocator.Free())

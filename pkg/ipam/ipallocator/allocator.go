@@ -107,7 +107,7 @@ func NewIPRangeAllocator(startIP, endIP net.IP, reservedIPs ...net.IP) (*SingleI
 		ipRangeStr: ipRangeStr,
 		ipFamily:   utilnet.IPFamilyOf(startIP),
 		base:       base,
-		max:        int(max),
+		max:        max,
 		allocated:  big.NewInt(0),
 		count:      0,
 	}
