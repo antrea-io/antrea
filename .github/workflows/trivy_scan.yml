@@ -51,12 +51,14 @@ jobs:
         restore-keys: cache-trivy-db-
     - name: Download Trivy DB
       id: download-trivy-db
-      # We download the DB at most once a day, when there is no cache hit.
-      if: ${{ inputs.no-cache || steps.restore-db-cache.outputs.cache-hit != 'true' }}
+      env:
+        CACHE_HIT: ${{ steps.restore-db-cache.outputs.cache-hit }}
       # Try downloading the vulnerability DB up to 5 times, to account for TOOMANYREQUESTS errors.
       # Need to specify the correct location for the download (using --cache-dir), so that
       # aquasecurity/trivy-action can find it.
       run: |
+        # We download the DB at most once a day, when there is no cache hit.
+        if [ "$CACHE_HIT" == "true" ]; then echo "Using cached Trivy DB"; exit 0; fi
         for i in {1..5}; do trivy image --download-db-only --cache-dir "$GITHUB_WORKSPACE/.cache/trivy" && exit 0; sleep 1; done
         exit 1
     - name: Save Trivy DB cache
@@ -66,55 +68,55 @@ jobs:
         path: ${{ github.workspace }}/.cache/trivy
         key: ${{ steps.restore-db-cache.outputs.cache-primary-key }}
     - name: Scan latest antrea-agent Docker image
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/antrea-agent-ubuntu:latest
         report-file: trivy.agent.latest.txt
     - name: Scan latest antrea-controller Docker image
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/antrea-controller-ubuntu:latest
         report-file: trivy.controller.latest.txt
     - name: Scan latest antrea-mc-controller Docker image
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/antrea-mc-controller:latest
         report-file: trivy.mc-controller.latest.txt
     - name: Scan latest flow-aggregator Docker image
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/flow-aggregator:latest
         report-file: trivy.flow-aggregator.latest.txt
     - name: Scan antrea-agent Docker image for latest released version
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/antrea-agent-ubuntu:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
         report-file: trivy.agent.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt
     - name: Scan antrea-controller Docker image for latest released version
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/antrea-controller-ubuntu:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
         report-file: trivy.controller.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt
     - name: Scan antrea-mc-controller Docker image for latest released version
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/antrea-mc-controller:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
         report-file: trivy.mc-controller.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt
     - name: Scan flow-aggregator Docker image for latest released version
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: ./.github/actions/trivy-scan-image
       with:
         image: antrea/flow-aggregator:${{ steps.find-antrea-greatest-version.outputs.antrea_version }}
         report-file: trivy.flow-aggregator.${{ steps.find-antrea-greatest-version.outputs.antrea_version }}.txt
     - name: Upload Trivy scan reports
-      if: ${{ !cancelled() && (steps.download-trivy-db.conclusion == 'success' || (steps.restore-db-cache.conclusion == 'success' && steps.download-trivy-db.conclusion == 'skipped')) }}
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
       with:
         name: trivy-scan-reports
