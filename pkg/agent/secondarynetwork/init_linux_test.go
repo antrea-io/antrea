@@ -42,6 +42,8 @@ import (
 	"antrea.io/antrea/v2/pkg/agent/interfacestore"
 	agenttypes "antrea.io/antrea/v2/pkg/agent/types"
 	crdv1alpha1 "antrea.io/antrea/v2/pkg/apis/crd/v1alpha1"
+	fakecrd "antrea.io/antrea/v2/pkg/client/clientset/versioned/fake"
+	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions"
 	agentconfig "antrea.io/antrea/v2/pkg/config/agent"
 	"antrea.io/antrea/v2/pkg/ovs/ovsconfig"
 	ovsconfigtest "antrea.io/antrea/v2/pkg/ovs/ovsconfig/testing"
@@ -667,6 +669,7 @@ users:
 	t.Cleanup(func() { newOVSBridgeFn = originalNewOVSBridgeFn })
 
 	podInformer := cache.NewSharedIndexInformer(&cache.ListWatch{}, &corev1.Pod{}, 0, cache.Indexers{})
+	ipPoolInformer := crdinformers.NewSharedInformerFactory(fakecrd.NewSimpleClientset(), 0).Crd().V1beta1().IPPools()
 	c, err := NewController(
 		componentbaseconfig.ClientConnectionConfiguration{Kubeconfig: kubeconfig},
 		"",
@@ -679,7 +682,7 @@ users:
 			OVSBridges: []agentconfig.OVSBridgeConfig{{BridgeName: brNew}},
 		},
 		nil,
-		nil,
+		ipPoolInformer,
 		nil,
 	)
 	require.NoError(t, err)

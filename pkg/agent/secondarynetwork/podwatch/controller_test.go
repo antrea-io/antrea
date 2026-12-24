@@ -294,7 +294,7 @@ func TestCleanUpStaleIPAddressesByInterface(t *testing.T) {
 	})
 	pc.kubeClient = kubeClient
 	pc.nodeConfig.Name = testNode
-	// The local Pod is served from the informer cache, without any API GET.
+	// The local Pod informer provides the initial filter for cleanup candidates.
 	require.NoError(t, pc.podInformer.GetIndexer().Add(localPod))
 	activeInterface := interfacestore.NewContainerInterface(
 		"host-eth1", containerID, podName, testNamespace, "eth1", containerNetNS(containerID), nil, nil, 0)
@@ -318,8 +318,8 @@ func TestCleanUpStaleIPAddressesByInterface(t *testing.T) {
 	mockIPAM.EXPECT().SecondaryNetworkRelease(staleOwner).Return(nil)
 	pc.cleanUpStaleIPAddresses()
 
-	// Resolving local Pods and ignoring deleted Pods must not require any GET.
-	assert.Empty(t, podGets)
+	// Only the confirmed local candidate needs a GET.
+	assert.Equal(t, []string{podName}, podGets)
 	assert.Equal(t, map[staleAllocationKey]struct{}{
 		{poolName: pool.Name, ip: "10.2.2.11", containerID: containerID, ifName: "eth2"}: {},
 	}, pc.staleIPAllocations)
@@ -521,7 +521,9 @@ func TestPodControllerRun(t *testing.T) {
 	crdClient := fakecrd.NewSimpleClientset(pool)
 	crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
 	poolInformer := crdInformerFactory.Crd().V1beta1().IPPools()
-	poolLister := poolInformer.Lister()
+	if _, err := ipam.InitializeAntreaIPAMController(crdClient, nil, poolInformer, nil, false); err != nil {
+		require.NoError(t, err)
+	}
 	netdefclient := netdefclientfake.NewSimpleClientset().K8sCniCncfIoV1()
 	mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
 	mockOVSBridgeClient.EXPECT().GetPortList().Return(nil, nil).AnyTimes()
@@ -535,7 +537,7 @@ func TestPodControllerRun(t *testing.T) {
 		client,
 		netdefclient,
 		informerFactory.Core().V1().Pods().Informer(),
-		nil, primaryInterfaceStore, nodeConfig, poolLister)
+		nil, primaryInterfaceStore, nodeConfig, poolInformer)
 	podController.ovsBridgeClient = mockOVSBridgeClient
 	podController.interfaceConfigurator = interfaceConfigurator
 	podController.ipamAllocator = mockIPAM
@@ -552,15 +554,6 @@ func TestPodControllerRun(t *testing.T) {
 	mockIPAM.EXPECT().SecondaryNetworkRelease(stalePodOwner).Do(func(*crdv1beta1.PodOwner) {
 		close(staleAllocationReleased)
 	}).Return(nil)
-
-	// Run delays the first cleanup pass by a random interval in production.
-	// Disable the delay so that the cleanup below is deterministic.
-	podController.cleanupInitialDelay = 0
-
-	// An allocation is released only after looking stale in two consecutive
-	// passes. Record the stale candidate now so that the first pass started by
-	// Run below releases it.
-	podController.cleanUpStaleIPAddresses()
 
 	var wg sync.WaitGroup
 	wg.Add(1)
@@ -686,6 +679,33 @@ func TestPodControllerRun(t *testing.T) {
 	assert.False(t, exists)
 }
 
+func TestProcessCNIUpdateDelayedDelete(t *testing.T) {
+	pc, _, _, _ := testPodController(gomock.NewController(t))
+	podKey := podKeyGet(podName, testNamespace)
+	add := types.PodUpdate{
+		IsAdd:        true,
+		PodName:      podName,
+		PodNamespace: testNamespace,
+		ContainerID:  containerID,
+		NetNS:        containerNetNS(containerID),
+	}
+	pc.processCNIUpdate(add)
+
+	del := add
+	del.IsAdd = false
+	del.ContainerID = "old-container"
+	pc.processCNIUpdate(del)
+
+	current, found := pc.cniCache.Load(podKey)
+	require.True(t, found, "a delayed DEL must preserve the replacement sandbox")
+	assert.Equal(t, &podCNIInfo{containerID: add.ContainerID, netNS: add.NetNS}, current)
+
+	del.ContainerID = add.ContainerID
+	pc.processCNIUpdate(del)
+	_, found = pc.cniCache.Load(podKey)
+	assert.False(t, found, "DEL for the current sandbox must still remove it")
+}
+
 func TestConfigurePodSecondaryNetwork(t *testing.T) {
 	element1 := &netdefv1.NetworkSelectionElement{
 		Name:             networkName,
@@ -777,8 +797,6 @@ func TestConfigurePodSecondaryNetwork(t *testing.T) {
 			networkType: vlanNetworkType,
 			draining:    true,
 			expectedCalls: func(mockIPAM *podwatchtesting.MockIPAMAllocator, mockIC *podwatchtesting.MockInterfaceConfigurator) {
-				mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner, gomock.Any()).Return(testIPAMResult("148.14.24.100/24", 0), nil)
-				mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner).Return(nil)
 			},
 			expectedErr: "OVS bridge br-old is draining",
 		},
@@ -788,8 +806,6 @@ func TestConfigurePodSecondaryNetwork(t *testing.T) {
 			draining:       true,
 			noBridgeClient: true,
 			expectedCalls: func(mockIPAM *podwatchtesting.MockIPAMAllocator, mockIC *podwatchtesting.MockInterfaceConfigurator) {
-				mockIPAM.EXPECT().SecondaryNetworkAllocate(podOwner, gomock.Any()).Return(testIPAMResult("148.14.24.100/24", 0), nil)
-				mockIPAM.EXPECT().SecondaryNetworkRelease(podOwner).Return(nil)
 			},
 			// The nil check must come before the draining check, otherwise the
 			// draining error message would dereference a nil bridge client.
@@ -2445,6 +2461,12 @@ func testPodController(ctrl *gomock.Controller) (
 	client := fake.NewSimpleClientset()
 	netdefclient := netdefclientfake.NewSimpleClientset().K8sCniCncfIoV1()
 	informerFactory := informers.NewSharedInformerFactory(client, resyncPeriod)
+	crdClient := fakecrd.NewSimpleClientset()
+	crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+	ipPoolInformer := crdInformerFactory.Crd().V1beta1().IPPools()
+	if _, err := ipam.InitializeAntreaIPAMController(crdClient, nil, ipPoolInformer, nil, false); err != nil {
+		ctrl.T.Fatalf("Failed to initialize IPPool index: %v", err)
+	}
 	interfaceConfigurator := podwatchtesting.NewMockInterfaceConfigurator(ctrl)
 	mockIPAM := podwatchtesting.NewMockIPAMAllocator(ctrl)
 	mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
@@ -2454,19 +2476,26 @@ func testPodController(ctrl *gomock.Controller) (
 	gateway := &config.GatewayConfig{Name: "", IPv4: net.ParseIP(gatewayIP)}
 	nodeConfig := &config.NodeConfig{Name: "", PodIPv4CIDR: nil, GatewayConfig: gateway}
 
+	queue := workqueue.NewTypedRateLimitingQueueWithConfig(
+		workqueue.NewTypedItemExponentialFailureRateLimiter[string](minRetryDelay, maxRetryDelay),
+		workqueue.TypedRateLimitingQueueConfig[string]{
+			Name: "podcontroller",
+		},
+	)
+	if cleanup, ok := ctrl.T.(interface{ Cleanup(func()) }); ok {
+		cleanup.Cleanup(queue.ShutDown)
+	}
+
 	// PodController without event handlers.
 	return &PodController{
-		kubeClient:         client,
-		ovsBridgeClient:    mockOVSBridgeClient,
-		netAttachDefClient: netdefclient,
-		queue: workqueue.NewTypedRateLimitingQueueWithConfig(
-			workqueue.NewTypedItemExponentialFailureRateLimiter[string](minRetryDelay, maxRetryDelay),
-			workqueue.TypedRateLimitingQueueConfig[string]{
-				Name: "podcontroller",
-			},
-		),
+		kubeClient:            client,
+		ovsBridgeClient:       mockOVSBridgeClient,
+		netAttachDefClient:    netdefclient,
+		queue:                 queue,
 		podInformer:           informerFactory.Core().V1().Pods().Informer(),
 		podLister:             informerFactory.Core().V1().Pods().Lister(),
+		ipPoolInformer:        ipPoolInformer,
+		ipPoolLister:          ipPoolInformer.Lister(),
 		interfaceConfigurator: interfaceConfigurator,
 		ipamAllocator:         mockIPAM,
 		interfaceStore:        interfacestore.NewInterfaceStore(),
@@ -2917,4 +2946,337 @@ func TestInitializeSRIOVSecondaryInterfaceStore(t *testing.T) {
 	require.Equal(t, 1, pc.interfaceStore.Len())
 	_, ok := pc.vfDeviceIDUsageMap.Load(podKeyGet(pod1.Name, pod1.Namespace))
 	require.Equal(t, true, ok)
+}
+
+func TestPodControllerRunCleansUpStaleIPsBeforeWorkers(t *testing.T) {
+	pod1, cniInfo1 := testPod(podName, containerID, podIP, netdefv1.NetworkSelectionElement{
+		Name: networkName, InterfaceRequest: interfaceName,
+	})
+	pod2 := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: "pod-stale", Namespace: testNamespace},
+		Spec:       corev1.PodSpec{NodeName: testNode},
+	}
+	stalePod2Owner := &crdv1beta1.PodOwner{
+		Name: pod2.Name, Namespace: pod2.Namespace, ContainerID: "stale-container-id", IFName: interfaceName,
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{{
+			IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: stalePod2Owner},
+		}}},
+	}
+
+	ctrl := gomock.NewController(t)
+	client := fake.NewSimpleClientset(pod1, pod2)
+	crdClient := fakecrd.NewSimpleClientset(pool)
+	crdInformerFactory := crdinformers.NewSharedInformerFactory(crdClient, 0)
+	ipPoolInformer := crdInformerFactory.Crd().V1beta1().IPPools()
+	_, err := ipam.InitializeAntreaIPAMController(crdClient, nil, ipPoolInformer, nil, false)
+	require.NoError(t, err)
+	netdefclient := netdefclientfake.NewSimpleClientset().K8sCniCncfIoV1()
+	_, err = netdefclient.NetworkAttachmentDefinitions(testNamespace).Create(
+		t.Context(), testNetwork(networkName, vlanNetworkType), metav1.CreateOptions{})
+	require.NoError(t, err)
+
+	informerFactory := informers.NewSharedInformerFactory(client, resyncPeriod)
+	mockOVSBridgeClient := ovsconfigtest.NewMockOVSBridgeClient(ctrl)
+	interfaceConfigurator := podwatchtesting.NewMockInterfaceConfigurator(ctrl)
+	mockIPAM := podwatchtesting.NewMockIPAMAllocator(ctrl)
+	pc, err := NewPodController(
+		client, netdefclient, informerFactory.Core().V1().Pods().Informer(), nil,
+		interfacestore.NewInterfaceStore(),
+		&config.NodeConfig{Name: testNode, GatewayConfig: &config.GatewayConfig{IPv4: net.ParseIP(gatewayIP)}},
+		ipPoolInformer,
+	)
+	require.NoError(t, err)
+	pc.interfaceConfigurator = interfaceConfigurator
+	pc.ipamAllocator = mockIPAM
+	mockOVSBridgeClient.EXPECT().GetPortList().Return(nil, nil).Times(1)
+	interfaceConfigurator.EXPECT().SetOVSBridgeClient(mockOVSBridgeClient).Times(1)
+	require.NoError(t, pc.InitializeOVSBridge(mockOVSBridgeClient))
+
+	// Simulate CNI ADD arriving before PodController.Run starts workers (e.g., right after Node reboot).
+	pc.processCNIUpdate(types.PodUpdate{
+		IsAdd: true, PodName: pod1.Name, PodNamespace: pod1.Namespace,
+		ContainerID: cniInfo1.containerID, NetNS: cniInfo1.netNS,
+	})
+
+	var staleReleased, configured, allocatedAfterRelease atomic.Bool
+	pod1Owner := &crdv1beta1.PodOwner{
+		Name: pod1.Name, Namespace: pod1.Namespace, ContainerID: cniInfo1.containerID, IFName: interfaceName,
+	}
+	ipamResult := testIPAMResult("10.2.2.10/24", 0)
+	mockIPAM.EXPECT().SecondaryNetworkRelease(stalePod2Owner).DoAndReturn(func(*crdv1beta1.PodOwner) error {
+		staleReleased.Store(true)
+		return nil
+	}).Times(1)
+	mockIPAM.EXPECT().SecondaryNetworkAllocate(pod1Owner, gomock.Any()).DoAndReturn(
+		func(*crdv1beta1.PodOwner, *cnitypes.NetworkConfig) (*ipam.IPAMResult, error) {
+			allocatedAfterRelease.Store(staleReleased.Load())
+			return ipamResult, nil
+		}).Times(1)
+	interfaceConfigurator.EXPECT().ConfigureVLANSecondaryInterface(
+		pod1.Name, pod1.Namespace, cniInfo1.containerID, cniInfo1.netNS,
+		interfaceName, defaultMTU, ipamResult, nil,
+	).Do(func(string, string, string, string, string, int, *ipam.IPAMResult, net.HardwareAddr) {
+		pc.interfaceStore.AddInterface(interfacestore.NewContainerInterface(
+			interfaceName, cniInfo1.containerID, pod1.Name, pod1.Namespace, interfaceName, cniInfo1.netNS, nil, nil, 0))
+		configured.Store(true)
+	}).Times(1)
+
+	stopCh := make(chan struct{})
+	informerFactory.Start(stopCh)
+	informerFactory.WaitForCacheSync(stopCh)
+
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		pc.Run(stopCh)
+	}()
+	t.Cleanup(func() {
+		close(stopCh)
+		<-done
+	})
+
+	// Start the IPPool informer after Run begins to verify Run waits for its cache sync.
+	time.Sleep(20 * time.Millisecond)
+	crdInformerFactory.Start(stopCh)
+
+	require.Eventually(t, configured.Load, 5*time.Second, 10*time.Millisecond)
+	assert.True(t, staleReleased.Load(), "stale IP should be released at startup")
+	assert.True(t, allocatedAfterRelease.Load(), "stale IP cleanup must complete before workers allocate new IPs")
+}
+
+func TestCleanUpStaleIPAddressesOnStartup(t *testing.T) {
+	localPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: testNamespace, UID: "local-pod-uid"},
+		Spec:       corev1.PodSpec{NodeName: testNode},
+	}
+	owner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: interfaceName,
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{{
+			IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: owner},
+		}}},
+	}
+	staleKey := staleAllocationKey{
+		poolName: pool.Name, ip: "10.2.2.10", containerID: containerID, ifName: interfaceName,
+	}
+	for _, tt := range []struct {
+		name            string
+		replacementNode string
+		podDeleted      bool
+		podGetFails     bool
+		hasPrimary      bool
+		expectRelease   bool
+		releaseErr      error
+		expectRetained  bool
+	}{
+		{name: "old local sandbox", expectRelease: true},
+		{name: "release error retained for next pass", expectRelease: true, releaseErr: errors.New("transient error"), expectRetained: true},
+		{name: "same-node replacement", replacementNode: testNode, expectRelease: true},
+		{name: "remote replacement", replacementNode: "other-node"},
+		{name: "deletion confirmed by API server", podDeleted: true, expectRelease: true},
+		{name: "API error retained for next pass", podGetFails: true, expectRetained: true},
+		{name: "active sandbox with unrestored secondary interface", hasPrimary: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			pc, mockIPAM, _, _ := testPodController(ctrl)
+			pc.nodeConfig.Name = testNode
+			livePod := localPod.DeepCopy()
+			if tt.replacementNode != "" {
+				livePod.UID = "replacement-pod-uid"
+				livePod.Spec.NodeName = tt.replacementNode
+			}
+			client := fake.NewSimpleClientset()
+			if !tt.podDeleted {
+				require.NoError(t, client.Tracker().Add(livePod))
+			}
+			if tt.podGetFails {
+				client.PrependReactor("get", "pods", func(ktesting.Action) (bool, runtime.Object, error) {
+					return true, nil, errors.New("transient API error")
+				})
+			}
+			pc.kubeClient = client
+			require.NoError(t, pc.podInformer.GetIndexer().Add(localPod))
+			require.NoError(t, pc.ipPoolInformer.Informer().GetIndexer().Add(pool))
+			if tt.hasPrimary {
+				pc.primaryInterfaceStore.AddInterface(interfacestore.NewContainerInterface(
+					"host-primary", containerID, podName, testNamespace, "eth0", containerNetNS(containerID), nil, nil, 0))
+			}
+			if tt.expectRelease {
+				mockIPAM.EXPECT().SecondaryNetworkRelease(owner).Return(tt.releaseErr)
+			}
+
+			pc.cleanUpStaleIPAddressesOnStartup()
+
+			if tt.expectRetained {
+				assert.Contains(t, pc.staleIPAllocations, staleKey)
+			} else {
+				assert.NotContains(t, pc.staleIPAllocations, staleKey)
+			}
+			if tt.releaseErr != nil {
+				// Retained candidate must be retried on the very next periodic pass.
+				mockIPAM.EXPECT().SecondaryNetworkRelease(owner).Return(nil)
+				pc.cleanUpStaleIPAddresses()
+			}
+			if tt.replacementNode == "other-node" {
+				// A stale local Pod must also be preserved across periodic scans.
+				pc.cleanUpStaleIPAddresses()
+				pc.cleanUpStaleIPAddresses()
+			}
+		})
+	}
+}
+
+func TestPreserveActiveVLANAllocationWithoutBridge(t *testing.T) {
+	ctrl := gomock.NewController(t)
+	pc, _, _, _ := testPodController(ctrl)
+	pc.nodeConfig.Name = testNode
+	pc.ovsBridgeClient = nil
+
+	pod, _ := testPod(podName, containerID, podIP, netdefv1.NetworkSelectionElement{
+		Name: networkName, InterfaceRequest: interfaceName,
+	})
+	pod.Spec.NodeName = testNode
+
+	owner := &crdv1beta1.PodOwner{
+		Name: podName, Namespace: testNamespace, ContainerID: containerID, IFName: interfaceName,
+	}
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{{
+			IPAddress: "10.2.2.10", Phase: crdv1beta1.IPAddressPhaseAllocated, Owner: crdv1beta1.IPAddressOwner{Pod: owner},
+		}}},
+	}
+
+	require.NoError(t, pc.podInformer.GetIndexer().Add(pod))
+	require.NoError(t, pc.ipPoolInformer.Informer().GetIndexer().Add(pool))
+	_, err := pc.netAttachDefClient.NetworkAttachmentDefinitions(testNamespace).Create(
+		t.Context(), testNetwork(networkName, vlanNetworkType), metav1.CreateOptions{})
+	require.NoError(t, err)
+	pc.primaryInterfaceStore.AddInterface(interfacestore.NewContainerInterface(
+		"host-primary", containerID, podName, testNamespace, "eth0", containerNetNS(containerID), nil, nil, 0))
+	pc.initializeCNICache()
+
+	// Bridge initialization failed and is retrying: ovsBridgeClient is nil and interfaceStore is empty.
+	// Neither startup cleanup nor worker sync may allocate or release the active sandbox's IP.
+	pc.cleanUpStaleIPAddressesOnStartup()
+	err = pc.syncPod(podKeyGet(podName, testNamespace))
+	require.ErrorContains(t, err, "OVS bridge not available")
+}
+
+func TestCleanUpStaleIPAddressesForPod(t *testing.T) {
+	podOwner := func(name, cid, ifName string) *crdv1beta1.PodOwner {
+		return &crdv1beta1.PodOwner{Name: name, Namespace: testNamespace, ContainerID: cid, IFName: ifName}
+	}
+	localPod := &corev1.Pod{
+		ObjectMeta: metav1.ObjectMeta{Name: podName, Namespace: testNamespace, UID: "local-pod-uid"},
+		Spec:       corev1.PodSpec{NodeName: testNode},
+	}
+	staleOwner := podOwner(podName, "old-cid", interfaceName)
+	activePrimaryOwner := podOwner(podName, "active-other-cid", interfaceName)
+	pool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{
+			{IPAddress: "10.2.2.10", Owner: crdv1beta1.IPAddressOwner{Pod: staleOwner}},
+			{IPAddress: "10.2.2.11", Owner: crdv1beta1.IPAddressOwner{Pod: podOwner(podName, containerID, interfaceName)}},
+			{IPAddress: "10.2.2.12", Owner: crdv1beta1.IPAddressOwner{Pod: podOwner("other-pod", "other-cid", interfaceName)}},
+			{IPAddress: "10.2.2.13", Owner: crdv1beta1.IPAddressOwner{Pod: podOwner(podName, "old-cid", "")}},
+			{IPAddress: "10.2.2.14", Owner: crdv1beta1.IPAddressOwner{Pod: activePrimaryOwner}},
+		}},
+	}
+	unrelatedPool := &crdv1beta1.IPPool{
+		ObjectMeta: metav1.ObjectMeta{Name: "pool-unrelated"},
+		Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{
+			{IPAddress: "10.3.3.10", Owner: crdv1beta1.IPAddressOwner{Pod: podOwner("other-pod", "other-cid", interfaceName)}},
+		}},
+	}
+
+	t.Run("no stale allocations skips API call", func(t *testing.T) {
+		ctrl := gomock.NewController(t)
+		pc, _, _, _ := testPodController(ctrl)
+		pc.nodeConfig.Name = testNode
+		require.NoError(t, pc.ipPoolInformer.Informer().GetIndexer().Add(unrelatedPool))
+
+		proceed, err := pc.cleanUpStaleIPAddressesForPod(localPod, containerID)
+		require.NoError(t, err)
+		assert.True(t, proceed)
+		assert.Empty(t, pc.kubeClient.(*fake.Clientset).Actions())
+	})
+
+	for _, tt := range []struct {
+		name       string
+		releaseErr error
+	}{
+		{name: "releases stale secondary IP via Pod index"},
+		{name: "continues when release fails after verifying Pod", releaseErr: errors.New("api error")},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			pc, mockIPAM, _, _ := testPodController(ctrl)
+			pc.nodeConfig.Name = testNode
+			pc.kubeClient = fake.NewSimpleClientset(localPod)
+			// Nil out ipPoolLister to prove per-Pod cleanup relies solely on the Pod index.
+			pc.ipPoolLister = nil
+			pc.primaryInterfaceStore.AddInterface(interfacestore.NewContainerInterface(
+				"host-primary", activePrimaryOwner.ContainerID, podName, testNamespace, "eth0", containerNetNS(activePrimaryOwner.ContainerID), nil, nil, 0))
+			require.NoError(t, pc.ipPoolInformer.Informer().GetIndexer().Add(pool))
+			require.NoError(t, pc.ipPoolInformer.Informer().GetIndexer().Add(unrelatedPool))
+
+			mockIPAM.EXPECT().SecondaryNetworkRelease(staleOwner).Return(tt.releaseErr).Times(1)
+
+			proceed, err := pc.cleanUpStaleIPAddressesForPod(localPod, containerID)
+			require.NoError(t, err)
+			assert.True(t, proceed)
+		})
+	}
+
+	for _, tt := range []struct {
+		name            string
+		podDeleted      bool
+		replacementNode string
+	}{
+		{name: "remote replacement Pod is protected", replacementNode: "other-node"},
+		{name: "same-node replacement with new UID skips stale Pod", replacementNode: testNode},
+		{name: "deleted Pod is skipped", podDeleted: true},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			ctrl := gomock.NewController(t)
+			pc, _, _, _ := testPodController(ctrl)
+			pc.nodeConfig.Name = testNode
+			oldPod, oldCNIInfo := testPod("sts-0", "old-local-cid", podIP, netdefv1.NetworkSelectionElement{
+				Name: networkName, InterfaceRequest: interfaceName,
+			})
+			oldPod.UID = "old-uid"
+			client := fake.NewSimpleClientset()
+			if !tt.podDeleted {
+				livePod := oldPod.DeepCopy()
+				livePod.UID = "new-uid"
+				livePod.Spec.NodeName = tt.replacementNode
+				require.NoError(t, client.Tracker().Add(livePod))
+			}
+			pc.kubeClient = client
+			require.NoError(t, pc.podInformer.GetIndexer().Add(oldPod))
+			require.NoError(t, pc.ipPoolInformer.Informer().GetIndexer().Add(&crdv1beta1.IPPool{
+				ObjectMeta: metav1.ObjectMeta{Name: "pool-1"},
+				Status: crdv1beta1.IPPoolStatus{IPAddresses: []crdv1beta1.IPAddressState{{
+					IPAddress: "10.2.2.20",
+					Owner: crdv1beta1.IPAddressOwner{Pod: &crdv1beta1.PodOwner{
+						Name: oldPod.Name, Namespace: oldPod.Namespace, ContainerID: "replacement-cid", IFName: interfaceName,
+					}},
+				}}},
+			}))
+			pc.processCNIUpdate(types.PodUpdate{
+				IsAdd: true, PodName: oldPod.Name, PodNamespace: oldPod.Namespace,
+				ContainerID: oldCNIInfo.containerID, NetNS: oldCNIInfo.netNS,
+			})
+
+			// Neither release nor configuration should occur for the obsolete Pod.
+			require.NoError(t, pc.syncPod(podKeyGet(oldPod.Name, oldPod.Namespace)))
+		})
+	}
 }
