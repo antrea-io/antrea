@@ -15,6 +15,7 @@
 package appliedtogroup
 
 import (
+	"encoding/json"
 	"testing"
 
 	"github.com/stretchr/testify/assert"
@@ -105,4 +106,26 @@ func TestListTransform(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestGetTableRowWithNonPodMembers(t *testing.T) {
+	group := &cpv1beta.AppliedToGroup{
+		ObjectMeta: metav1.ObjectMeta{Name: "group1"},
+		GroupMembers: []cpv1beta.GroupMember{
+			{Pod: &cpv1beta.PodReference{Namespace: "ns1", Name: "pod1"}},
+			{Service: &cpv1beta.ServiceReference{Namespace: "default", Name: "svc1"}},
+			{Node: &cpv1beta.NodeReference{Name: "node1"}},
+			{ExternalEntity: &cpv1beta.ExternalEntityReference{Namespace: "ns1", Name: "vm1"}},
+		},
+	}
+	o, err := objectTransform(group, nil)
+	require.NoError(t, err)
+	response := o.(Response)
+	assert.Equal(t, []string{"group1", "ExternalEntity:ns1/vm1,Node:node1,Service:default/svc1,ns1/pod1"}, response.GetTableRow(200))
+
+	// The JSON output should keep the Service and ExternalEntity references.
+	data, err := json.Marshal(response)
+	require.NoError(t, err)
+	assert.Contains(t, string(data), `"service":{"name":"svc1","namespace":"default"}`)
+	assert.Contains(t, string(data), `"externalEntity":{"name":"vm1","namespace":"ns1"}`)
 }
