@@ -3078,7 +3078,7 @@ func TestCleanUpStaleIPAddressesOnStartup(t *testing.T) {
 		{name: "release error retained for next pass", expectRelease: true, releaseErr: errors.New("transient error"), expectRetained: true},
 		{name: "same-node replacement", replacementNode: testNode, expectRelease: true},
 		{name: "remote replacement", replacementNode: "other-node"},
-		{name: "deleted Pod", podDeleted: true},
+		{name: "deletion confirmed by API server", podDeleted: true, expectRelease: true},
 		{name: "API error retained for next pass", podGetFails: true, expectRetained: true},
 		{name: "active sandbox with unrestored secondary interface", hasPrimary: true},
 	} {

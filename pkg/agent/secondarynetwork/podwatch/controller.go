@@ -912,9 +912,9 @@ type staleIPAllocationCandidate struct {
 // primaryInterfaceStore are skipped as well.
 //
 // The IPPool cache is cluster-wide, but the Pod informer and interface store are
-// local to this Node. Allocations of remote and deleted Pods are left to their
-// owning Agent and the Antrea Controller, respectively, so that no live GET is
-// issued for every remote Pod on every Node.
+// local to this Node. Skip Pods missing from the local cache to avoid a live GET
+// for every remote Pod on every Node. Controller GC handles deleted Pods that
+// are already absent from the local cache.
 func (pc *PodController) listStaleIPAllocationCandidates(skipActiveSandboxes bool) ([]staleIPAllocationCandidate, error) {
 	pools, err := pc.ipPoolLister.List(labels.Everything())
 	if err != nil {
@@ -1032,9 +1032,10 @@ func (pc *PodController) cleanUpStaleIPAddressesOnStartup() {
 			staleAllocations[c.key] = struct{}{}
 			continue
 		}
-		// The allocation belongs to an inactive sandbox on this Node, so it can be
-		// released even if the Pod has been replaced by another one on this Node.
-		if livePod == nil || livePod.Spec.NodeName != pc.nodeConfig.Name {
+		// A replacement Pod on another Node may be using this allocation.
+		// If the API server confirms deletion, release it before workers start
+		// instead of waiting for Controller GC.
+		if livePod != nil && livePod.Spec.NodeName != pc.nodeConfig.Name {
 			continue
 		}
 		if err := pc.releaseStaleIPAllocation(c.owner); err != nil {
