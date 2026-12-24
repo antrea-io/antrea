@@ -256,6 +256,72 @@ func TestAllocateNextAfterReleaseWithStaleLister(t *testing.T) {
 	assert.Equal(t, cachedPool, cached, "the test lister must remain stale")
 }
 
+func TestAllocateNextExhaustedWithStaleLister(t *testing.T) {
+	for _, liveExhausted := range []bool{false, true} {
+		t.Run(fmt.Sprintf("liveExhausted=%t", liveExhausted), func(t *testing.T) {
+			ctx := t.Context()
+			client := fakepoolclient.NewIPPoolClient()
+			staleOwner := crdv1b1.IPAddressOwner{
+				Pod: &crdv1b1.PodOwner{
+					Name:        "pod-a",
+					Namespace:   testNamespace,
+					ContainerID: "old-container-id",
+					IFName:      "eth2",
+				},
+			}
+			newOwner := *staleOwner.DeepCopy()
+			newOwner.Pod.ContainerID = "new-container-id"
+			pool, err := client.CrdV1beta1().IPPools().Create(ctx, &crdv1b1.IPPool{
+				ObjectMeta: metav1.ObjectMeta{Name: "exhausted-stale-pool"},
+				Spec: crdv1b1.IPPoolSpec{
+					IPRanges:   []crdv1b1.IPRange{{Start: "10.2.2.10", End: "10.2.2.10"}},
+					SubnetInfo: crdv1b1.SubnetInfo{Gateway: "10.2.2.1", PrefixLength: 24},
+				},
+				Status: crdv1b1.IPPoolStatus{IPAddresses: []crdv1b1.IPAddressState{{
+					IPAddress: "10.2.2.10", Phase: crdv1b1.IPAddressPhaseAllocated, Owner: staleOwner,
+				}}},
+			}, metav1.CreateOptions{})
+			require.NoError(t, err)
+
+			// Keep the exhausted snapshot in the lister to reproduce informer lag after
+			// stale IP cleanup released the old container's allocation.
+			cachedPool := pool.DeepCopy()
+			indexer := cache.NewIndexer(cache.MetaNamespaceKeyFunc, cache.Indexers{})
+			require.NoError(t, indexer.Add(cachedPool.DeepCopy()))
+			lister := crdlisters.NewIPPoolLister(indexer)
+			allocator, err := NewIPPoolAllocator(pool.Name, client, lister)
+			require.NoError(t, err)
+
+			if !liveExhausted {
+				require.NoError(t, allocator.ReleaseContainer(staleOwner.Pod.ContainerID, staleOwner.Pod.IFName))
+				released, err := client.CrdV1beta1().IPPools().Get(ctx, pool.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Empty(t, released.Status.IPAddresses)
+			}
+
+			ip, subnetInfo, err := allocator.AllocateNext(crdv1b1.IPAddressPhaseAllocated, newOwner)
+			if liveExhausted {
+				require.ErrorIs(t, err, ErrPoolExhausted)
+				return
+			}
+
+			require.NoError(t, err)
+			assert.Equal(t, "10.2.2.10", ip.String())
+			assert.Equal(t, &pool.Spec.SubnetInfo, subnetInfo)
+
+			updated, err := client.CrdV1beta1().IPPools().Get(ctx, pool.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			require.Len(t, updated.Status.IPAddresses, 1)
+			assert.Equal(t, "10.2.2.10", updated.Status.IPAddresses[0].IPAddress)
+			assert.Equal(t, newOwner, updated.Status.IPAddresses[0].Owner)
+
+			cached, err := lister.Get(pool.Name)
+			require.NoError(t, err)
+			assert.Equal(t, cachedPool, cached, "the test lister must remain stale")
+		})
+	}
+}
+
 func TestAllocateReservedOrNextAfterReleaseWithStaleLister(t *testing.T) {
 	ctx := context.Background()
 	client := fakepoolclient.NewIPPoolClient()
