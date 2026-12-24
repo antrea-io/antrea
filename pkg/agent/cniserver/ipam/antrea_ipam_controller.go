@@ -82,7 +82,9 @@ func InitializeAntreaIPAMController(crdClient clientsetversioned.Interface,
 	}
 
 	var antreaIPAMController *AntreaIPAMController
-	ipPoolInformer.Informer().AddIndexers(cache.Indexers{podIndex: podIndexFunc})
+	if err := ipPoolInformer.Informer().AddIndexers(cache.Indexers{podIndex: podIndexFunc}); err != nil {
+		return nil, fmt.Errorf("failed to add Pod index to IPPool informer: %w", err)
+	}
 
 	// Create podInformer/Lister and namespaceInformer/Lister if need to read the AntreaIPAM
 	// annotation on Pods and Namespaces.
@@ -271,13 +273,28 @@ func (c *AntreaIPAMController) getPoolAllocatorsByPod(namespace, podName string)
 	return mineTrue, allocators, ips, reservedOwner, nil
 }
 
+// GetIPPoolsForPod returns the cached IPPools with allocations for the named Pod.
+// The informer must be indexed by InitializeAntreaIPAMController.
+func GetIPPoolsForPod(informer crdinformers.IPPoolInformer, namespace, name string) ([]*crdv1b1.IPPool, error) {
+	items, err := informer.Informer().GetIndexer().ByIndex(podIndex, k8s.NamespacedName(namespace, name))
+	if err != nil {
+		return nil, err
+	}
+	var pools []*crdv1b1.IPPool
+	for _, item := range items {
+		pools = append(pools, item.(*crdv1b1.IPPool))
+	}
+	return pools, nil
+}
+
 // Look up IPPools by matching PodOwner.
 func (c *AntreaIPAMController) getPoolAllocatorsByOwner(podOwner *crdv1b1.PodOwner) ([]*poolallocator.IPPoolAllocator, error) {
+	ipPools, err := GetIPPoolsForPod(c.ipPoolInformer, podOwner.Namespace, podOwner.Name)
+	if err != nil {
+		return nil, err
+	}
 	var allocators []*poolallocator.IPPoolAllocator
-	ipPools, _ := c.ipPoolInformer.Informer().GetIndexer().ByIndex(podIndex,
-		k8s.NamespacedName(podOwner.Namespace, podOwner.Name))
-	for _, item := range ipPools {
-		ipPool := item.(*crdv1b1.IPPool)
+	for _, ipPool := range ipPools {
 		for _, ipAddress := range ipPool.Status.IPAddresses {
 			savedPod := ipAddress.Owner.Pod
 			if savedPod != nil && savedPod.ContainerID == podOwner.ContainerID && savedPod.IFName == podOwner.IFName {

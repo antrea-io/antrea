@@ -26,7 +26,7 @@ import (
 
 	"antrea.io/antrea/v2/pkg/agent/config"
 	"antrea.io/antrea/v2/pkg/agent/interfacestore"
-	crdlisters "antrea.io/antrea/v2/pkg/client/listers/crd/v1beta1"
+	crdinformers "antrea.io/antrea/v2/pkg/client/informers/externalversions/crd/v1beta1"
 	agentconfig "antrea.io/antrea/v2/pkg/config/agent"
 	"antrea.io/antrea/v2/pkg/util/channel"
 )
@@ -41,7 +41,7 @@ func NewController(
 	nodeConfig *config.NodeConfig,
 	secNetConfig *agentconfig.SecondaryNetworkConfig,
 	ovsdbClient client.Client,
-	ipPoolLister crdlisters.IPPoolLister,
+	ipPoolInformer crdinformers.IPPoolInformer,
 	ancUpdateSubscriber channel.Subscriber,
 ) (*Controller, error) {
 	klog.V(2).InfoS("Secondary network controller is not supported on Windows")
