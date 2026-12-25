@@ -976,6 +976,90 @@ func TestBundleWithGroupInsertBucket(t *testing.T) {
 	CheckGroupExists(t, ovsCtlClient, groupID, "select", expectedGroupBuckets, true)
 }
 
+// TestAddExistingGroupAndMeter verifies that adding a group or meter which already exists updates it
+// in place, and preserves the flows which reference it.
+func TestAddExistingGroupAndMeter(t *testing.T) {
+	br := "br13"
+	require.NoError(t, PrepareOVSBridge(br), "Failed to prepare OVS bridge")
+	defer DeleteOVSBridge(br)
+
+	bridge := newOFBridge(br)
+	table = bridge.NewTable(t2, t3.GetID(), binding.TableMissActionNext)
+	// Split the buckets of a group over several messages.
+	defer func(n int) { binding.MaxBucketsPerMessage = n }(binding.MaxBucketsPerMessage)
+	binding.MaxBucketsPerMessage = 2
+	require.NoError(t, bridge.Connect(maxRetry, make(chan struct{})), "Failed to start OFService")
+	defer bridge.Disconnect()
+
+	ovsCtlClient := ovsctl.NewClient(br)
+	reg1 := binding.NewRegField(1, 0, 31)
+	groupID := binding.GroupIDType(4)
+	newGroup := func(values ...uint32) (binding.Group, []string) {
+		group := bridge.NewGroup(groupID)
+		var buckets []string
+		for _, value := range values {
+			group = group.Bucket().Weight(100).LoadToRegField(reg1, value).ResubmitToTable(table.GetNext()).Done()
+			buckets = append(buckets, fmt.Sprintf("weight:100,actions=set_field:0x%x->reg1,resubmit(,3)", value))
+		}
+		return group, buckets
+	}
+	addGroup := func(values ...uint32) {
+		group, buckets := newGroup(values...)
+		require.NoError(t, bridge.AddOFEntriesInBundle([]binding.OFEntry{group}, nil, nil))
+		CheckGroupExists(t, ovsCtlClient, groupID, "select", buckets, true)
+	}
+
+	metersSupported := openflow.OVSMetersAreSupported()
+	addMeter := func(rate uint32) {
+		meter := bridge.NewMeter(1, ofctrl.MeterBurst|ofctrl.MeterPktps).
+			MeterBand().MeterType(ofctrl.MeterDrop).Rate(rate).Burst(2 * rate).Done()
+		require.NoError(t, meter.Add())
+	}
+	checkMeter := func(rate uint32) {
+		out, err := ovsCtlClient.RunOfctlCmd("dump-meters")
+		require.NoError(t, err)
+		assert.Contains(t, string(out), fmt.Sprintf("rate=%d burst_size=%d", rate, 2*rate))
+	}
+
+	// Adding a meter does not wait for OVS to process the messages, but adding a group or a flow
+	// does. OVS processes the messages of a connection in order, so meters are added first, and
+	// checked last.
+	if metersSupported {
+		addMeter(100)
+	}
+	addGroup(1, 2, 3)
+	flows := []binding.Flow{
+		table.BuildFlow(priorityNormal).MatchProtocol(binding.ProtocolTCP).Cookie(getCookieID()).Action().Group(groupID).Done(),
+	}
+	if metersSupported {
+		flows = append(flows, table.BuildFlow(priorityNormal).MatchProtocol(binding.ProtocolUDP).Cookie(getCookieID()).
+			Action().Meter(1).Action().NextTable().Done())
+	}
+	for _, flow := range flows {
+		require.NoError(t, flow.Add())
+	}
+	checkFlows := func() {
+		dump, err := OfctlDumpFlows(ovsCtlClient, "table=2")
+		require.NoError(t, err)
+		assert.Len(t, dump, len(flows), "Flows should be preserved")
+	}
+	checkFlows()
+	if metersSupported {
+		checkMeter(100)
+	}
+
+	// Update the existing entries: more buckets, fewer buckets, and a different rate.
+	if metersSupported {
+		addMeter(200)
+	}
+	addGroup(1, 4, 5, 6, 7)
+	addGroup(8)
+	checkFlows()
+	if metersSupported {
+		checkMeter(200)
+	}
+}
+
 func prepareFlows(table binding.Table) ([]binding.Flow, []*ExpectFlow) {
 	var flows []binding.Flow
 	_, AllIPs, _ := net.ParseCIDR("0.0.0.0/0")

@@ -195,15 +195,14 @@ type Client interface {
 	// the OFSwitch, we need to replay all the flows cached by the client. ReplayFlows will try
 	// to replay as many flows as possible, and returns an error if any entry cannot be
 	// installed. In that case, the OVS bridge may be missing flows, groups or meters, and the
-	// caller should call ReplayFlows again: every call starts by deleting all groups and meters,
-	// so it is safe to retry. A retry removes again, until they are replayed, the flows which
-	// reference groups or meters, including flows which enforce NetworkPolicy rules (see the
-	// implementation for the trade-off).
+	// caller should call ReplayFlows again. It is safe to call it at any time while connected:
+	// entries which already exist are replaced in place, without disrupting traffic.
 	ReplayFlows() error
 
-	// DeleteStaleFlows deletes all flows from the previous round which are no longer needed. It
-	// should be called by the agent after all required flows have been installed / updated with
-	// the new round number.
+	// DeleteStaleFlows deletes all flows from the previous round which are no longer needed, and
+	// then the groups and meters which only these flows could reference. It should be called by
+	// the agent after all required flows have been installed / updated with the new round number.
+	// If it returns an error, it should be called again.
 	DeleteStaleFlows() error
 
 	// GetTunnelVirtualMAC() returns GlobalVirtualMAC used for tunnel traffic.
@@ -743,25 +742,22 @@ func (c *client) installGroup(cache *sync.Map, groupID binding.GroupIDType, grou
 		if err := c.ofEntryOperations.AddOFEntries(entry); err != nil {
 			if errors.Is(err, ofctrl.ErrBundleCommitReplyTimeout) || errors.Is(err, ofctrl.ErrBundleCommitReplyCanceled) {
 				// A timed-out or canceled commit leaves the outcome unknown: OVS may have
-				// applied the bundle anyway. Delete the group so that its ID is reusable.
+				// applied the bundle anyway. Delete the group so that it is not left behind.
 				//
-				//   - The group is not added to the cache below, so nothing would ever
-				//     delete it, while the caller recycles the group ID. A group Add is not
-				//     idempotent, so the next Service given that ID would fail with
-				//     OFPGMFC_GROUP_EXISTS.
+				//   - The group is not added to the cache below, so nothing else would
+				//     delete it.
 				//   - Deleting a group that does not exist is a no-op on OVS, so the cleanup
 				//     is harmless if the bundle was in fact never applied.
 				//   - Any other error means the commit request was never sent, or that OVS
 				//     replied that it did not apply the bundle, so nothing was installed and
 				//     no cleanup is needed.
-				//   - The cleanup is best effort. If it fails because the connection to OVS
-				//     dropped, reconnection recovers instead: ReplayFlows calls initialize,
-				//     which runs DeleteGroupAll to wipe every group on the bridge and then
-				//     replays only the cached groups, so a group left behind here is removed.
-				//     The only remaining case is a timeout while the connection stays up,
-				//     which is cleared by the next reconnection or agent restart.
+				//   - The cleanup is best effort. If it fails, e.g. because the connection to
+				//     OVS dropped, the group is deleted by the next ReplayFlows. Until then,
+				//     it is harmless: no flow references it, and it is replaced if its ID is
+				//     reused.
 				if errDelete := c.ofEntryOperations.DeleteOFEntries(entry); errDelete != nil {
 					klog.ErrorS(errDelete, "Failed to clean up group after failed commit", "groupID", groupID)
+					c.orphanedGroups.Store(groupID, group)
 				}
 			}
 			return err
@@ -773,6 +769,8 @@ func (c *client) installGroup(cache *sync.Map, groupID binding.GroupIDType, grou
 	}
 	// Update the cache only after a successful Add or Modify
 	cache.Store(groupID, group)
+	// The group ID may have been reused after a failed cleanup.
+	c.orphanedGroups.Delete(groupID)
 	return nil
 }
 
@@ -882,25 +880,110 @@ func (c *client) GetServiceFlowKeys(svcIP net.IP, svcPort uint16, protocol bindi
 	return flowKeys
 }
 
-func (c *client) initialize() error {
-	// After a connection or re-connection, delete all existing group and meter entries, to
-	// avoid "already exist" errors. This will typically happen if the antrea-agent container is
-	// restarted (but not the antrea-ovs one). We do this in initialize(), and not directly in
-	// Initialize(), to ensure that the deletion happen on every re-connection (when
-	// ReplayFlows() is called), even though we typically only see reconnections when the OVS
-	// daemons are restarted. When ovs-vswitchd restarts, group and meter entries are empty by
-	// default and these calls are not required.
-	// This is specific to groups and meters. Flows are replayed with a different cookie number
-	// and conflicts are not possible.
-	if err := c.bridge.DeleteGroupAll(); err != nil {
-		return fmt.Errorf("error when deleting all group entries: %w", err)
-	}
-	if c.ovsMetersAreSupported {
-		if err := c.bridge.DeleteMeterAll(); err != nil {
-			return fmt.Errorf("error when deleting all meter entries: %w", err)
+// preserveExistingGroupsAndMeters handles the groups and meters which exist in OVS when the Agent
+// starts. There are typically some if the antrea-agent container was restarted, but not the
+// antrea-ovs one. They cannot be deleted right away, as OVS would also delete the flows from the
+// previous round which reference them. This would leave some Antrea-native policy rules unenforced
+// and disrupt Service traffic, until the different controllers install their flows again. Instead,
+// they are preserved until these flows have been replaced, and deleted by DeleteStaleFlows.
+//
+//   - Group IDs are allocated again from scratch, so the ID of an existing group must not be
+//     allocated to a new group until the existing one is deleted. Otherwise, the new group would
+//     silently replace the existing one, and the flows from the previous round which reference it
+//     would use the new group, e.g. send traffic to the Endpoints of another Service.
+//   - Meter IDs keep their meaning: the IDs of the PacketIn meters are constant, and the ID of an
+//     Egress QoS meter is the mark of the Egress IP, which is also matched by the flow which
+//     references the meter. New meters replace the existing ones in place.
+//
+// If the existing groups or meters cannot be listed, all of them are deleted, as new groups could
+// otherwise replace existing ones, and stale entries would never be deleted.
+//
+// This must only be called on startup: after a reconnection, the existing groups and meters are the
+// ones we installed, or are already known to be stale.
+func (c *client) preserveExistingGroupsAndMeters() error {
+	refCounts, err := c.ovsctlClient.DumpGroupRefCounts()
+	if err != nil {
+		klog.ErrorS(err, "Failed to list existing OVS groups, deleting all of them; flows which reference them will be missing until they are installed again")
+		if err := c.bridge.DeleteGroupAll(); err != nil {
+			return fmt.Errorf("error when deleting all group entries: %w", err)
 		}
 	}
+	var unusedGroupIDs []binding.GroupIDType
+	for id, refCount := range refCounts {
+		groupID := binding.GroupIDType(id)
+		c.groupIDAllocator.Reserve(groupID)
+		if refCount == 0 {
+			unusedGroupIDs = append(unusedGroupIDs, groupID)
+		} else {
+			c.staleGroupIDs = append(c.staleGroupIDs, groupID)
+		}
+	}
+	// Delete the groups which are not used by any flow, so that they do not accumulate if the Agent
+	// keeps restarting before stale flows can be deleted: the flows installed by the last run have
+	// just been deleted, but not its groups. If OVS has not processed the deletion of these flows
+	// yet, the groups are considered as used, and deleted later.
+	if err := c.deleteStaleGroups(unusedGroupIDs); err != nil {
+		klog.ErrorS(err, "Failed to delete unused OVS groups, will retry when deleting stale flows")
+		c.staleGroupIDs = append(c.staleGroupIDs, unusedGroupIDs...)
+	}
 
+	if c.ovsMetersAreSupported {
+		if c.staleMeterIDs, err = c.ovsctlClient.DumpMeterIDs(); err != nil {
+			klog.ErrorS(err, "Failed to list existing OVS meters, deleting all of them; flows which reference them will be missing until they are installed again")
+			if err := c.bridge.DeleteMeterAll(); err != nil {
+				return fmt.Errorf("error when deleting all meter entries: %w", err)
+			}
+		}
+	}
+	klog.InfoS("Preserving existing OVS groups and meters until stale flows are deleted", "groups", len(c.staleGroupIDs), "meters", len(c.staleMeterIDs))
+	return nil
+}
+
+// deleteStaleGroups deletes groups from the previous round, and makes their IDs available.
+func (c *client) deleteStaleGroups(groupIDs []binding.GroupIDType) error {
+	if len(groupIDs) == 0 {
+		return nil
+	}
+	entries := make([]binding.OFEntry, 0, len(groupIDs))
+	for _, groupID := range groupIDs {
+		entries = append(entries, c.bridge.NewGroup(groupID))
+	}
+	if err := c.ofEntryOperations.DeleteOFEntries(entries); err != nil {
+		return fmt.Errorf("error when deleting stale groups: %w", err)
+	}
+	for _, groupID := range groupIDs {
+		c.groupIDAllocator.Release(groupID)
+	}
+	return nil
+}
+
+// deleteStaleMeters deletes the meters from the previous round which have not been replaced.
+func (c *client) deleteStaleMeters() error {
+	for len(c.staleMeterIDs) > 0 {
+		meterID := c.staleMeterIDs[0]
+		inUse := false
+		switch meterID {
+		case PacketInMeterIDNP, PacketInMeterIDTF, PacketInMeterIDDNS, PacketInMeterIDIGMP:
+			inUse = true
+		default:
+			if c.featureEgress != nil {
+				_, inUse = c.featureEgress.cachedMeter.Load(meterID)
+			}
+		}
+		if !inUse {
+			if err := c.bridge.NewMeter(binding.MeterIDType(meterID), 0).Delete(); err != nil {
+				return fmt.Errorf("error when deleting stale meter %d: %w", meterID, err)
+			}
+		}
+		c.staleMeterIDs = c.staleMeterIDs[1:]
+	}
+	return nil
+}
+
+// initialize installs the default flows, the PacketIn meters, and the initial groups and flows of
+// each feature. It is called on startup and by every ReplayFlows. Entries which already exist are
+// replaced in place.
+func (c *client) initialize() error {
 	if err := c.ofEntryOperations.AddAll(c.defaultFlows()); err != nil {
 		return fmt.Errorf("failed to install default flows: %w", err)
 	}
@@ -976,6 +1059,10 @@ func (c *client) Initialize(roundInfo types.RoundInfo,
 	// the previous round have been deleted).
 	if err := c.deleteFlowsByRoundNum(roundInfo.RoundNum); err != nil {
 		return nil, fmt.Errorf("error when deleting exiting flows for current round number: %v", err)
+	}
+
+	if err := c.preserveExistingGroupsAndMeters(); err != nil {
+		return nil, err
 	}
 
 	return connCh, c.initialize()
@@ -1207,43 +1294,24 @@ func (c *client) ReplayFlows() error {
 	c.bridge.ResetFlowTableStatus()
 
 	var errs []error
-	// initialize deletes all groups and meters before installing the default flows and the
-	// initial groups of each feature (e.g. the NetworkPolicy logging groups). If it fails
-	// part way, some of these groups will be missing from OVS, and the feature flows which
-	// reference them cannot be installed. Keep replaying the remaining entries, so that as
-	// much as possible is restored, but report the failure so that the caller retries. The
-	// caller logs the returned error, which names the failed operations.
+	// initialize installs the default flows and the initial groups of each feature (e.g. the
+	// NetworkPolicy logging groups). If it fails part way, some of these groups may be missing
+	// from OVS, and the feature flows which reference them cannot be installed. Keep replaying
+	// the remaining entries, so that as much as possible is restored, but report the failure so
+	// that the caller retries. The caller logs the returned error, which names the failed
+	// operations.
 	//
-	// Every call replays everything from scratch, including a retry on the same connection, so
-	// a retry does not depend on what a failed attempt left in OVS. Retrying only the failed
-	// part would require knowing which entries OVS has: a group or meter cannot be added again
-	// while it exists, and when a bundle reply times out, whether OVS committed the bundle is
-	// unknown.
+	// ovs-vswitchd may not have restarted, in which case the bridge still has the entries
+	// installed before the disconnection, or by a failed attempt. These entries must not be
+	// deleted first: OVS deletes with a group or meter all the flows which reference it, and until
+	// these are replayed, some Antrea-native policy rules are not enforced and Service traffic is
+	// disrupted. Instead, all entries are replaced in place. The cached entries are what the
+	// bridge should have, and group and meter IDs keep their meaning for the lifetime of the
+	// Agent.
 	//
-	// The trade-off is that every call, including a retry, starts by deleting all groups and
-	// meters, and OVS deletes with them the flows which reference them, including those which
-	// a failed attempt had already restored. Until these flows are replayed later in the same
-	// call:
-	//   - The Reject rules, the Drop and Pass rules with logging enabled and, when deny
-	//     tracking is enabled (with FlowExporter), all the Drop rules of Antrea-native policies
-	//     are not enforced, as their action flows reference a logging group (see
-	//     conjunctionActionDenyFlow and conjunctionActionPassFlow). Traffic matching a missing
-	//     Drop or Reject rule falls through to lower-priority rules, so it is usually allowed.
-	//     Traffic matching a missing Pass rule is evaluated by the lower-priority Antrea-native
-	//     rules instead of the K8s NetworkPolicies, so it can end up denied or allowed.
-	//   - Service traffic is disrupted, as the Service load balancing flows reference groups.
-	//   - The flows which send packets to the Agent through a packet-in meter are missing, e.g.
-	//     for NetworkPolicy logging and Reject, DNS interception for FQDN policies, Traceflow
-	//     and IGMP, and so are the Egress QoS flows.
-	// Flows which reference neither a group nor a meter are replaced in place, without
-	// disruption.
-	//
-	// This only affects traffic after a reconnection to an ovs-vswitchd which did not restart.
-	// After a restart, flow-restore-wait stays set until a replay succeeds, and ovs-vswitchd
-	// does not use its flow tables to handle packets in the meantime. Otherwise, the
-	// disruption lasts as long as the replay, and happens again on every retry until one
-	// succeeds. The caller retries with exponential backoff, which bounds how often a replay
-	// which keeps failing disrupts traffic.
+	// Every call replays everything, including a retry on the same connection, so a retry does
+	// not depend on what a failed attempt left in OVS. Retrying only the failed part would require
+	// knowing which entries OVS has, which is unknown when a bundle reply times out.
 	if err := c.initialize(); err != nil {
 		errs = append(errs, fmt.Errorf("failed to replay initial flows, groups and meters: %w", err))
 	}
@@ -1264,6 +1332,15 @@ func (c *client) ReplayFlows() error {
 			errs = append(errs, fmt.Errorf("failed to replay feature %s flows: %w", featureName, err))
 		}
 	}
+	// Delete the groups which are not in any cache, but which OVS may still have.
+	c.orphanedGroups.Range(func(groupID, group any) bool {
+		if err := c.ofEntryOperations.DeleteOFEntries([]binding.OFEntry{group.(binding.Group)}); err != nil {
+			errs = append(errs, fmt.Errorf("failed to delete orphaned group %d: %w", groupID, err))
+		} else {
+			c.orphanedGroups.Delete(groupID)
+		}
+		return true
+	})
 	return errors.Join(errs...)
 }
 
@@ -1273,11 +1350,21 @@ func (c *client) deleteFlowsByRoundNum(roundNum uint64) error {
 }
 
 func (c *client) DeleteStaleFlows() error {
+	// Exclusive access is required to determine which meters are in use: InstallEgressQoS updates
+	// the meter before the cache.
+	c.replayMutex.Lock()
+	defer c.replayMutex.Unlock()
 	if c.roundInfo.PrevRoundNum == nil {
 		klog.V(2).Info("Previous round number is unset, no flows to delete")
-		return nil
+	} else if err := c.deleteFlowsByRoundNum(*c.roundInfo.PrevRoundNum); err != nil {
+		return err
 	}
-	return c.deleteFlowsByRoundNum(*c.roundInfo.PrevRoundNum)
+	// The groups and meters must be deleted after the flows. OVS processes the messages in order.
+	if err := c.deleteStaleGroups(c.staleGroupIDs); err != nil {
+		return err
+	}
+	c.staleGroupIDs = nil
+	return c.deleteStaleMeters()
 }
 
 func (c *client) SubscribePacketIn(category uint8, pktInQueue *binding.PacketInQueue) error {

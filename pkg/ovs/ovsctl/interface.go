@@ -45,6 +45,11 @@ type OVSCtlClient interface {
 	DumpGroup(groupID uint32) (string, error)
 	// DumpGroups returns OpenFlow groups of the bridge.
 	DumpGroups() ([]string, error)
+	// DumpGroupRefCounts returns the number of flows which reference each OpenFlow group of the
+	// bridge, keyed by group ID.
+	DumpGroupRefCounts() (map[uint32]uint32, error)
+	// DumpMeterIDs returns the IDs of the OpenFlow meters of the bridge.
+	DumpMeterIDs() ([]uint32, error)
 	// DumpPortsDesc returns OpenFlow ports descriptions of the bridge.
 	DumpPortsDesc() ([][]string, error)
 	// SetPortNoFlood sets the given port with config "no-flood". This configuration must work with OpenFlow10.

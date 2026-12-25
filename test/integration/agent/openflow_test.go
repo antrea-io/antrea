@@ -18,6 +18,8 @@
 package agent
 
 import (
+	"bufio"
+	"context"
 	"encoding/hex"
 	"fmt"
 	"net"
@@ -27,6 +29,7 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 	"github.com/stretchr/testify/assert"
@@ -337,8 +340,8 @@ func TestReplayFlowsNetworkPolicyFlows(t *testing.T) {
 	require.Nil(t, err, "Failed to AddPolicyRuleAddress")
 
 	// The action flows of an Antrea-native Drop rule with logging enabled, and of a Reject rule,
-	// reference a logging group. Deleting the group deletes them, and the rules are not
-	// enforced until they are replayed.
+	// reference a logging group. If a replay deleted the group, OVS would delete them, and the
+	// rules would not be enforced until they are replayed.
 	dropAction := crdv1beta1.RuleActionDrop
 	rejectAction := crdv1beta1.RuleActionReject
 	for i, action := range []*crdv1beta1.RuleAction{&dropAction, &rejectAction} {
@@ -435,14 +438,63 @@ func runOVSCommand(t *testing.T, name string, args ...string) {
 	require.NoError(t, err, "Error when running %s %v: %s", name, args, out)
 }
 
+// requireNoFlowDeletion verifies that OVS does not delete any flow of the bridge while fn runs, even if
+// the flow is added again afterwards.
+func requireNoFlowDeletion(t *testing.T, bridge string, fn func()) {
+	t.Helper()
+	require.Empty(t, flowDeletions(t, bridge, fn), "Unexpected flow deletions")
+}
+
+// flowDeletions returns the deletions of flows reported by OVS for the bridge while fn runs, including
+// those of flows which are added again afterwards. Replacing a flow in place is not a deletion.
+func flowDeletions(t *testing.T, bridge string, fn func()) []string {
+	t.Helper()
+	// The timeout is only reached on failure: it unblocks the reads below by killing the command.
+	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, "ovs-ofctl", "-O", "OpenFlow15", "monitor", bridge, "watch:!initial,!add,!modify")
+	stdout, err := cmd.StdoutPipe()
+	require.NoError(t, err)
+	// ovs-ofctl prints the reply to the monitor request to stdout, and the events to stderr.
+	cmd.Stderr = cmd.Stdout
+	require.NoError(t, cmd.Start())
+	defer func() {
+		cancel()
+		cmd.Wait()
+	}()
+	output := bufio.NewScanner(stdout)
+	// Once OVS has replied to the request, it reports all flow deletions.
+	require.True(t, output.Scan(), "No reply to the flow monitor request")
+	require.Contains(t, output.Text(), "FLOW_MONITOR reply")
+
+	fn()
+
+	// Events are ordered, so all the deletions made by fn are reported before the deletion of this
+	// marker flow.
+	const markerCookie = "cookie=0xaaaa1111"
+	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "add-flow", bridge, "table=253,"+markerCookie+",actions=drop")
+	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "del-flows", bridge, markerCookie+"/-1")
+	var deletions []string
+	for output.Scan() {
+		line := output.Text()
+		if !strings.Contains(line, "event=DELETED") {
+			continue
+		}
+		if strings.Contains(line, markerCookie) {
+			return deletions
+		}
+		deletions = append(deletions, line)
+	}
+	require.Fail(t, "No event received for the deletion of the marker flow")
+	return nil
+}
+
 func testReplayFlows(t *testing.T) {
 	var err error
 
 	state := dumpOVSState(t)
 	t.Logf("Dumped %d flows, %d groups and %d meters before deletion & reconciliation", len(state.flows), len(state.groups), len(state.meters))
 	if ofClient.OVSMetersAreSupported() {
-		// The PacketIn meters are deleted and restored by every replay, with the flows which
-		// reference them.
 		require.NotEmpty(t, state.meters, "Expected OVS meters")
 		require.True(t, slices.ContainsFunc(state.flows, func(flow string) bool { return strings.Contains(flow, "meter:") }), "Expected flows referencing a meter")
 	}
@@ -460,8 +512,7 @@ func testReplayFlows(t *testing.T) {
 	}
 	checkReplayOnSameConnection := func() {
 		t.Helper()
-		// Every replay deletes all groups and meters, and OVS deletes the flows which reference
-		// them, so all of these must be restored. Existing flows must not be counted twice.
+		// Existing flows must not be counted twice.
 		assert.Equal(t, state, dumpOVSState(t), "Expected the same flows, groups and meters after another replay")
 		for _, table := range c.GetFlowTableStatus() {
 			assert.Equal(t, flowCounts[table.ID], table.FlowCount, "Flow count changed for table %s", table.Name)
@@ -470,14 +521,16 @@ func testReplayFlows(t *testing.T) {
 	}
 
 	// Replaying again on the same connection, as the Agent does when it retries a failed replay.
-	require.NoError(t, c.ReplayFlows())
+	// Existing entries must be replaced in place: deleting a group or meter would also delete the
+	// flows which reference it, and disrupt traffic until they are replayed.
+	requireNoFlowDeletion(t, br, func() {
+		require.NoError(t, c.ReplayFlows())
+	})
 	checkReplayOnSameConnection()
 
 	// Make a replay fail part way: limit the number of flows in table 0 so that OVS rejects the
 	// bundle of default flows, after deleting one of them, as OVS replaces existing flows instead
-	// of adding new ones. initialize then returns before installing the PacketIn meters and the
-	// initial groups of features, e.g. the NetworkPolicy logging groups, and the flows which
-	// reference these cannot be installed either.
+	// of adding new ones.
 	removeFlowLimit := func() {
 		runOVSCommand(t, "ovs-vsctl", "--if-exists", "remove", "Bridge", br, "flow_tables", "0")
 	}
@@ -485,12 +538,18 @@ func testReplayFlows(t *testing.T) {
 	runOVSCommand(t, "ovs-ofctl", "-O", "OpenFlow15", "--strict", "del-flows", br, "table=0,priority=0")
 	runOVSCommand(t, "ovs-vsctl", "--", "--id=@ft", "create", "Flow_Table", "flow_limit=0", "overflow_policy=refuse",
 		"--", "set", "Bridge", br, "flow_tables:0=@ft")
-	err = c.ReplayFlows()
+	requireNoFlowDeletion(t, br, func() {
+		err = c.ReplayFlows()
+	})
 	removeFlowLimit()
 	require.ErrorContains(t, err, "failed to install default flows")
-	assert.NotEqual(t, state, dumpOVSState(t), "Expected the failed replay to leave entries missing")
-	// The retry deletes again the entries which the failed replay restored.
-	require.NoError(t, c.ReplayFlows())
+	failedState := dumpOVSState(t)
+	assert.Len(t, failedState.flows, len(state.flows)-1, "Only the deleted flow should be missing after the failed replay")
+	assert.Equal(t, state.groups, failedState.groups, "The failed replay should preserve groups")
+	assert.Equal(t, state.meters, failedState.meters, "The failed replay should preserve meters")
+	requireNoFlowDeletion(t, br, func() {
+		require.NoError(t, c.ReplayFlows())
+	})
 	checkReplayOnSameConnection()
 }
 

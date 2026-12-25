@@ -302,3 +302,50 @@ func TestVlanIDAllocator(t *testing.T) {
 	assert.Equal(t, vlanID4, vlanIDAllocator.query(ruleID4))
 	assert.Equal(t, vlanID1, vlanID4)
 }
+
+func TestSkipTo(t *testing.T) {
+	allocate := func(a *idAllocator) uint32 {
+		rule := &types.PolicyRule{}
+		require.NoError(t, a.allocateForRule(rule))
+		return rule.FlowID
+	}
+	a := newIDAllocator(MinAllocatorAsyncDeleteInterval, 1)
+	a.skipTo(100)
+	assert.Equal(t, uint32(100), allocate(a))
+	assert.Equal(t, uint32(101), allocate(a))
+	// Released IDs can be reused.
+	require.NoError(t, a.release(100))
+	assert.Equal(t, uint32(100), allocate(a))
+	assert.Equal(t, uint32(102), allocate(a))
+
+	// IDs which are already allocated are never allocated again.
+	a = newIDAllocator(MinAllocatorAsyncDeleteInterval, 1, 2)
+	a.skipTo(2)
+	assert.Equal(t, uint32(3), allocate(a))
+}
+
+// TestFirstRuleID verifies that consecutive rounds do not allocate the same IDs, including when the
+// round number, which is stored in 16 bits, wraps around.
+func TestFirstRuleID(t *testing.T) {
+	const numRules = 1000
+	ruleIDs := func(roundNum uint64) map[uint32]struct{} {
+		a := newIDAllocator(MinAllocatorAsyncDeleteInterval, dnsInterceptRuleID)
+		a.skipTo(firstRuleID(roundNum))
+		ids := make(map[uint32]struct{})
+		for range numRules {
+			rule := &types.PolicyRule{}
+			require.NoError(t, a.allocateForRule(rule))
+			// The ID used for DNS interception is the same in all rounds.
+			assert.NotEqual(t, dnsInterceptRuleID, rule.FlowID)
+			ids[rule.FlowID] = struct{}{}
+		}
+		require.Len(t, ids, numRules)
+		return ids
+	}
+	for _, rounds := range [][2]uint64{{0, 1}, {1, 2}, {2, 3}, {65534, 65535}, {65535, 0}} {
+		prevIDs, ids := ruleIDs(rounds[0]), ruleIDs(rounds[1])
+		for id := range ids {
+			assert.NotContains(t, prevIDs, id, "ID allocated in both round %d and round %d", rounds[0], rounds[1])
+		}
+	}
+}

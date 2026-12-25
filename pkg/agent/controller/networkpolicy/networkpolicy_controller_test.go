@@ -115,7 +115,8 @@ func newTestControllerWithGroupIDUpdates() (*Controller, *fake.Clientset, *mockR
 		wait.NewGroup(),
 		l7reconciler,
 		0,
-		false)
+		false,
+		0)
 	reconciler := newMockReconciler()
 	controller.podReconciler = reconciler
 	controller.auditLogger = nil
