@@ -1,0 +1,40 @@
+name: Scan Docker image with Trivy
+description: Pull a Docker image, scan it with Trivy, and display the report.
+
+inputs:
+  image:
+    description: Docker image reference to pull and scan
+    required: true
+  report-file:
+    description: Output file path for the Trivy scan report
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Pull Docker image
+      id: pull
+      shell: bash
+      run: docker pull "${{ inputs.image }}"
+    - name: Run Trivy vulnerability scanner
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+      # we cannot use .trivy.yml as we need to override some config parameters
+      # and that is not supported by aquasecurity/trivy-action
+      with:
+        scan-type: 'image'
+        image-ref: ${{ inputs.image }}
+        exit-code: '1'
+        ignore-unfixed: true
+        severity: 'CRITICAL,HIGH'
+        format: 'table'
+        output: ${{ inputs.report-file }}
+        skip-setup-trivy: true
+        # Skip caching, as the workflow handles DB caching once for all images.
+        cache: 'false'
+      env:
+        TRIVY_SKIP_DB_UPDATE: true
+        TRIVY_SKIP_JAVA_DB_UPDATE: true
+    - name: Show Trivy vulnerability scan report
+      if: ${{ !cancelled() && steps.pull.conclusion == 'success' }}
+      shell: bash
+      run: cat "${{ inputs.report-file }}" || true

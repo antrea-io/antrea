@@ -22,15 +22,21 @@ jobs:
     - name: Build Antrea Docker image
       run: |
         ./hack/build-antrea-linux-all.sh --pull
+    - name: Build antrea-mc-controller Docker image
+      run: make build-antrea-mc-controller
+    - name: Build flow-aggregator Docker image
+      run: make flow-aggregator-image
     - name: Install Trivy
       uses: aquasecurity/setup-trivy@81e514348e19b6112ce2a7e3ecbafe19c1e1f567  # v0.3.1
     - name: Download Trivy DB
+      id: download-trivy-db
       # Always download the latest DB for releases, don't use a cached version.
       # Try downloading the vulnerability DB up to 5 times, to account for TOOMANYREQUESTS errors.
       # Need to specify the correct location for the download (using --cache-dir), so that
       # aquasecurity/trivy-action can find it.
       run: |
-        for i in {1..5}; do trivy image --download-db-only --cache-dir $GITHUB_WORKSPACE/.cache/trivy && break || sleep 1; done
+        for i in {1..5}; do trivy image --download-db-only --cache-dir "$GITHUB_WORKSPACE/.cache/trivy" && exit 0; sleep 1; done
+        exit 1
     - name: Run Trivy vulnerability scanner on the antrea-agent Docker image
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       with:
@@ -43,10 +49,35 @@ jobs:
         TRIVY_SKIP_DB_UPDATE: true
         TRIVY_SKIP_JAVA_DB_UPDATE: true
     - name: Run Trivy vulnerability scanner on the antrea-controller Docker image
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
       uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
       with:
         scan-type: 'image'
         image-ref: 'antrea/antrea-controller-ubuntu:latest'
+        trivy-config: '.trivy.yml'
+        skip-setup-trivy: true
+        cache: 'false'
+      env:
+        TRIVY_SKIP_DB_UPDATE: true
+        TRIVY_SKIP_JAVA_DB_UPDATE: true
+    - name: Run Trivy vulnerability scanner on the antrea-mc-controller Docker image
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+      with:
+        scan-type: 'image'
+        image-ref: 'antrea/antrea-mc-controller:latest'
+        trivy-config: '.trivy.yml'
+        skip-setup-trivy: true
+        cache: 'false'
+      env:
+        TRIVY_SKIP_DB_UPDATE: true
+        TRIVY_SKIP_JAVA_DB_UPDATE: true
+    - name: Run Trivy vulnerability scanner on the flow-aggregator Docker image
+      if: ${{ !cancelled() && steps.download-trivy-db.conclusion == 'success' }}
+      uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25  # v0.36.0
+      with:
+        scan-type: 'image'
+        image-ref: 'antrea/flow-aggregator:latest'
         trivy-config: '.trivy.yml'
         skip-setup-trivy: true
         cache: 'false'
