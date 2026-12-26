@@ -18,16 +18,21 @@ package member
 
 import (
 	"context"
+	"crypto/sha256"
 	"errors"
 	"fmt"
+	"sort"
+	"strings"
 
 	corev1 "k8s.io/api/core/v1"
+	discovery "k8s.io/api/discovery/v1"
 	apiequality "k8s.io/apimachinery/pkg/api/equality"
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/client-go/tools/cache"
 	"k8s.io/klog/v2"
+	"k8s.io/utils/ptr"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller"
@@ -42,7 +47,8 @@ import (
 
 const (
 	// cached indexer
-	resImportIndexer = "name.kind"
+	resImportIndexer     = "name.kind"
+	maxEndpointsPerSlice = 1000
 )
 
 func resImportIndexerFunc(obj interface{}) ([]string, error) {
@@ -86,9 +92,10 @@ func newResourceImportReconciler(localClusterClient client.Client,
 // +kubebuilder:rbac:groups=multicluster.crd.antrea.io,resources=resourceimports/finalizers,verbs=update
 // +kubebuilder:rbac:groups=multicluster.x-k8s.io,resources=serviceimports,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=multicluster.x-k8s.io,resources=serviceimports/status,verbs=get;update;patch
-// +kubebuilder:rbac:groups="",resources=endpoints,verbs=get;list;watch;update;create;patch;delete
+// +kubebuilder:rbac:groups="",resources=endpoints,verbs=get;list;watch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;update;create;patch;delete
 // +kubebuilder:rbac:groups="",resources=events,verbs=create
+// +kubebuilder:rbac:groups="discovery.k8s.io",resources=endpointslices,verbs=get;list;watch;create;update;patch;delete
 
 // Reconcile will attempt to ensure that the imported Resource is installed in local cluster as per the
 // ResourceImport object.
@@ -255,79 +262,135 @@ func (r *ResourceImportReconciler) handleResImpDeleteForService(ctx context.Cont
 }
 
 func (r *ResourceImportReconciler) handleResImpUpdateForEndpoints(ctx context.Context, resImp *multiclusterv1alpha1.ResourceImport) (ctrl.Result, error) {
-	epName := common.ToMCResourceName(resImp.Spec.Name)
-	epNamespaced := types.NamespacedName{Namespace: resImp.Spec.Namespace, Name: epName}
-	klog.InfoS("Updating Endpoints corresponding to ResourceImport", "endpoints", epNamespaced.String(),
-		"resourceimport", klog.KObj(resImp))
-
-	ep := &corev1.Endpoints{}
-	err := r.localClusterClient.Get(ctx, epNamespaced, ep)
-	epNotFound := apierrors.IsNotFound(err)
-	if err != nil && !epNotFound {
+	name := common.ToMCResourceName(resImp.Spec.Name)
+	svc := &corev1.Service{}
+	if err := r.localClusterClient.Get(ctx, types.NamespacedName{Namespace: resImp.Spec.Namespace, Name: name}, svc); err != nil {
 		return ctrl.Result{}, err
 	}
-	if !epNotFound {
-		if _, ok := ep.Annotations[common.AntreaMCServiceAnnotation]; !ok {
-			err := errors.New("the Endpoints conflicts with existing one")
-			klog.ErrorS(err, "Unable to import Endpoints", "endpoints", klog.KObj(ep))
-			return ctrl.Result{}, err
+	var slices []multiclusterv1alpha1.EndpointSlice
+	if resImp.Spec.Endpoints != nil {
+		slices = resImp.Spec.Endpoints.EndpointSlices
+		if len(slices) == 0 {
+			slices = common.SubsetsToEndpointSlices(resImp.Spec.Endpoints.Subsets)
 		}
 	}
-
-	newSubsets := resImp.Spec.Endpoints.Subsets
-	mcsEpObj := &corev1.Endpoints{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:        epName,
-			Namespace:   resImp.Spec.Namespace,
-			Annotations: map[string]string{common.AntreaMCServiceAnnotation: "true"},
-		},
-		Subsets: newSubsets,
-	}
-	if epNotFound {
-		err := r.localClusterClient.Create(ctx, mcsEpObj, &client.CreateOptions{})
-		if err != nil {
-			klog.ErrorS(err, "Failed to create MCS Endpoints", "endpoints", klog.KObj(mcsEpObj))
-			return ctrl.Result{}, err
-		}
-		r.installedResImports.Add(*resImp)
+	slices = common.MergeEndpointSlices(slices)
+	if len(slices) == 0 {
 		return ctrl.Result{}, nil
 	}
-	if _, ok := ep.Annotations[common.AntreaMCServiceAnnotation]; !ok {
-		klog.InfoS("Endpoints has no desired annotation, skip update", "annotation", common.AntreaMCServiceAnnotation, "endpoints", epNamespaced.String())
-		return ctrl.Result{}, nil
-	}
-	// TODO: check label difference ?
-	if !apiequality.Semantic.DeepEqual(newSubsets, ep.Subsets) {
-		ep.Subsets = newSubsets
-		err = r.localClusterClient.Update(ctx, ep, &client.UpdateOptions{})
+	desired := make(map[string]struct{}, len(slices))
+	for i, slice := range slices {
+		hash := sha256.Sum256([]byte(common.EndpointPortsKey(slice.Ports)))
+		addressType, err := common.EndpointAddressType(slice.Endpoints)
 		if err != nil {
-			klog.ErrorS(err, "Failed to update MCS Endpoints", "endpoints", epNamespaced.String())
 			return ctrl.Result{}, err
 		}
+		// Keep chunk membership stable when source EndpointSlices arrive in a different order.
+		sort.Slice(slice.Endpoints, func(i, j int) bool {
+			return strings.Join(slice.Endpoints[i].Addresses, "\x00") < strings.Join(slice.Endpoints[j].Addresses, "\x00")
+		})
+		for start := 0; start < len(slice.Endpoints); start += maxEndpointsPerSlice {
+			sliceName := name
+			if i > 0 || start > 0 {
+				sliceName = fmt.Sprintf("%s.%x", name, hash[:8])
+			}
+			if start > 0 {
+				sliceName += fmt.Sprintf("-%d", start/maxEndpointsPerSlice)
+			}
+			desired[sliceName] = struct{}{}
+			end := min(start+maxEndpointsPerSlice, len(slice.Endpoints))
+			newEPS := getMCEndpointSlice(resImp, sliceName, svc, slice.Endpoints[start:end], slice.Ports, addressType)
+			eps := &discovery.EndpointSlice{}
+			err = r.localClusterClient.Get(ctx, types.NamespacedName{Namespace: resImp.Spec.Namespace, Name: sliceName}, eps)
+			if apierrors.IsNotFound(err) {
+				if err := r.localClusterClient.Create(ctx, newEPS); err != nil {
+					return ctrl.Result{}, err
+				}
+				continue
+			}
+			if err != nil {
+				return ctrl.Result{}, err
+			}
+			if _, ok := eps.Annotations[common.AntreaMCServiceAnnotation]; !ok {
+				return ctrl.Result{}, errors.New("the EndpointSlice conflicts with existing one")
+			}
+			if serviceName := eps.Labels[discovery.LabelServiceName]; serviceName != "" && serviceName != svc.Name {
+				return ctrl.Result{}, errors.New("the EndpointSlice belongs to another Service")
+			}
+			if !apiequality.Semantic.DeepEqual(newEPS.Endpoints, eps.Endpoints) ||
+				!apiequality.Semantic.DeepEqual(newEPS.Ports, eps.Ports) ||
+				!apiequality.Semantic.DeepEqual(newEPS.Labels, eps.Labels) ||
+				!apiequality.Semantic.DeepEqual(newEPS.OwnerReferences, eps.OwnerReferences) {
+				eps.Endpoints, eps.Ports = newEPS.Endpoints, newEPS.Ports
+				eps.Labels, eps.OwnerReferences = newEPS.Labels, newEPS.OwnerReferences
+				if err := r.localClusterClient.Update(ctx, eps); err != nil {
+					return ctrl.Result{}, err
+				}
+			}
+		}
+	}
+	if err := r.deleteObsoleteEndpointSlices(ctx, resImp, desired); err != nil {
+		return ctrl.Result{}, err
 	}
 	r.installedResImports.Update(*resImp)
+	if err := r.cleanUpLegacyEndpoints(ctx, resImp.Spec.Namespace, name); err != nil {
+		klog.ErrorS(err, "Failed to clean up legacy Endpoints", "resourceimport", klog.KObj(resImp))
+	}
 	return ctrl.Result{}, nil
 }
 
 func (r *ResourceImportReconciler) handleResImpDeleteForEndpoints(ctx context.Context, resImp *multiclusterv1alpha1.ResourceImport) (ctrl.Result, error) {
-	epName := common.ToMCResourceName(resImp.Spec.Name)
-	epNamespacedName := common.NamespacedName(resImp.Spec.Namespace, epName)
-	klog.InfoS("Deleting Endpoints corresponding to ResourceImport", "endpoints", epNamespacedName,
-		"resourceimport", klog.KObj(resImp))
-
-	ep := &corev1.Endpoints{
-		ObjectMeta: metav1.ObjectMeta{
-			Name:      epName,
-			Namespace: resImp.Spec.Namespace,
-		},
+	name := common.ToMCResourceName(resImp.Spec.Name)
+	if err := r.cleanUpLegacyEndpoints(ctx, resImp.Spec.Namespace, name); err != nil {
+		return ctrl.Result{}, err
 	}
-	err := client.IgnoreNotFound(r.localClusterClient.Delete(ctx, ep, &client.DeleteOptions{}))
-	if err != nil {
-		klog.ErrorS(err, "Failed to delete imported Endpoints", "endpoints", epNamespacedName)
+	if err := r.deleteObsoleteEndpointSlices(ctx, resImp, nil); err != nil {
 		return ctrl.Result{}, err
 	}
 	r.installedResImports.Delete(*resImp)
 	return ctrl.Result{}, nil
+}
+
+func (r *ResourceImportReconciler) deleteObsoleteEndpointSlices(ctx context.Context, resImp *multiclusterv1alpha1.ResourceImport, desired map[string]struct{}) error {
+	slices := &discovery.EndpointSliceList{}
+	if err := r.localClusterClient.List(ctx, slices, client.InNamespace(resImp.Spec.Namespace), client.MatchingLabels{
+		discovery.LabelServiceName: common.ToMCResourceName(resImp.Spec.Name),
+		discovery.LabelManagedBy:   common.AntreaMCSPrefix + "controller",
+	}); err != nil {
+		return err
+	}
+	for i := range slices.Items {
+		slice := &slices.Items[i]
+		if _, ok := desired[slice.Name]; ok {
+			continue
+		}
+		if _, ok := slice.Annotations[common.AntreaMCServiceAnnotation]; !ok {
+			continue
+		}
+		if err := client.IgnoreNotFound(r.localClusterClient.Delete(ctx, slice)); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// cleanUpLegacyEndpoints deletes the legacy Endpoints object with the given name if it carries
+// the Antrea MC annotation, which means it was previously created by this controller before the
+// migration to EndpointSlice.
+func (r *ResourceImportReconciler) cleanUpLegacyEndpoints(ctx context.Context, namespace, name string) error {
+	ep := &corev1.Endpoints{}
+	err := r.localClusterClient.Get(ctx, types.NamespacedName{Namespace: namespace, Name: name}, ep)
+	if apierrors.IsNotFound(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if _, ok := ep.Annotations[common.AntreaMCServiceAnnotation]; !ok {
+		return nil
+	}
+	klog.InfoS("Cleaning up legacy Endpoints resource", "endpoints", common.NamespacedName(namespace, name))
+	return client.IgnoreNotFound(r.localClusterClient.Delete(ctx, ep, &client.DeleteOptions{}))
 }
 
 func getMCService(resImp *multiclusterv1alpha1.ResourceImport) *corev1.Service {
@@ -364,6 +427,37 @@ func getMCServiceImport(resImp *multiclusterv1alpha1.ResourceImport) *k8smcsv1al
 		Spec: resImp.Spec.ServiceImport.Spec,
 	}
 	return svcImp
+}
+
+// getMCEndpointSlice builds an EndpointSlice for the imported endpoints.
+// The EndpointSlice is labeled with the MC Service name and owned by the Service
+// so that Kubernetes GC deletes it automatically when the Service is deleted.
+func getMCEndpointSlice(resImp *multiclusterv1alpha1.ResourceImport, name string, svc *corev1.Service, endpoints []discovery.Endpoint, ports []discovery.EndpointPort, addressType discovery.AddressType) *discovery.EndpointSlice {
+	return &discovery.EndpointSlice{
+		ObjectMeta: metav1.ObjectMeta{
+			Name:      name,
+			Namespace: resImp.Spec.Namespace,
+			Annotations: map[string]string{
+				common.AntreaMCServiceAnnotation: "true",
+			},
+			Labels: map[string]string{
+				discovery.LabelServiceName: svc.Name,
+				discovery.LabelManagedBy:   common.AntreaMCSPrefix + "controller",
+			},
+			OwnerReferences: []metav1.OwnerReference{
+				{
+					APIVersion: "v1",
+					Kind:       "Service",
+					Name:       svc.Name,
+					UID:        svc.UID,
+					Controller: ptr.To(true),
+				},
+			},
+		},
+		AddressType: addressType,
+		Endpoints:   endpoints,
+		Ports:       ports,
+	}
 }
 
 // SetupWithManager sets up the controller with the ClusterManager

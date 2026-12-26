@@ -18,6 +18,7 @@ package v1alpha1
 
 import (
 	v1 "k8s.io/api/core/v1"
+	discoveryv1 "k8s.io/api/discovery/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 
@@ -32,7 +33,19 @@ type ServiceExport struct {
 
 // EndpointsExport exports Endpoints.
 type EndpointsExport struct {
+	// Subsets is the list of endpoint subsets.
+	// Deprecated: Use EndpointSlices instead.
 	Subsets []v1.EndpointSubset `json:"subsets,omitempty"`
+	// EndpointSlices groups endpoints by their port definitions.
+	EndpointSlices []EndpointSlice `json:"endpointSlices,omitempty"`
+}
+
+// EndpointSlice contains endpoints that share the same port definitions.
+type EndpointSlice struct {
+	// Endpoints is the list of endpoints in this group.
+	Endpoints []discoveryv1.Endpoint `json:"endpoints,omitempty"`
+	// Ports is the list of ports exposed by every endpoint in this group.
+	Ports []discoveryv1.EndpointPort `json:"ports,omitempty"`
 }
 
 // ExternalEntityExport exports ExternalEntity.
