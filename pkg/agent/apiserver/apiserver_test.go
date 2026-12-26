@@ -15,13 +15,13 @@
 package apiserver
 
 import (
-	"context"
 	"net"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -40,9 +40,10 @@ import (
 
 type fakeAgentAPIServer struct {
 	*agentAPIServer
-	agentQuerier *aqtest.MockAgentQuerier
-	npQuerier    *queriertest.MockAgentNetworkPolicyInfoQuerier
-	ofClient     *oftest.MockClient
+	agentQuerier     *aqtest.MockAgentQuerier
+	npQuerier        *queriertest.MockAgentNetworkPolicyInfoQuerier
+	ofClient         *oftest.MockClient
+	agentInitialized atomic.Bool
 }
 
 func newFakeAPIServer(t *testing.T) *fakeAgentAPIServer {
@@ -80,15 +81,45 @@ current-context: cluster
 	// InClusterLookup is skipped when testing, otherwise it would always fail as there is no real cluster.
 	authentication.SkipInClusterLookup = true
 	authorization := options.NewDelegatingAuthorizationOptions().WithAlwaysAllowPaths("/healthz", "/livez", "/readyz")
-	apiServer, err := New(agentQuerier, npQuerier, nil, nil, nil, secureServing, authentication, authorization, true, kubeConfigPath, tokenPath, true, true)
-	require.NoError(t, err)
 	fakeAPIServer := &fakeAgentAPIServer{
-		agentAPIServer: apiServer,
-		agentQuerier:   agentQuerier,
-		npQuerier:      npQuerier,
-		ofClient:       ofClient,
+		agentQuerier: agentQuerier,
+		npQuerier:    npQuerier,
+		ofClient:     ofClient,
 	}
+	fakeAPIServer.agentInitialized.Store(true)
+	apiServer, err := New(agentQuerier, npQuerier, nil, nil, nil, secureServing, authentication, authorization, true, kubeConfigPath, tokenPath, true, true, fakeAPIServer.agentInitialized.Load)
+	require.NoError(t, err)
+	fakeAPIServer.agentAPIServer = apiServer
 	return fakeAPIServer
+}
+
+func startAPIServer(t *testing.T, apiserver *fakeAgentAPIServer) {
+	t.Helper()
+	// We use this post-start hook to avoid a rare race condition where
+	// getResponse(apiserver, "/healthz") is called while the healthz check is
+	// still being installed. This happens when the server is queried before
+	// PrepareRun() returns. Because post-start hooks are called much later, by
+	// Run(), we ensure that we only query the server after checks have been
+	// installed.
+	var wg sync.WaitGroup
+	wg.Add(1)
+	err := apiserver.GenericAPIServer.AddPostStartHook(
+		"test-server-ready",
+		func(_ genericapiserver.PostStartHookContext) error {
+			wg.Done()
+			return nil
+		},
+	)
+	require.NoError(t, err)
+	go apiserver.Run(t.Context())
+	wg.Wait()
+
+	// Wait for APIServer to be healthy.
+	// After that, all built-in health checks will be guaranteed to return "ok".
+	require.Eventuallyf(t, func() bool {
+		response := getResponse(apiserver, "/healthz")
+		return response.Body.String() == "ok"
+	}, 5*time.Second, 100*time.Millisecond, "APIServer didn't become healthy within 5 seconds")
 }
 
 func TestAPIServerLivezCheck(t *testing.T) {
@@ -126,37 +157,77 @@ livez check failed
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
 			apiserver := newFakeAPIServer(t)
-			// we use this post-start hook to avoid a rare race condition where
-			// getResponse(apiserver, "/healthz") is called while the healthz check is
-			// still being installed. This happens when the server is queried before
-			// PrepareRun() returns. Because post-start hooks are called much later, by
-			// Run(), we ensure that we only query the server after checks have been
-			// installed.
-			var wg sync.WaitGroup
-			wg.Add(1)
-			apiserver.GenericAPIServer.AddPostStartHook(
-				"test-server-ready",
-				func(_ genericapiserver.PostStartHookContext) error {
-					wg.Done()
-					return nil
-				},
-			)
-			ctx, cancel := context.WithCancel(context.Background())
-			defer cancel()
-			go func() {
-				apiserver.Run(ctx)
-			}()
-			wg.Wait()
-
-			// Wait for APIServer to be healthy.
-			// After that, all built-in health checks will be guaranteed to return "ok".
-			assert.Eventuallyf(t, func() bool {
-				response := getResponse(apiserver, "/healthz")
-				return response.Body.String() == "ok"
-			}, 5*time.Second, 100*time.Millisecond, "APIServer didn't become healthy within 5 seconds")
-
+			startAPIServer(t, apiserver)
 			tt.registerExpectations(apiserver)
 			response := getResponse(apiserver, "/livez")
+			assert.Equal(t, tt.expectedBody, response.Body.String())
+			assert.Equal(t, tt.expectedCode, response.Code)
+		})
+	}
+}
+
+func TestAPIServerReadyzCheck(t *testing.T) {
+	tests := []struct {
+		name                 string
+		agentInitialized     bool
+		registerExpectations func(*fakeAgentAPIServer)
+		expectedCode         int
+		expectedBody         string
+	}{
+		{
+			name:             "watcher connected and agent initialized",
+			agentInitialized: true,
+			registerExpectations: func(apiserver *fakeAgentAPIServer) {
+				apiserver.npQuerier.EXPECT().GetControllerConnectionStatus().Return(true)
+			},
+			expectedCode: 200,
+			expectedBody: "ok",
+		},
+		{
+			name:             "agent initialization incomplete",
+			agentInitialized: false,
+			registerExpectations: func(apiserver *fakeAgentAPIServer) {
+				apiserver.npQuerier.EXPECT().GetControllerConnectionStatus().Return(true)
+			},
+			expectedCode: 500,
+			expectedBody: `[+]ping ok
+[+]log ok
+[+]watcher ok
+[-]agent-init failed: reason withheld
+[+]poststarthook/max-in-flight-filter ok
+[+]poststarthook/storage-object-count-tracker-hook ok
+[+]poststarthook/test-server-ready ok
+[+]shutdown ok
+readyz check failed
+`,
+		},
+		{
+			name:             "watcher disconnected",
+			agentInitialized: true,
+			registerExpectations: func(apiserver *fakeAgentAPIServer) {
+				apiserver.npQuerier.EXPECT().GetControllerConnectionStatus().Return(false)
+			},
+			expectedCode: 500,
+			expectedBody: `[+]ping ok
+[+]log ok
+[-]watcher failed: reason withheld
+[+]agent-init ok
+[+]poststarthook/max-in-flight-filter ok
+[+]poststarthook/storage-object-count-tracker-hook ok
+[+]poststarthook/test-server-ready ok
+[+]shutdown ok
+readyz check failed
+`,
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			apiserver := newFakeAPIServer(t)
+			apiserver.agentInitialized.Store(tt.agentInitialized)
+			startAPIServer(t, apiserver)
+			tt.registerExpectations(apiserver)
+			response := getResponse(apiserver, "/readyz")
 			assert.Equal(t, tt.expectedBody, response.Body.String())
 			assert.Equal(t, tt.expectedCode, response.Code)
 		})
