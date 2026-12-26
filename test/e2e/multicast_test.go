@@ -289,7 +289,7 @@ func runMulticastTestCases(t *testing.T, data *TestData, testNamespace string) {
 		for _, mc := range testcases {
 			mc := mc
 			t.Run(mc.name, func(t *testing.T) {
-				testMulticastStatsWithSendersReceivers(t, data, testNamespace, mc)
+				testMulticastStatsWithSendersReceivers(t, data, testNamespace, transportInterface, mc)
 			})
 		}
 	})
@@ -348,7 +348,7 @@ type ruleConfig struct {
 
 // testMulticastStatsWithSendersReceivers tests multiple multicast senders and receivers cases with specified AntreaNetworkPolicies which may drop/allow IGMP or Multicast traffic.
 // It checks the results of all the multicaststats-related commands, including kubectl get multicastgroups, antctl get podmulticaststats and kubectl get antreanetworkpolicystats.
-func testMulticastStatsWithSendersReceivers(t *testing.T, data *TestData, testNamespace string, mc multicastStatsTestcase) {
+func testMulticastStatsWithSendersReceivers(t *testing.T, data *TestData, testNamespace string, transportInterface string, mc multicastStatsTestcase) {
 	mcjoinWaitTimeout := defaultTimeout / time.Second
 
 	for _, senderConfig := range mc.senderConfigs {
@@ -447,7 +447,44 @@ func testMulticastStatsWithSendersReceivers(t *testing.T, data *TestData, testNa
 		}
 	}
 
-	time.Sleep(5 * time.Second)
+	// The senders send a fixed number of packets and the expected stats count every one of them, so wait
+	// until the Antrea Agent on each receiver's Node has processed the receiver's IGMP report and joined the
+	// multicast group on the transport interface (it also notifies the other Nodes in encap mode) before
+	// starting the senders.
+	nodeGroups := make(map[string]sets.Set[string])
+	for _, receiverConfig := range mc.receiverConfigs {
+		for group, podNames := range mc.multicastGroupsResult {
+			if !podNames.Has(receiverConfig.name) {
+				continue
+			}
+			if _, ok := nodeGroups[receiverConfig.nodeName]; !ok {
+				nodeGroups[receiverConfig.nodeName] = sets.New[string]()
+			}
+			nodeGroups[receiverConfig.nodeName].Insert(group)
+		}
+	}
+	if err := wait.PollUntilContextTimeout(context.Background(), time.Second, defaultTimeout, true, func(ctx context.Context) (bool, error) {
+		for node, groups := range nodeGroups {
+			stdout, _, err := data.RunCommandFromAntreaPodOnNode(node, []string{"ip", "maddr", "show", "dev", transportInterface})
+			if err != nil {
+				return false, err
+			}
+			joinedGroups := sets.New[string]()
+			for _, line := range strings.Split(stdout, "\n") {
+				fields := strings.Fields(line)
+				if len(fields) >= 2 && fields[0] == "inet" {
+					joinedGroups.Insert(fields[1])
+				}
+			}
+			if !joinedGroups.IsSuperset(groups) {
+				t.Logf("Node %s has not joined all multicast groups yet, expected: %v, joined: %v", node, sets.List(groups), sets.List(joinedGroups))
+				return false, nil
+			}
+		}
+		return true, nil
+	}); err != nil {
+		t.Fatalf("Error when waiting for receivers to join multicast groups: %v", err)
+	}
 
 	var wg sync.WaitGroup
 
