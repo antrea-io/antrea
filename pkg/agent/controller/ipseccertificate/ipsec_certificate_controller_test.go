@@ -45,8 +45,10 @@ import (
 	"k8s.io/client-go/kubernetes/fake"
 	k8stesting "k8s.io/client-go/testing"
 	certutil "k8s.io/client-go/util/cert"
+	"k8s.io/client-go/util/keyutil"
 
 	ovsconfigtest "antrea.io/antrea/v2/pkg/ovs/ovsconfig/testing"
+	pkitesting "antrea.io/antrea/v2/pkg/util/pki/testing"
 )
 
 const fakeNodeName = "fake-node-1"
@@ -421,6 +423,28 @@ func signCSR(
 	assert.NoError(t, err)
 	t.Logf("Sign CSR %q successfully", csr.Name)
 	return cert.NotBefore
+}
+
+func Test_newRSAPrivateKey(t *testing.T) {
+	key, keyPEM, err := newRSAPrivateKey()
+	require.NoError(t, err)
+	pkitesting.AssertRSAKeySize(t, key, "unexpected key size")
+
+	parsed, err := keyutil.ParsePrivateKeyPEM(keyPEM)
+	require.NoError(t, err)
+	rsaKey, ok := key.(*rsa.PrivateKey)
+	require.True(t, ok, "expected an RSA private key, got %T", key)
+	assert.True(t, rsaKey.Equal(parsed), "the PEM encoded key does not match the returned key")
+
+	// certutil.MakeCSR picks the signature algorithm of the CSR from the size of the RSA key.
+	csr, err := newCSR("csr-", fakeNodeName, key)
+	require.NoError(t, err)
+	block, _ := pem.Decode(csr.Spec.Request)
+	require.NotNil(t, block, "the CSR does not contain a PEM block")
+	req, err := x509.ParseCertificateRequest(block.Bytes)
+	require.NoError(t, err)
+	assert.Equal(t, x509.SHA384WithRSA, req.SignatureAlgorithm, "unexpected CSR signature algorithm")
+	assert.NoError(t, req.CheckSignature(), "the CSR signature does not verify")
 }
 
 func Test_jitteryDuration(t *testing.T) {

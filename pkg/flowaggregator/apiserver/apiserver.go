@@ -38,6 +38,7 @@ import (
 	"antrea.io/antrea/v2/pkg/flowaggregator/apiserver/handlers/flowrecords"
 	"antrea.io/antrea/v2/pkg/flowaggregator/apiserver/handlers/recordmetrics"
 	"antrea.io/antrea/v2/pkg/flowaggregator/querier"
+	"antrea.io/antrea/v2/pkg/util/pki"
 	"antrea.io/antrea/v2/pkg/version"
 )
 
@@ -126,22 +127,33 @@ func New(faq querier.FlowAggregatorQuerier, bindPort int, cipherSuites []uint16,
 	return &flowAggregatorAPIServer{GenericAPIServer: s}, nil
 }
 
-func newConfig(bindPort int) (*genericapiserver.CompletedConfig, error) {
+// newSecureServingOptions returns the secure serving options of the API server, with an
+// in-memory self-signed serving certificate.
+func newSecureServingOptions(bindPort int) (*genericoptions.SecureServingOptionsWithLoopback, error) {
 	secureServing := genericoptions.NewSecureServingOptions().WithLoopback()
-	authentication := genericoptions.NewDelegatingAuthenticationOptions()
-	authorization := genericoptions.NewDelegatingAuthorizationOptions().WithAlwaysAllowPaths("/healthz", "/livez", "/readyz")
-
 	// Set the PairName but leave certificate directory blank to generate in-memory by default.
 	secureServing.ServerCert.CertDirectory = ""
 	secureServing.ServerCert.PairName = Name
 	secureServing.BindAddress = net.IPv4zero
 	secureServing.BindPort = bindPort
 
-	authentication.WithRequestTimeout(authenticationTimeout)
-
-	if err := secureServing.MaybeDefaultWithSelfSignedCerts("localhost", nil, []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback}); err != nil {
+	loopbackIPs := []net.IP{net.ParseIP("127.0.0.1"), net.IPv6loopback}
+	if err := pki.MaybeDefaultWithSelfSignedCerts(secureServing.SecureServingOptions, "localhost", nil, loopbackIPs); err != nil {
 		return nil, fmt.Errorf("error creating self-signed certificates: %v", err)
 	}
+	return secureServing, nil
+}
+
+func newConfig(bindPort int) (*genericapiserver.CompletedConfig, error) {
+	secureServing, err := newSecureServingOptions(bindPort)
+	if err != nil {
+		return nil, err
+	}
+	authentication := genericoptions.NewDelegatingAuthenticationOptions()
+	authorization := genericoptions.NewDelegatingAuthorizationOptions().WithAlwaysAllowPaths("/healthz", "/livez", "/readyz")
+
+	authentication.WithRequestTimeout(authenticationTimeout)
+
 	serverConfig := genericapiserver.NewConfig(codecs)
 	if err := secureServing.ApplyTo(&serverConfig.SecureServing, &serverConfig.LoopbackClientConfig); err != nil {
 		return nil, err
