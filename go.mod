@@ -44,7 +44,7 @@ require (
 	github.com/ovn-kubernetes/libovsdb v0.8.2-0.20260514180746-6b4a47e4838f
 	github.com/pkg/sftp v1.13.13
 	github.com/prometheus/client_golang v1.25.0
-	github.com/prometheus/common v0.74.0
+	github.com/prometheus/common v0.75.0
 	github.com/sirupsen/logrus v1.10.2
 	github.com/spf13/afero v1.16.1
 	github.com/spf13/cobra v1.10.2
