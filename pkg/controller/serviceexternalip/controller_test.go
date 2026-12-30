@@ -539,6 +539,66 @@ func TestSyncService(t *testing.T) {
 	})
 }
 
+// TestSyncServiceAllocationFailure verifies that a Service doesn't keep its previous external IP in its status after the
+// IP is released, when a new IP cannot be allocated.
+func TestSyncServiceAllocationFailure(t *testing.T) {
+	tests := []struct {
+		name    string
+		mutator func(svc *corev1.Service)
+	}{
+		{
+			name: "new ExternalIPPool is exhausted",
+			mutator: func(svc *corev1.Service) {
+				svc.Annotations[antreaagenttypes.ServiceExternalIPPoolAnnotationKey] = "eip2"
+			},
+		},
+		{
+			name: "requested IP is used by an Egress",
+			mutator: func(svc *corev1.Service) {
+				svc.Spec.LoadBalancerIP = "1.2.3.5"
+			},
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			stopCh := make(chan struct{})
+			defer close(stopCh)
+			controller := newController(nil, []runtime.Object{
+				newExternalIPPool("eip1", "", "1.2.3.4", "1.2.3.5"),
+				newExternalIPPool("eip2", "", "1.2.4.4", "1.2.4.4"),
+			})
+			controller.informerFactory.Start(stopCh)
+			controller.crdInformerFactory.Start(stopCh)
+			controller.informerFactory.WaitForCacheSync(stopCh)
+			controller.crdInformerFactory.WaitForCacheSync(stopCh)
+			go controller.externalIPAllocator.Run(stopCh)
+			require.True(t, cache.WaitForCacheSync(stopCh, controller.externalIPAllocator.HasSynced))
+			// Allocate IPs directly from the pools, like the Egress controller does.
+			require.NoError(t, controller.externalIPAllocator.UpdateIPAllocation("eip1", net.ParseIP("1.2.3.5")))
+			require.NoError(t, controller.externalIPAllocator.UpdateIPAllocation("eip2", net.ParseIP("1.2.4.4")))
+			go controller.Run(stopCh)
+
+			svc1 := newService("svc1", "ns1", corev1.ServiceTypeLoadBalancer, "", "eip1")
+			_, err := controller.client.CoreV1().Services(svc1.Namespace).Create(context.TODO(), svc1, metav1.CreateOptions{})
+			require.NoError(t, err)
+			checkForServiceExternalIP(t, controller, svc1.Name, svc1.Namespace, "1.2.3.4")
+
+			svc1, err = controller.client.CoreV1().Services(svc1.Namespace).Get(context.TODO(), svc1.Name, metav1.GetOptions{})
+			require.NoError(t, err)
+			_, err = controller.client.CoreV1().Services(svc1.Namespace).Update(context.TODO(), mutateSvc(svc1.DeepCopy(), tt.mutator), metav1.UpdateOptions{})
+			require.NoError(t, err)
+			checkForServiceExternalIP(t, controller, svc1.Name, svc1.Namespace, "")
+
+			// The released IP can be allocated to another Service.
+			svc2 := newService("svc2", "ns1", corev1.ServiceTypeLoadBalancer, "", "eip1")
+			_, err = controller.client.CoreV1().Services(svc2.Namespace).Create(context.TODO(), svc2, metav1.CreateOptions{})
+			require.NoError(t, err)
+			checkForServiceExternalIP(t, controller, svc2.Name, svc2.Namespace, "1.2.3.4")
+			checkForServiceExternalIP(t, controller, svc1.Name, svc1.Namespace, "")
+		})
+	}
+}
+
 func checkForServiceExternalIP(t *testing.T, controller *loadBalancerController, name, namespace, expectedExternalIP string) {
 	t.Helper()
 	require.EventuallyWithT(t, func(c *assert.CollectT) {
