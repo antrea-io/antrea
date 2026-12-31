@@ -19,6 +19,7 @@
 - [Troubleshooting Open vSwitch](#troubleshooting-open-vswitch)
 - [Troubleshooting with antctl](#troubleshooting-with-antctl)
 - [New Pods do not start or have no network connectivity](#new-pods-do-not-start-or-have-no-network-connectivity)
+  - [Diagnosing CNI result conversion failures](#diagnosing-cni-result-conversion-failures)
 - [Profiling Antrea components](#profiling-antrea-components)
 - [Ask your questions to the Antrea community](#ask-your-questions-to-the-antrea-community)
 <!-- /toc -->
@@ -328,6 +329,29 @@ Deleting or fixing the NetworkPolicy lets the Pod start.
 
 The `antrea_agent_pod_policy_realization_duration_seconds` metric reports how
 long new Pods normally wait for their NetworkPolicies.
+
+### Diagnosing CNI result conversion failures
+
+If the Agent logs `Failed to convert CNI result`, check the stage, source and
+target versions, plugin, and container ID. By default the Agent only logs the
+conversion error.
+
+For temporary diagnostics, set the `ANTREA_CNI_CONVERSION_DIAGNOSTICS_DIR`
+environment variable on the `antrea-agent` container to an existing writable
+directory on a restricted volume. The Agent reads this variable at startup.
+Remove it and recreate the container to disable diagnostics.
+
+When enabled, the Agent tests conversion from 0.3.0, 0.4.0, and 1.0.0 at startup
+and every minute using in-memory results without allocating IPs. The first
+failed check or delegated IPAM result conversion triggers one background
+capture per Agent process, including a second set of probes.
+
+Collect the private `cni-conversion-*` subdirectory before replacing the Pod.
+It contains `conversion.json` with build information, probe results, timestamps
+and recent GC pauses, sampled `heap.pprof` and `goroutine.pprof` profiles, and
+Linux process mappings in `maps`. Treat these files as sensitive and remove
+them after analysis. Capture is best effort and does not force GC or restart
+the Agent. Profiles cannot reconstruct individual GC marking decisions.
 
 ## Profiling Antrea components
 
