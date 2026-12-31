@@ -18,6 +18,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"runtime"
 	"strconv"
 	"syscall"
 	"unsafe"
@@ -316,13 +317,24 @@ type netIO struct {
 
 func NewNetIO() NetIOInterface {
 	return &netIO{
-		syscallN:          syscall.SyscallN,
 		getIPForwardTable: getIPForwardTable,
 	}
 }
 
+func (n *netIO) callProcWithPtr(trap uintptr, ptr unsafe.Pointer) uintptr {
+	var r0 uintptr
+	if n.syscallN != nil {
+		r0, _, _ = n.syscallN(trap, uintptr(ptr))
+	} else {
+		r0, _, _ = syscall.SyscallN(trap, uintptr(ptr))
+	}
+	runtime.KeepAlive(ptr)
+	return r0
+}
+
 func (n *netIO) GetIPInterfaceEntry(ipInterfaceRow *MibIPInterfaceRow) (errcode error) {
-	r0, _, _ := n.syscallN(procGetIPInterfaceEntry.Addr(), uintptr(unsafe.Pointer(ipInterfaceRow)))
+	r0 := n.callProcWithPtr(procGetIPInterfaceEntry.Addr(), unsafe.Pointer(ipInterfaceRow))
+	runtime.KeepAlive(ipInterfaceRow)
 	if r0 != 0 {
 		errcode = syscall.Errno(r0)
 	}
@@ -330,7 +342,8 @@ func (n *netIO) GetIPInterfaceEntry(ipInterfaceRow *MibIPInterfaceRow) (errcode 
 }
 
 func (n *netIO) SetIPInterfaceEntry(ipInterfaceRow *MibIPInterfaceRow) (errcode error) {
-	r0, _, _ := n.syscallN(procSetIPInterfaceEntry.Addr(), uintptr(unsafe.Pointer(ipInterfaceRow)))
+	r0 := n.callProcWithPtr(procSetIPInterfaceEntry.Addr(), unsafe.Pointer(ipInterfaceRow))
+	runtime.KeepAlive(ipInterfaceRow)
 	if r0 != 0 {
 		errcode = syscall.Errno(r0)
 	}
@@ -338,7 +351,8 @@ func (n *netIO) SetIPInterfaceEntry(ipInterfaceRow *MibIPInterfaceRow) (errcode 
 }
 
 func (n *netIO) CreateIPForwardEntry(ipForwardEntry *MibIPForwardRow) (errcode error) {
-	r0, _, _ := n.syscallN(procCreateIPForwardEntry.Addr(), uintptr(unsafe.Pointer(ipForwardEntry)))
+	r0 := n.callProcWithPtr(procCreateIPForwardEntry.Addr(), unsafe.Pointer(ipForwardEntry))
+	runtime.KeepAlive(ipForwardEntry)
 	if r0 != 0 {
 		errcode = syscall.Errno(r0)
 	}
@@ -346,7 +360,8 @@ func (n *netIO) CreateIPForwardEntry(ipForwardEntry *MibIPForwardRow) (errcode e
 }
 
 func (n *netIO) DeleteIPForwardEntry(ipForwardEntry *MibIPForwardRow) (errcode error) {
-	r0, _, _ := n.syscallN(procDeleteIPForwardEntry.Addr(), uintptr(unsafe.Pointer(ipForwardEntry)))
+	r0 := n.callProcWithPtr(procDeleteIPForwardEntry.Addr(), unsafe.Pointer(ipForwardEntry))
+	runtime.KeepAlive(ipForwardEntry)
 	if r0 != 0 {
 		errcode = syscall.Errno(r0)
 	}
@@ -354,11 +369,12 @@ func (n *netIO) DeleteIPForwardEntry(ipForwardEntry *MibIPForwardRow) (errcode e
 }
 
 func (n *netIO) freeMibTable(table unsafe.Pointer) {
-	n.syscallN(procFreeMibTable.Addr(), uintptr(table))
+	n.callProcWithPtr(procFreeMibTable.Addr(), table)
 }
 
 func getIPForwardTable(family uint16, ipForwardTable **MibIPForwardTable) (errcode error) {
 	r0, _, _ := syscall.SyscallN(procGetIPForwardTable.Addr(), uintptr(family), uintptr(unsafe.Pointer(ipForwardTable)))
+	runtime.KeepAlive(ipForwardTable)
 	if r0 != 0 {
 		errcode = syscall.Errno(r0)
 	}
@@ -371,7 +387,13 @@ func (n *netIO) ListIPForwardRows(family uint16) ([]MibIPForwardRow, error) {
 	if err != nil {
 		return nil, os.NewSyscallError("iphlpapi.GetIpForwardTable", err)
 	}
+	if table == nil {
+		return nil, nil
+	}
 	defer n.freeMibTable(unsafe.Pointer(table))
+	if table.NumEntries == 0 {
+		return nil, nil
+	}
 
 	// Copy the rows from the table into a new slice as the table's memory will be freed.
 	// Since MibIPForwardRow contains only value data (no references), the operation performs a deep copy.

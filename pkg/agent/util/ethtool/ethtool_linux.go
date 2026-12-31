@@ -16,21 +16,34 @@ package ethtool
 
 import (
 	"fmt"
+	"runtime"
 	"syscall"
 	"unsafe"
+
+	"golang.org/x/sys/unix"
 )
 
 const (
-	IFNAMSIZ        = 16         // defined in linux/if.h
-	SIOCETHTOOL     = 0x8946     // ethtool interface, defined in linux/sockios.h
-	ETHTOOL_STXCSUM = 0x00000017 // set TX hw csum enable, defined in linux/ethtool.h
+	IFNAMSIZ        = unix.IFNAMSIZ        // defined in linux/if.h
+	SIOCETHTOOL     = unix.SIOCETHTOOL     // ethtool interface, defined in linux/sockios.h
+	ETHTOOL_STXCSUM = unix.ETHTOOL_STXCSUM // set TX hw csum enable, defined in linux/ethtool.h
 )
 
-// defined in linux/if.h (struct ifreq)
+// ifReq mirrors Linux struct ifreq (defined in linux/if.h) for pointer-carrying ioctls.
+// Data is kept as unsafe.Pointer rather than uintptr to preserve pointer-ness for Go's
+// garbage collector and stack mover, and trailing padding matches the full kernel struct
+// ifreq size so copy_from_user never reads past the object boundary.
 type ifReq struct {
 	Name [IFNAMSIZ]byte
-	Data uintptr
+	Data unsafe.Pointer
+	_    [unsafe.Sizeof(unix.Ifreq{}) - IFNAMSIZ - unsafe.Sizeof(unsafe.Pointer(nil))]byte
 }
+
+// Compile-time assertions verifying ifReq matches the kernel struct ifreq size.
+var (
+	_ [unsafe.Sizeof(unix.Ifreq{}) - unsafe.Sizeof(ifReq{})]byte
+	_ [unsafe.Sizeof(ifReq{}) - unsafe.Sizeof(unix.Ifreq{})]byte
+)
 
 // defined in linux/ethtool.h (struct ethtool_value)
 type ethtoolValue struct {
@@ -38,35 +51,50 @@ type ethtoolValue struct {
 	Data uint32
 }
 
+var (
+	openEthtoolSocket = func() (int, error) {
+		return syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_IP)
+	}
+	closeEthtoolSocket = syscall.Close
+	ioctlEthtool       = func(fd int, request *ifReq) syscall.Errno {
+		_, _, errno := syscall.RawSyscall(
+			syscall.SYS_IOCTL,
+			uintptr(fd),
+			uintptr(SIOCETHTOOL),
+			uintptr(unsafe.Pointer(request)),
+		)
+		runtime.KeepAlive(request)
+		return errno
+	}
+)
+
 // EthtoolTXHWCsumOff disables TX checksum offload on the specified interface.
 func EthtoolTXHWCsumOff(name string) error {
 	if len(name)+1 > IFNAMSIZ {
 		return fmt.Errorf("name '%s' exceeds IFNAMSIZ (%d)", name, IFNAMSIZ)
 	}
 
-	fd, err := syscall.Socket(syscall.AF_INET, syscall.SOCK_DGRAM, syscall.IPPROTO_IP)
+	fd, err := openEthtoolSocket()
 	if err != nil {
 		return fmt.Errorf("error when opening socket: %v", err)
 	}
-	defer syscall.Close(fd)
+	defer closeEthtoolSocket(fd)
 
 	value := ethtoolValue{
 		Cmd:  ETHTOOL_STXCSUM,
 		Data: 0,
 	}
 	request := ifReq{
-		Data: uintptr(unsafe.Pointer(&value)),
+		Data: unsafe.Pointer(&value),
 	}
-	copy(request.Name[:], []byte(name))
+	copy(request.Name[:], name)
 
 	// We perform the call unconditionally: if TX checksum offload is already disabled the call
 	// will be a no-op and there will be no error.
-	if _, _, errno := syscall.RawSyscall(
-		syscall.SYS_IOCTL,
-		uintptr(fd),
-		uintptr(SIOCETHTOOL),
-		uintptr(unsafe.Pointer(&request)),
-	); errno != 0 {
+	errno := ioctlEthtool(fd, &request)
+	runtime.KeepAlive(&value)
+	runtime.KeepAlive(&request)
+	if errno != 0 {
 		return fmt.Errorf("ioctl call failed: %v", errno)
 	}
 

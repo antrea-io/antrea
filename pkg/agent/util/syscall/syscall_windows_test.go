@@ -220,6 +220,43 @@ func TestListIPForwardRowsFailure(t *testing.T) {
 	assert.Equal(t, wantErr, gotErr)
 }
 
+func TestListIPForwardRowsEmpty(t *testing.T) {
+	t.Run("nil table", func(t *testing.T) {
+		testNetIO := &netIO{
+			getIPForwardTable: func(family uint16, ipForwardTable **MibIPForwardTable) error {
+				*ipForwardTable = nil
+				return nil
+			},
+			syscallN: func(trap uintptr, args ...uintptr) (r1, r2 uintptr, err syscall.Errno) {
+				assert.Fail(t, "freeMibTable shouldn't be called for nil table")
+				return
+			},
+		}
+		gotRows, gotErr := testNetIO.ListIPForwardRows(AF_INET)
+		require.NoError(t, gotErr)
+		assert.Nil(t, gotRows)
+	})
+
+	t.Run("zero entries", func(t *testing.T) {
+		table := MibIPForwardTable{NumEntries: 0}
+		freeMibTableCalled := false
+		testNetIO := &netIO{
+			getIPForwardTable: func(family uint16, ipForwardTable **MibIPForwardTable) error {
+				*ipForwardTable = &table
+				return nil
+			},
+			syscallN: func(trap uintptr, args ...uintptr) (r1, r2 uintptr, err syscall.Errno) {
+				freeMibTableCalled = true
+				return
+			},
+		}
+		gotRows, gotErr := testNetIO.ListIPForwardRows(AF_INET)
+		require.NoError(t, gotErr)
+		assert.True(t, freeMibTableCalled)
+		assert.Nil(t, gotRows)
+	})
+}
+
 func TestListIPForwardRowsSuccess(t *testing.T) {
 	row1 := MibIPForwardRow{
 		Luid:  10,

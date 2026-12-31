@@ -17,7 +17,7 @@
 package syscall
 
 /*
-include <linux/mroute.h>
+#include <linux/mroute.h>
 
 // copied from /uapi/linux/mroute.h
 // The original struct has union of vifc_lcl_addr and vifc_lcl_ifindex.
@@ -43,12 +43,14 @@ const (
 	MRT_TABLE        = C.MRT_TABLE
 	MRT_FLUSH        = C.MRT_FLUSH
 	MAXVIFS          = C.MAXVIFS
+	SIOCGETSGCNT     = C.SIOCGETSGCNT
 )
 
 type Mfcctl C.struct_mfcctl
 type Vifctl C.struct_vifctl_with_ifindex
-type SiocSgReq C.struct_siocsgreq
+type SiocSgReq C.struct_sioc_sg_req
 
 const SizeofMfcctl = C.sizeof_struct_mfcctl
 const SizeofVifctl = C.sizeof_struct_vifctl_with_ifindex
+const SizeofSiocSgReq = C.sizeof_struct_sioc_sg_req
 const SizeofIgmpmsg = C.sizeof_struct_igmpmsg

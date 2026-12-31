@@ -73,7 +73,7 @@ func (s *Socket) GetMroutePacketCount(src net.IP, group net.IP) (uint32, error) 
 	if err != nil {
 		return 0, err
 	}
-	return siocSgReq.Pktcnt, nil
+	return uint32(siocSgReq.Pktcnt), nil
 }
 
 func (s *Socket) DelMrouteEntry(src net.IP, group net.IP, iif uint16) error {
