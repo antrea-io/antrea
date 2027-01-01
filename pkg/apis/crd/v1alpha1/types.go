@@ -546,7 +546,7 @@ type PacketCaptureSpec struct {
 	Packet *Packet `json:"packet,omitempty"`
 	// FileServer specifies the sftp url config for a file server. If present, captured packets will be uploaded to this server.
 	// If not, the packet capture results will only be present as a file in the antrea-agent container.
-	// When the capture finished, the path information will be shown in `.status.PacketsFilePath`.
+	// When the capture finishes, the file path is available in `.status.filePath`.
 	FileServer *PacketCaptureFileServer `json:"fileServer,omitempty"`
 }
 
