@@ -562,7 +562,7 @@ destination ports (`tcp_src`, `tcp_dst`, `udp_src`, `udp_dst`), and TCP flags
 
 By default, the command will wait for the Traceflow to succeed or fail, or
 timeout. The default timeout is 10 seconds, but can be changed with the
-`--timeout` (or `-t`) argument. Add the `--no-wait` flag to start a Traceflow
+`--timeout` (or `-t`) argument. Add the `--nowait` flag to start a Traceflow
 without waiting for its results. In this case, the command will not delete the
 Traceflow resource. The `traceflow` command supports yaml and json output.
 
@@ -610,8 +610,8 @@ messages (`icmp_type`, `icmp_code`) and ICMPv6 messages (`icmpv6_type`, `icmpv6_
 The `icmp_type` value can be provided in either numeric or string type (`icmp-echo`,
 `icmp-echoreply`, `icmp-unreach`, `icmp-timxceed`), and the `icmp_code` value can be
 provided in only numeric type. Similarly, for ICMPv6, the `icmpv6_type` can be specified as a
-string: (`icmpv6-echo`, `icmpv6-echoreply`, `icmpv6-dstunreach`, `icmpv6-timxceed`,
-`icmpv6-pkttoobig`, and `icmpv6-paramprob`).
+string: (`icmpv6-echo`, `icmpv6-echoreply`, `icmpv6-unreach`, `icmpv6-timxceed`,
+`icmpv6-pkt-too-big`, and `icmpv6-paramprob`).
 
 The `--direction` (or `-d`) argument can be used to specify the capture direction. Valid values are:
 
@@ -626,7 +626,7 @@ The `--capture-point` (or `-p`) argument can be used to specify the capture poin
 
 By default, the command will wait for the PacketCapture to succeed or fail, or to
 timeout. The default timeout is 60 seconds, but can be changed with the
-`--timeout` (or `-t`) argument. Add the `--no-wait` flag to start a PacketCapture
+`--timeout` (or `-t`) argument. Add the `--nowait` flag to start a PacketCapture
 without waiting for its results. In this case, the command will not delete the
 PacketCapture resource.
 

@@ -190,7 +190,7 @@ spec:
     transportHeader:
       icmpv6:
         # List of ICMPv6 Message Matchers. Each specifies a type and optional code to match against ICMPv6 messages in packets.
-        # type value can be provided either as a string or number. Available string options are 'icmpv6-echo', 'icmpv6-echoreply', 'icmpv6-dstunreach', 'icmpv6-timxceed', 'icmpv6-pkttoobig', and 'icmpv6-paramprob'.
+        # type value can be provided either as a string or number. Available string options are 'icmpv6-echo', 'icmpv6-echoreply', 'icmpv6-unreach', 'icmpv6-timxceed', 'icmpv6-pkt-too-big', and 'icmpv6-paramprob'.
         # code value can only be provided as a number.
         messages:
           - type: icmpv6-echo # echo request, or 128
