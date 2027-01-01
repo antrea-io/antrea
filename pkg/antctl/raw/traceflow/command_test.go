@@ -289,6 +289,26 @@ destination: default/service
 source: default/pod-1
 `,
 		},
+		{
+			name:        "dummy-traceflow-livetraffic-source-ip",
+			src:         ipv4,
+			dst:         dstPod,
+			liveTraffic: "1",
+			outputType:  "yaml",
+			expected: `phase: Succeeded
+source: 192.168.10.10
+destination: default/pod-2
+`,
+		},
+		{
+			name:        "dummy-traceflow-livetraffic-no-source",
+			dst:         dstPod,
+			liveTraffic: "1",
+			outputType:  "yaml",
+			expected: `phase: Succeeded
+destination: default/pod-2
+`,
+		},
 	}
 
 	for _, tt := range tcs {

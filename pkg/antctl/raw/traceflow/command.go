@@ -398,8 +398,12 @@ func output(tf *v1beta1.Traceflow, writer io.Writer) error {
 		Name:        tf.Name,
 		Phase:       tf.Status.Phase,
 		Reason:      tf.Status.Reason,
-		Source:      fmt.Sprintf("%s/%s", tf.Spec.Source.Namespace, tf.Spec.Source.Pod),
 		NodeResults: tf.Status.Results,
+	}
+	if len(tf.Spec.Source.IP) > 0 {
+		r.Source = tf.Spec.Source.IP
+	} else if len(tf.Spec.Source.Pod) != 0 {
+		r.Source = fmt.Sprintf("%s/%s", tf.Spec.Source.Namespace, tf.Spec.Source.Pod)
 	}
 	if len(tf.Spec.Destination.IP) > 0 {
 		r.Destination = tf.Spec.Destination.IP
