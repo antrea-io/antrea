@@ -497,6 +497,11 @@ func (c *Controller) performCapture(
 	file afero.File,
 	device string,
 ) (bool, error) {
+	// Make sure that the capture is stopped when this function returns, e.g., when the target
+	// number of packets have been captured before the deadline.
+	ctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
 	srcIP, dstIP, err := c.parseIPs(ctx, pc)
 	if err != nil {
 		return false, err
@@ -531,7 +536,15 @@ func (c *Controller) performCapture(
 	capturedAny := false
 	for {
 		select {
-		case packet := <-packets:
+		case packet, ok := <-packets:
+			if !ok {
+				// The channel is closed when the context is done, or when packets can no
+				// longer be read.
+				if ctx.Err() != nil {
+					return capturedAny, ctx.Err()
+				}
+				return capturedAny, errors.New("packet channel was closed before the capture was complete")
+			}
 			ci := gopacket.CaptureInfo{
 				Timestamp:     time.Now(),
 				CaptureLength: len(packet.Data()),

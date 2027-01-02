@@ -59,6 +59,13 @@ func (p *pcapCapture) Capture(ctx context.Context, device string, snapLen int, s
 	if err != nil {
 		return nil, err
 	}
+	// Close the socket when the capture is stopped. This also unblocks the goroutine reading from
+	// it, which would otherwise wait for the next matching packet.
+	context.AfterFunc(ctx, func() {
+		if err := eth.Close(); err != nil {
+			klog.ErrorS(err, "Failed to close the capture socket", "device", device)
+		}
+	})
 	if err = eth.SetPromiscuous(false); err != nil {
 		return nil, err
 	}

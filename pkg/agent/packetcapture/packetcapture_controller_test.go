@@ -505,6 +505,69 @@ func TestNotStartedWhenCaptureFails(t *testing.T) {
 }
 
 // TestPacketCaptureControllerRun was used to validate the whole run process is working.
+// channelCapture returns the provided channel, and records the context passed to Capture.
+type channelCapture struct {
+	packets chan gopacket.Packet
+	ctx     context.Context
+}
+
+func (p *channelCapture) Capture(ctx context.Context, device string, snapLen int, srcIP, dstIP net.IP, packet *crdv1alpha1.Packet, direction crdv1alpha1.CaptureDirection) (chan gopacket.Packet, error) {
+	p.ctx = ctx
+	return p.packets, nil
+}
+
+func TestPerformCapture(t *testing.T) {
+	tests := []struct {
+		name string
+		// numPackets is the number of packets sent before the channel is closed.
+		numPackets          int32
+		expectedCapturedAny bool
+		expectedErr         string
+	}{
+		{
+			name:                "target number reached",
+			numPackets:          testCaptureNum,
+			expectedCapturedAny: true,
+		},
+		{
+			name:                "channel closed after some packets",
+			numPackets:          1,
+			expectedCapturedAny: true,
+			expectedErr:         "packet channel was closed",
+		},
+		{
+			name:        "channel closed without packets",
+			expectedErr: "packet channel was closed",
+		},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			capture := &channelCapture{packets: make(chan gopacket.Packet, testCaptureNum)}
+			for range tt.numPackets {
+				capture.packets <- craftTestPacket()
+			}
+			close(capture.packets)
+			pc := genTestCR(t, "pc", testCaptureNum)
+			pcc := newFakePacketCaptureController(t, nil, []runtime.Object{pc})
+			defer pcc.queue.ShutDown()
+			pcc.captureInterface = capture
+			file, err := afero.NewMemMapFs().Create("pc.pcapng")
+			require.NoError(t, err)
+
+			state := &packetCaptureState{targetCapturedPacketsNum: testCaptureNum}
+			capturedAny, err := pcc.performCapture(t.Context(), pc, state, file, "eth0")
+			assert.Equal(t, tt.expectedCapturedAny, capturedAny)
+			if tt.expectedErr == "" {
+				assert.NoError(t, err)
+			} else {
+				assert.ErrorContains(t, err, tt.expectedErr)
+			}
+			// The context must be canceled, as this is what stops the capture.
+			assert.ErrorIs(t, capture.ctx.Err(), context.Canceled)
+		})
+	}
+}
+
 func TestPacketCaptureControllerRun(t *testing.T) {
 	pcs := []struct {
 		name                 string
