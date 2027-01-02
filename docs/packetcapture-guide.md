@@ -158,9 +158,9 @@ spec:
           - type: 0 # echo reply
 ```
 
-The CR above starts a new packet capture of ICMP flows from a Pod named `frontend`
-to a Pod named `backend` using ICMP protocol and targeting at either echo reply or destination (host) unreachable packets.
-It will capture the first 5 packets in the reverse direction (destination to source).
+With `direction: DestinationToSource`, this capture matches ICMP packets sent from
+the `backend` Pod to the `frontend` Pod. It captures the first 5 matching packets:
+echo replies (type 0) or host unreachable messages (type 3, code 1).
 
 Example of PacketCapture CR for capturing packets based on ICMPv6 messages:
 
@@ -190,7 +190,7 @@ spec:
     transportHeader:
       icmpv6:
         # List of ICMPv6 Message Matchers. Each specifies a type and optional code to match against ICMPv6 messages in packets.
-        # type value can be provided either as a string or number. Available string options are 'icmpv6-echo', 'icmpv6-echoreply', 'icmpv6-dstunreach', 'icmpv6-timxceed', 'icmpv6-pkttoobig', and 'icmpv6-paramprob'.
+        # type value can be provided either as a string or number. Available string options are 'icmpv6-echo', 'icmpv6-echoreply', 'icmpv6-unreach', 'icmpv6-timxceed', 'icmpv6-pkt-too-big', and 'icmpv6-paramprob'.
         # code value can only be provided as a number.
         messages:
           - type: icmpv6-echo # echo request, or 128
