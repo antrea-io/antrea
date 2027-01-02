@@ -206,11 +206,12 @@ function setup_gke() {
             --image-type ${GKE_HOST} --machine-type ${MACHINE_TYPE} \
             --cluster-version ${K8S_VERSION} --zone ${GKE_ZONE} \
             --enable-ip-alias \
+            --enable-private-nodes \
             --no-enable-autoupgrade \
             --network ${GKE_NETWORK} \
             --subnetwork ${GKE_SUBNET} \
             --cluster-secondary-range-name pods \
-            --cluster-secondary-range-name services
+            --services-secondary-range-name services
     else
         gcloud container clusters create ${CLUSTER} \
             --image-type ${GKE_HOST} --machine-type ${MACHINE_TYPE} \
@@ -224,8 +225,13 @@ function setup_gke() {
         exit 1
     fi
 
-    mkdir -p ${KUBECONFIG_PATH}
-    KUBECONFIG=${KUBECONFIG_PATH}/kubeconfig gcloud container clusters get-credentials ${CLUSTER} --zone ${GKE_ZONE}
+    mkdir -p "${KUBECONFIG_PATH}"
+    export KUBECONFIG="${KUBECONFIG_PATH}/kubeconfig"
+    if [[ "$SHARED_NETWORK" == true ]]; then
+        gcloud container clusters get-credentials "${CLUSTER}" --zone "${GKE_ZONE}" --internal-ip
+    else
+        gcloud container clusters get-credentials "${CLUSTER}" --zone "${GKE_ZONE}"
+    fi
 
     sleep 10
     if [[ $(kubectl get nodes) ]]; then
