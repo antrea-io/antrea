@@ -55,7 +55,7 @@ checked, so an update which leaves it untouched does not require that permission
 
 If no `fileServer` field is present in the CR, the captured packets file will be saved in the
 antrea-agent Pod (the one on the same Node with the source or destination Pod in the CR). The result
-path information will be available in `.status.FilePath`.
+path information will be available in `.status.filePath`.
 
 Starting with Antrea v2.8, SFTP uploads verify the server's identity by default. Set
 `spec.fileServer.hostPublicKey` to the base64-encoded SSH wire-format public key. Obtain it
