@@ -180,6 +180,60 @@ func TestIPAssigner(t *testing.T) {
 	require.Error(t, err, "VLAN 20 device should be deleted but was not")
 }
 
+func TestIPAssignerVLANIPv6(t *testing.T) {
+	const (
+		ip         = "2001:db8:40::2"
+		vlanName   = "antrea-ext.40"
+		notifyPath = "ipv6/conf/" + vlanName + "/ndisc_notify"
+	)
+	assigner, err := ipassigner.NewIPAssigner(nodeIntf.Name, dummyDeviceName, nil, true)
+	require.NoError(t, err)
+	dummy, err := netlink.LinkByName(dummyDeviceName)
+	require.NoError(t, err)
+	defer netlink.LinkDel(dummy)
+	defer func() {
+		if link, err := netlink.LinkByName(vlanName); err == nil {
+			require.NoError(t, netlink.LinkDel(link))
+		}
+	}()
+
+	globalNotify, err := sysctl.GetSysctlNet("ipv6/conf/all/ndisc_notify")
+	require.NoError(t, err)
+	checkAddress := func(prefix int32) int {
+		t.Helper()
+		link, err := netlink.LinkByName(vlanName)
+		require.NoError(t, err)
+		ips, err := listIPAddresses(link)
+		require.NoError(t, err)
+		assert.Equal(t, sets.New(fmt.Sprintf("%s/%d", ip, prefix)), ips)
+		if globalNotify == 0 {
+			checkSysctl(t, notifyPath, 1)
+		}
+		return link.Attrs().Index
+	}
+
+	subnet := &crdv1b2.SubnetInfo{PrefixLength: 64, VLAN: 40}
+	changed, err := assigner.AssignIP(ip, subnet, false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	index := checkAddress(64)
+
+	// Simulate an Agent restart with an existing address but no per-interface notifications.
+	require.NoError(t, sysctl.SetSysctlNet(notifyPath, 0))
+	restarted, err := ipassigner.NewIPAssigner(nodeIntf.Name, dummyDeviceName, nil, true)
+	require.NoError(t, err)
+	desired := map[string]*crdv1b2.SubnetInfo{ip: subnet}
+	require.NoError(t, restarted.InitIPs(desired))
+	assert.Equal(t, desired, restarted.AssignedIPs())
+	assert.Equal(t, index, checkAddress(64))
+
+	// Changing the prefix of the only address should reuse the VLAN interface.
+	changed, err = restarted.AssignIP(ip, &crdv1b2.SubnetInfo{PrefixLength: 96, VLAN: 40}, false)
+	require.NoError(t, err)
+	require.True(t, changed)
+	assert.Equal(t, index, checkAddress(96))
+}
+
 func TestIPAssignerIgnoresUserInterfaces(t *testing.T) {
 	nodeLinkName := nodeIntf.Name
 	require.NotEmpty(t, nodeLinkName, "Get Node link failed")

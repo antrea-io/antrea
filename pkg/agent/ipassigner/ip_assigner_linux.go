@@ -87,21 +87,21 @@ func (as *assignee) destroy() error {
 	return nil
 }
 
-func (as *assignee) assignToLink(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
-	// If there is a real link, add the IP to its address list.
-	if as.link != nil {
-		addr := getIPNet(ip, subnetInfo)
-		if err := netlink.AddrAdd(as.link, &netlink.Addr{IPNet: addr}); err != nil {
-			if !errors.Is(err, unix.EEXIST) {
-				return fmt.Errorf("failed to add IP %v to interface %s: %v", addr, as.link.Attrs().Name, err)
-			} else {
-				klog.InfoS("IP was already assigned to interface", "ip", ip, "interface", as.link.Attrs().Name)
-			}
-		} else {
-			klog.InfoS("Assigned IP to interface", "ip", ip, "interface", as.link.Attrs().Name)
-		}
+// assignToLink reports whether a new address was added to the kernel.
+func (as *assignee) assignToLink(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) (bool, error) {
+	if as.link == nil {
+		return false, nil
 	}
-	return nil
+	addr := getIPNet(ip, subnetInfo)
+	if err := netlink.AddrAdd(as.link, &netlink.Addr{IPNet: addr}); err != nil {
+		if !errors.Is(err, unix.EEXIST) {
+			return false, fmt.Errorf("failed to add IP %v to interface %s: %w", addr, as.link.Attrs().Name, err)
+		}
+		klog.InfoS("IP was already assigned to interface", "ip", ip, "interface", as.link.Attrs().Name)
+		return false, nil
+	}
+	klog.InfoS("Assigned IP to interface", "ip", ip, "interface", as.link.Attrs().Name)
+	return true, nil
 }
 
 func (as *assignee) addToResponder(ip net.IP) error {
@@ -127,11 +127,54 @@ func (as *assignee) advertise(ip net.IP) {
 			klog.ErrorS(err, "Failed to send gratuitous ARP", "ip", ip)
 		}
 	} else {
+		if _, isVLAN := as.getVLANID(); isVLAN && !as.isIPv6AddressReady(ip) {
+			return
+		}
 		klog.V(2).InfoS("Sending neighbor advertisement", "ip", ip)
 		if err := ndp.NeighborAdvertisement(ip, as.logicalInterface); err != nil {
 			klog.ErrorS(err, "Failed to send neighbor advertisement", "ip", ip)
 		}
 	}
+}
+
+// enableNDPNotify reports whether kernel notifications are enabled after
+// attempting to enable them on the VLAN interface if needed.
+func (as *assignee) enableNDPNotify() bool {
+	path := fmt.Sprintf("ipv6/conf/%s/ndisc_notify", as.logicalInterface.Name)
+	enabled, err := sysctl.GetSysctlNet(path)
+	if err == nil && enabled != 0 {
+		return true
+	}
+	// Linux enables notifications if either the interface or conf/all is enabled.
+	// Check conf/all before writing so a read-only interface setting does not
+	// trigger a redundant userspace advertisement.
+	if enabled, readErr := sysctl.GetSysctlNet("ipv6/conf/all/ndisc_notify"); readErr == nil && enabled != 0 {
+		return true
+	}
+	if err == nil {
+		err = sysctl.SetSysctlNet(path, 1)
+	}
+	if err != nil {
+		klog.ErrorS(err, "Failed to enable ndisc_notify, IPv6 failover may take longer", "interface", as.logicalInterface.Name)
+		return false
+	}
+	return true
+}
+
+// Only advertise a ready VLAN address explicitly, e.g. after an Agent restart.
+// An advertisement for a tentative address can cause DAD to fail.
+func (as *assignee) isIPv6AddressReady(ip net.IP) bool {
+	addresses, err := netlink.AddrList(as.link, netlink.FAMILY_V6)
+	if err != nil {
+		klog.ErrorS(err, "Failed to read VLAN IPv6 addresses for neighbor advertisement", "interface", as.logicalInterface.Name)
+		return false
+	}
+	for _, address := range addresses {
+		if address.IP.Equal(ip) {
+			return address.Flags&(unix.IFA_F_TENTATIVE|unix.IFA_F_DADFAILED) == 0
+		}
+	}
+	return false
 }
 
 func (as *assignee) unassign(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
@@ -377,13 +420,20 @@ func (a *ipAssigner) AssignIP(ip string, subnetInfo *crdv1b2.SubnetInfo, forceAd
 	oldSubnetInfo, exists := a.assignedIPs[ip]
 	// The gateway does not affect address assignment.
 	changed := !exists || !crdv1b2.CompareSubnetInfo(subnetInfo, oldSubnetInfo, true)
-	if changed {
-		if exists {
-			if err := a.unassign(parsedIP, oldSubnetInfo); err != nil {
-				return false, err
-			}
+	if exists && changed {
+		// A prefix change can temporarily remove the last IP on the target VLAN.
+		// Keep the interface so we can reuse it for the new prefix.
+		if err := a.unassign(parsedIP, oldSubnetInfo, as); err != nil {
+			return false, err
 		}
-		if err := as.assignToLink(parsedIP, subnetInfo); err != nil {
+	}
+	var notifyEnabled, addedToLink bool
+	if _, isVLAN := as.getVLANID(); isVLAN && utilnet.IsIPv6(parsedIP) && (changed || forceAdvertise) {
+		notifyEnabled = as.enableNDPNotify()
+	}
+	if changed {
+		addedToLink, err = as.assignToLink(parsedIP, subnetInfo)
+		if err != nil {
 			return false, err
 		}
 	}
@@ -398,7 +448,13 @@ func (a *ipAssigner) AssignIP(ip string, subnetInfo *crdv1b2.SubnetInfo, forceAd
 	if err != nil {
 		return false, err
 	}
-	if changed || forceAdvertise {
+	// Let the kernel announce a newly added VLAN IPv6 address after DAD to avoid
+	// sending a second NA in this call if the address is ready immediately.
+	// A later forceAdvertise can still announce the address once it is ready.
+	// If enabling notifications fails, try a manual NA without waiting for DAD.
+	// If the address is still tentative, a neighbor with a stale entry may keep
+	// using the old MAC until it resolves the address again.
+	if (changed || forceAdvertise) && (!addedToLink || !notifyEnabled) {
 		as.advertise(parsedIP)
 	}
 	return changed, nil
@@ -418,13 +474,13 @@ func (a *ipAssigner) UnassignIP(ip string) (bool, error) {
 		klog.V(2).InfoS("The IP is not assigned", "ip", ip)
 		return false, nil
 	}
-	if err := a.unassign(parsedIP, subnetInfo); err != nil {
+	if err := a.unassign(parsedIP, subnetInfo, nil); err != nil {
 		return false, err
 	}
 	return true, nil
 }
 
-func (a *ipAssigner) unassign(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
+func (a *ipAssigner) unassign(ip net.IP, subnetInfo *crdv1b2.SubnetInfo, keep *assignee) error {
 	as, _ := a.getAssignee(subnetInfo, false)
 	// The assignee doesn't exist, meaning the IP has been unassigned previously.
 	if as == nil {
@@ -433,7 +489,7 @@ func (a *ipAssigner) unassign(ip net.IP, subnetInfo *crdv1b2.SubnetInfo) error {
 	if err := as.unassign(ip, subnetInfo); err != nil {
 		return err
 	}
-	if as.deletable() {
+	if as != keep && as.deletable() {
 		klog.InfoS("Deleting VLAN sub-interface", "interface", as.logicalInterface.Name, "vlan", subnetInfo.VLAN)
 		if err := as.destroy(); err != nil {
 			return err

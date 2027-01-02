@@ -15,6 +15,7 @@
 package e2e
 
 import (
+	"bytes"
 	"context"
 	"fmt"
 	"net"
@@ -32,6 +33,8 @@ import (
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/client-go/kubernetes/scheme"
+	"k8s.io/client-go/tools/remotecommand"
 	"k8s.io/client-go/util/retry"
 	utilnet "k8s.io/utils/net"
 
@@ -513,12 +516,21 @@ func testEgressClientIPFromVLANSubnet(t *testing.T, data *TestData) {
 	for _, tt := range []struct {
 		name     string
 		networks []externalNetwork
+		failover bool
 	}{
 		{name: "ipv4-cluster", networks: []externalNetwork{ipv4}},
 		{name: "ipv6-cluster", networks: []externalNetwork{ipv6}},
 		{name: "dual-stack-cluster", networks: []externalNetwork{ipv6, ipv4}},
+		{name: "dual-stack-failover", networks: []externalNetwork{ipv6, ipv4}, failover: true},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
+			var nodeSelector map[string]string
+			if tt.failover {
+				if workerNodeName(2) == "" || externalInfo.vlanID == 0 {
+					t.Skip("VLAN Egress failover requires two worker Nodes and a non-zero VLAN ID")
+				}
+				nodeSelector = map[string]string{v1.LabelHostname: workerNodeName(1)}
+			}
 			var ranges []v1beta2.IPRange
 			var subnets []v1beta2.SubnetInfo
 			var families []v1.IPFamily
@@ -551,12 +563,13 @@ func testEgressClientIPFromVLANSubnet(t *testing.T, data *TestData) {
 				defer deletePodWrapper(t, data, data.testNamespace, pod)
 				require.NoError(t, data.podWaitForRunning(defaultTimeout, pod, data.testNamespace))
 			}
-			pool := data.createExternalIPPool(t, "pool-vlan", ranges, subnets, nil, nil)
+			pool := data.createExternalIPPool(t, "pool-vlan", ranges, subnets, nil, nodeSelector)
 			defer data.CRDClient.CrdV1beta2().ExternalIPPools().Delete(context.TODO(), pool.Name, metav1.DeleteOptions{})
 			egress := data.createEgress(t, "egress-vlan", nil, map[string]string{"antrea-e2e": clientPod1}, pool.Name, "", nil, families...)
 			defer data.CRDClient.CrdV1beta2().Egresses().Delete(context.TODO(), egress.Name, metav1.DeleteOptions{})
 			egress, err := data.waitForEgressRealized(egress)
 			require.NoError(t, err)
+			require.Len(t, egress.Spec.EgressIPs, len(tt.networks))
 			expectedConditions := []metav1.Condition{
 				{Type: v1beta2.IPAssigned, Status: metav1.ConditionTrue, Reason: "Assigned", Message: "EgressIP is successfully assigned to EgressNode"},
 				{Type: v1beta2.IPAllocated, Status: metav1.ConditionTrue, Reason: "Allocated", Message: "EgressIP is successfully allocated"},
@@ -569,6 +582,57 @@ func testEgressClientIPFromVLANSubnet(t *testing.T, data *TestData) {
 			for i, network := range tt.networks {
 				assertClientIP(data, t, clientPod1, toolboxContainerName, network.serverIP, egress.Spec.EgressIPs[i])
 				assertClientIP(data, t, clientPod2, toolboxContainerName, network.serverIP, defaultClientIPs[i])
+			}
+
+			if tt.failover {
+				require.Equal(t, workerNodeName(1), egress.Status.EgressNode)
+				newNode := workerNodeName(2)
+				poolClient := data.CRDClient.CrdV1beta2().ExternalIPPools()
+				t.Logf("Moving Egress from %s to %s", egress.Status.EgressNode, newNode)
+				const recoveryTimeout = 10 * time.Second
+				start := time.Now()
+				ctx, cancel := context.WithDeadline(t.Context(), start.Add(recoveryTimeout))
+				defer cancel()
+				require.NoError(t, retry.RetryOnConflict(retry.DefaultRetry, func() error {
+					current, err := poolClient.Get(ctx, pool.Name, metav1.GetOptions{})
+					if err != nil {
+						return err
+					}
+					current.Spec.NodeSelector.MatchLabels[v1.LabelHostname] = newNode
+					_, err = poolClient.Update(ctx, current, metav1.UpdateOptions{})
+					return err
+				}))
+				require.NoError(t, wait.PollUntilContextCancel(ctx, 200*time.Millisecond, true,
+					func(ctx context.Context) (bool, error) {
+						current, err := data.CRDClient.CrdV1beta2().Egresses().Get(ctx, egress.Name, metav1.GetOptions{})
+						if err != nil {
+							return false, err
+						}
+						return current.Status.EgressNode == newNode &&
+							slices.Equal(current.Status.EgressIPs, egress.Spec.EgressIPs), nil
+					}), "Egress did not move to %s with IPs %v", newNode, egress.Spec.EgressIPs)
+				// The pre-migration requests populate the gateway's neighbor cache. Check that
+				// replies reach the new Node while preserving the original SNAT addresses.
+				type probeResult struct {
+					elapsed time.Duration
+					err     error
+				}
+				results := make([]chan probeResult, len(tt.networks))
+				for i, network := range tt.networks {
+					results[i] = make(chan probeResult, 1)
+					go func() {
+						err := waitForFailoverClientIP(ctx, data, clientPod1, network.serverIP, egress.Spec.EgressIPs[i])
+						results[i] <- probeResult{elapsed: time.Since(start), err: err}
+					}()
+				}
+				for i, network := range tt.networks {
+					t.Run(string(network.family), func(t *testing.T) {
+						result := <-results[i]
+						require.NoError(t, result.err, "Egress traffic did not recover within %s", recoveryTimeout)
+						t.Logf("Egress traffic recovered in %s", result.elapsed.Round(time.Millisecond))
+					})
+				}
+				return
 			}
 
 			t.Log("Updating the Egress's AppliedTo to clientPod2 only")
@@ -1529,6 +1593,65 @@ func getEgressIP(egress *v1beta2.Egress) string {
 		return ""
 	}
 	return egress.Spec.EgressIPs[0]
+}
+
+func waitForFailoverClientIP(ctx context.Context, data *TestData, pod, serverIP, expectedIP string) error {
+	url := getHTTPURLFromIPPort(serverIP, 8080, "clientip")
+	request := data.clientset.CoreV1().RESTClient().Post().
+		Namespace(data.testNamespace).
+		Resource("pods").
+		Name(pod).
+		SubResource("exec").
+		VersionedParams(&v1.PodExecOptions{
+			Container: toolboxContainerName,
+			Command:   []string{"wget", "-O", "-", url, "-T", "1", "-t", "1"},
+			Stdout:    true,
+			Stderr:    true,
+		}, scheme.ParameterCodec)
+	executor, err := remotecommand.NewSPDYExecutor(data.KubeConfig, "POST", request.URL())
+	if err != nil {
+		return err
+	}
+	var lastProbeErr error
+	err = wait.PollUntilContextCancel(ctx, 100*time.Millisecond, true, func(ctx context.Context) (bool, error) {
+		// The SPDY upgrade can outlive the deadline. Only read the output of a
+		// completed command, as cancellation may leave stream writers running.
+		result := make(chan error, 1)
+		go func() {
+			var stdout, stderr bytes.Buffer
+			if err := executor.StreamWithContext(ctx, remotecommand.StreamOptions{Stdout: &stdout, Stderr: &stderr}); err != nil {
+				if ctx.Err() == nil && stderr.Len() > 0 {
+					err = fmt.Errorf("%w: %s", err, strings.TrimSpace(stderr.String()))
+				}
+				result <- fmt.Errorf("exec wget: %w", err)
+				return
+			}
+			host, _, err := net.SplitHostPort(stdout.String())
+			if err != nil {
+				result <- fmt.Errorf("parse client address %q: %w", stdout.String(), err)
+				return
+			}
+			if host != expectedIP {
+				result <- fmt.Errorf("got client IP %s, want %s", host, expectedIP)
+				return
+			}
+			result <- nil
+		}()
+		select {
+		case probeErr := <-result:
+			if ctx.Err() != nil {
+				return false, ctx.Err()
+			}
+			lastProbeErr = probeErr
+			return probeErr == nil, nil
+		case <-ctx.Done():
+			return false, ctx.Err()
+		}
+	})
+	if err != nil && lastProbeErr != nil {
+		return fmt.Errorf("%w (last probe: %v)", err, lastProbeErr)
+	}
+	return err
 }
 
 // assertClientIP asserts the Pod is translated to the provided client IP.

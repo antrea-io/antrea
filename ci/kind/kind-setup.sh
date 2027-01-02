@@ -361,6 +361,7 @@ function update_kind_ipam_routes {
 
 function configure_vlan_subnets {
   local cluster_name="$1"
+  local cmd
 
   if [[ ${#VLAN_SUBNETS[@]} -eq 0 ]]; then
     return
@@ -388,9 +389,13 @@ function configure_vlan_subnets {
       docker_run_with_host_net ip addr add dev $vlan_interface $subnet
     done
 
-    docker_run_with_host_net iptables -t filter -A FORWARD -i $bridge_interface -o $vlan_interface -j ACCEPT
-    docker_run_with_host_net iptables -t filter -A FORWARD -i $vlan_interface -o $bridge_interface -j ACCEPT
-    docker_run_with_host_net iptables -t filter -A FORWARD -i $vlan_interface -o $vlan_interface -j ACCEPT
+    for cmd in iptables ip6tables; do
+      [[ "$cmd" == "iptables" && "$subnets" != *.* ]] && continue
+      [[ "$cmd" == "ip6tables" && "$subnets" != *:* ]] && continue
+      docker_run_with_host_net "$cmd" -t filter -A FORWARD -i "$bridge_interface" -o "$vlan_interface" -j ACCEPT
+      docker_run_with_host_net "$cmd" -t filter -A FORWARD -i "$vlan_interface" -o "$bridge_interface" -j ACCEPT
+      docker_run_with_host_net "$cmd" -t filter -A FORWARD -i "$vlan_interface" -o "$vlan_interface" -j ACCEPT
+    done
   done
 
   # Allow traffic between VLANs
@@ -420,6 +425,7 @@ function configure_vlan_subnets {
 
 function delete_vlan_subnets {
   local cluster_name="$1"
+  local cmd
 
   echo "Deleting VLAN subnets"
 
@@ -435,8 +441,13 @@ function delete_vlan_subnets {
   for interface in $found_vlan_interfaces ; do
     if [[ $interface =~ ${vlan_interface_prefix}[0-9]+@${bridge_interface} ]]; then
       interface_name=${interface%@*}
-      docker_run_with_host_net iptables -t filter -D FORWARD -i $bridge_interface -o $interface_name -j ACCEPT || true
-      docker_run_with_host_net iptables -t filter -D FORWARD -o $bridge_interface -i $interface_name -j ACCEPT || true
+      # The destroy command may run without the original VLAN subnet arguments.
+      for cmd in iptables ip6tables; do
+        docker_run_with_host_net "$cmd" -t filter -C FORWARD -i "$bridge_interface" -o "$interface_name" -j ACCEPT 2>/dev/null || continue
+        docker_run_with_host_net "$cmd" -t filter -D FORWARD -i "$bridge_interface" -o "$interface_name" -j ACCEPT || true
+        docker_run_with_host_net "$cmd" -t filter -D FORWARD -i "$interface_name" -o "$bridge_interface" -j ACCEPT || true
+        docker_run_with_host_net "$cmd" -t filter -D FORWARD -i "$interface_name" -o "$interface_name" -j ACCEPT || true
+      done
       docker_run_with_host_net ip link del $interface_name
     fi
   done
