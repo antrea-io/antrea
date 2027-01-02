@@ -89,6 +89,68 @@ func TestValidateAntreaClusterNetworkPolicy(t *testing.T) {
 			expectedReason: "",
 		},
 		{
+			name: "acnp-ingress-baseline-missing-action",
+			policy: &crdv1beta1.ClusterNetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "acnp-ingress-baseline-missing-action",
+				},
+				Spec: crdv1beta1.ClusterNetworkPolicySpec{
+					AppliedTo: []crdv1beta1.AppliedTo{
+						{
+							PodSelector: &metav1.LabelSelector{
+								MatchLabels: map[string]string{"foo1": "bar1"},
+							},
+						},
+					},
+					Tier: "Baseline",
+					Ingress: []crdv1beta1.Rule{
+						{
+							From: []crdv1beta1.NetworkPolicyPeer{
+								{
+									PodSelector: &metav1.LabelSelector{
+										MatchLabels: nil,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			operation:      admv1.Create,
+			expectedReason: "`action` is required on each rule",
+		},
+		{
+			name: "acnp-egress-missing-action",
+			policy: &crdv1beta1.ClusterNetworkPolicy{
+				ObjectMeta: metav1.ObjectMeta{
+					Name: "acnp-egress-missing-action",
+				},
+				Spec: crdv1beta1.ClusterNetworkPolicySpec{
+					AppliedTo: []crdv1beta1.AppliedTo{
+						{
+							PodSelector: &metav1.LabelSelector{
+								MatchLabels: nil,
+							},
+						},
+					},
+					Tier: "Application",
+					Egress: []crdv1beta1.Rule{
+						{
+							To: []crdv1beta1.NetworkPolicyPeer{
+								{
+									PodSelector: &metav1.LabelSelector{
+										MatchLabels: nil,
+									},
+								},
+							},
+						},
+					},
+				},
+			},
+			operation:      admv1.Create,
+			expectedReason: "`action` is required on each rule",
+		},
+		{
 			name: "acnp-ingress-baseline-pass-action",
 			policy: &crdv1beta1.ClusterNetworkPolicy{
 				ObjectMeta: metav1.ObjectMeta{
@@ -1881,6 +1943,7 @@ func TestValidateAntreaClusterNetworkPolicy(t *testing.T) {
 									},
 								},
 							},
+							Action: &allowAction,
 						},
 					},
 					Egress: []crdv1beta1.Rule{
@@ -1891,6 +1954,7 @@ func TestValidateAntreaClusterNetworkPolicy(t *testing.T) {
 									ICMP: &crdv1beta1.ICMPProtocol{},
 								},
 							},
+							Action: &allowAction,
 						},
 					},
 				},
