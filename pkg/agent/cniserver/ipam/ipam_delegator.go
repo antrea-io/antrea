@@ -21,7 +21,6 @@ import (
 
 	"github.com/containernetworking/cni/pkg/invoke"
 	"github.com/containernetworking/cni/pkg/types"
-	current "github.com/containernetworking/cni/pkg/types/100"
 	"k8s.io/apimachinery/pkg/util/sets"
 	"k8s.io/klog/v2"
 
@@ -51,7 +50,7 @@ func (d *IPAMDelegator) Add(args *invoke.Args, k8sArgs *argtypes.K8sArgs, networ
 			// Rollback to delete assigned network configuration for failed to execute Add operation
 			args.Command = "DEL"
 			if err := delegateNoResult(d.pluginType, networkConfig, args); err != nil {
-				klog.Errorf("Failed to roll back to delete configuration %s, %v", string(networkConfig), err)
+				klog.ErrorS(err, "Failed to roll back delegated IPAM ADD", "plugin", d.pluginType, "container", args.ContainerID)
 			}
 		}
 	}()
@@ -61,7 +60,7 @@ func (d *IPAMDelegator) Add(args *invoke.Args, k8sArgs *argtypes.K8sArgs, networ
 		return true, nil, err
 	}
 
-	ipamResult, err := current.NewResultFromResult(r)
+	ipamResult, err := conversionMonitor.convertIPAMResult(r, d.pluginType, args.ContainerID)
 	if err != nil {
 		return true, nil, err
 	}

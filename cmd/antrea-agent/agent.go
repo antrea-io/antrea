@@ -702,6 +702,7 @@ func run(o *Options) error {
 
 	if o.nodeType == config.K8sNode {
 		isChaining := networkConfig.TrafficEncapMode.IsNetworkPolicyOnly()
+		ipam.StartConversionDiagnostics(stopCh)
 		cniServer = cniserver.New(
 			o.config.CNISocket,
 			o.config.HostProcPathPrefix,
