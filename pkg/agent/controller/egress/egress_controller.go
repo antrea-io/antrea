@@ -1282,6 +1282,7 @@ func (c *EgressController) watchEgressGroup() {
 	options := metav1.ListOptions{
 		FieldSelector: fields.OneTermEqualSelector("nodeName", c.nodeName).String(),
 	}
+	startTime := time.Now()
 	watcher, err := antreaClient.ControlplaneV1beta2().EgressGroups().Watch(context.TODO(), options)
 	if err != nil {
 		klog.ErrorS(err, "Failed to start watch for EgressGroup")
@@ -1320,7 +1321,7 @@ loop:
 			break loop
 		}
 	}
-	klog.Infof("Received %d init events for EgressGroup", len(initObjects))
+	klog.InfoS("Received init events for EgressGroup", "count", len(initObjects), "duration", time.Since(startTime))
 
 	eventCount += len(initObjects)
 	c.replaceEgressGroups(initObjects)

@@ -1083,6 +1083,7 @@ func (w *watcher) onFullSync() {
 
 func (w *watcher) watch() {
 	klog.InfoS("Starting watch", "objectType", w.objectType)
+	startTime := time.Now()
 	watcher, err := w.watchFunc()
 	if err != nil {
 		klog.ErrorS(err, "Failed to start watch", "objectType", w.objectType)
@@ -1125,7 +1126,7 @@ loop:
 			break loop
 		}
 	}
-	klog.Infof("Received %d init events for %s", len(initObjects), w.objectType)
+	klog.InfoS("Received init events", "objectType", w.objectType, "count", len(initObjects), "duration", time.Since(startTime))
 
 	eventCount += len(initObjects)
 	if err := w.ReplaceFunc(initObjects); err != nil {
