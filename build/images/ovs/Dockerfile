@@ -17,6 +17,8 @@ FROM ubuntu:24.04 AS ovs-debs
 # Some patches may not apply cleanly if a non-default version is provided.
 # See build/images/deps/ovs-version for the default version.
 ARG OVS_VERSION
+# SHA256 of the OVS source archive. See build/images/deps/ovs-checksum.
+ARG OVS_SHA256
 
 # Install dependencies for building OVS deb packages
 # We only install python3 packages and we only support building OVS >= 2.13.0.
@@ -30,7 +32,9 @@ RUN apt-get update && \
 # template marker for DPDK-only build dependencies in debian/control.in. Drop
 # these marker lines when generating the final debian/control for Antrea's
 # non-DPDK build.
-RUN wget -q -O - https://www.openvswitch.org/releases/openvswitch-$OVS_VERSION.tar.gz  | tar xz -C /tmp && \
+RUN wget -q -O /tmp/openvswitch.tar.gz https://www.openvswitch.org/releases/openvswitch-$OVS_VERSION.tar.gz && \
+    echo "${OVS_SHA256}  /tmp/openvswitch.tar.gz" | sha256sum -c - && \
+    tar xzf /tmp/openvswitch.tar.gz -C /tmp && rm /tmp/openvswitch.tar.gz && \
     cd /tmp/openvswitch* && \
     grep -v '^# DPDK_NETDEV' debian/control.in > debian/control && \
     DEB_BUILD_OPTIONS='parallel=8 nocheck nodpdk' fakeroot debian/rules binary && \

@@ -32,6 +32,20 @@ Build the antrea openvswitch image.
         --no-cache              Do not use the local build cache nor the cached image from the registry
         --build-tag             Custom build tag for images."
 
+# Print the SHA256 checksum of the OVS source archive for the given version, as
+# recorded in deps/ovs-checksum. Fail if there is none, e.g. if the version was
+# updated without updating the checksum.
+function get_ovs_checksum() {
+    local version="$1"
+    local checksum
+    checksum=$(awk -v f="openvswitch-${version}.tar.gz" '$2 == f { print $1 }' ../deps/ovs-checksum)
+    if [ -z "$checksum" ]; then
+        echoerr "No checksum for openvswitch-${version}.tar.gz in build/images/deps/ovs-checksum"
+        exit 1
+    fi
+    echo "$checksum"
+}
+
 function print_usage {
     echoerr "$_usage"
 }
@@ -113,6 +127,11 @@ fi
 pushd $THIS_DIR > /dev/null
 
 OVS_VERSION=$(head -n 1 ${OVS_VERSION_FILE})
+OVS_SHA256=""
+if [ "$DISTRO" != "windows" ]; then
+    # The checksum must be updated together with the version.
+    OVS_SHA256=$(get_ovs_checksum "$OVS_VERSION")
+fi
 
 BUILD_CACHE_TAG=$(../build-tag.sh)
 
@@ -144,7 +163,7 @@ fi
 function docker_build_and_push() {
     local image="$1"
     local dockerfile="$2"
-    local build_args="--build-arg OVS_VERSION=$OVS_VERSION"
+    local build_args="--build-arg OVS_VERSION=$OVS_VERSION --build-arg OVS_SHA256=$OVS_SHA256"
     local cache_args=""
     if $PUSH; then
         cache_args="$cache_args --cache-to type=registry,ref=$image-cache:$BUILD_CACHE_TAG,mode=max"
