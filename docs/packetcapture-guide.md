@@ -158,9 +158,9 @@ spec:
           - type: 0 # echo reply
 ```
 
-The CR above starts a new packet capture of ICMP flows from a Pod named `frontend`
-to a Pod named `backend` using ICMP protocol and targeting at either echo reply or destination (host) unreachable packets.
-It will capture the first 5 packets in the reverse direction (destination to source).
+With `direction: DestinationToSource`, this capture matches ICMP packets sent from
+the `backend` Pod to the `frontend` Pod. It captures the first 5 matching packets:
+echo replies (type 0) or host unreachable messages (type 3, code 1).
 
 Example of PacketCapture CR for capturing packets based on ICMPv6 messages:
 
