@@ -153,10 +153,14 @@ func ToAppliedToGroupMsg(in *types.AppliedToGroup, out *controlplane.AppliedToGr
 			}
 		}
 	} else {
+		// The same member can be stored under multiple Nodes (e.g. a NodePort Service
+		// spans all Nodes), so merge the per-Node sets to avoid returning duplicates.
+		allMembers := controlplane.GroupMemberSet{}
 		for _, members := range in.GroupMemberByNode {
-			for _, member := range members {
-				out.GroupMembers = append(out.GroupMembers, *member)
-			}
+			allMembers.Merge(members)
+		}
+		for _, member := range allMembers {
+			out.GroupMembers = append(out.GroupMembers, *member)
 		}
 	}
 }

@@ -200,3 +200,26 @@ func TestWatchAppliedToGroupEvent(t *testing.T) {
 		})
 	}
 }
+
+func TestToAppliedToGroupMsgWithServiceMember(t *testing.T) {
+	serviceMember := &controlplane.GroupMember{Service: &controlplane.ServiceReference{Name: "svc1", Namespace: "default"}}
+	serviceMemberSet := controlplane.NewGroupMemberSet(serviceMember)
+	// An AppliedToGroup for a NodePort Service stores the Service member under every Node.
+	group := &types.AppliedToGroup{
+		Name: "foo",
+		GroupMemberByNode: map[string]controlplane.GroupMemberSet{
+			"node1": serviceMemberSet,
+			"node2": serviceMemberSet,
+			"node3": serviceMemberSet,
+		},
+	}
+
+	out := &controlplane.AppliedToGroup{}
+	ToAppliedToGroupMsg(group, out, true, nil)
+	assert.Equal(t, []controlplane.GroupMember{*serviceMember}, out.GroupMembers)
+
+	nodeName := "node2"
+	outForNode := &controlplane.AppliedToGroup{}
+	ToAppliedToGroupMsg(group, outForNode, true, &nodeName)
+	assert.Equal(t, []controlplane.GroupMember{*serviceMember}, outForNode.GroupMembers)
+}
