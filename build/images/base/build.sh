@@ -32,6 +32,21 @@ Build the antrea base image.
         --no-cache              Do not use the local build cache nor the cached image from the registry
         --build-tag             Custom build tag for images."
 
+# Print the SHA256 checksum of the cni-plugins Linux archive for the given
+# architecture and version, as recorded in deps/cni-binaries-checksums. Fail if
+# there is none, e.g. if the version was updated without updating the checksums.
+function get_cni_binaries_checksum() {
+    local arch="$1"
+    local version="$2"
+    local checksum
+    checksum=$(awk -v f="cni-plugins-linux-${arch}-${version}.tgz" '$2 == f { print $1 }' ../deps/cni-binaries-checksums)
+    if [ -z "$checksum" ]; then
+        echoerr "No checksum for cni-plugins-linux-${arch}-${version}.tgz in build/images/deps/cni-binaries-checksums"
+        exit 1
+    fi
+    echo "$checksum"
+}
+
 function print_usage {
     echoerr "$_usage"
 }
@@ -109,6 +124,9 @@ pushd $THIS_DIR > /dev/null
 
 GO_VERSION=$(head -n 1 ../deps/go-version)
 CNI_BINARIES_VERSION=$(head -n 1 ../deps/cni-binaries-version)
+# The checksums must be updated together with the version.
+CNI_BINARIES_SHA256_AMD64=$(get_cni_binaries_checksum amd64 "$CNI_BINARIES_VERSION")
+CNI_BINARIES_SHA256_ARM64=$(get_cni_binaries_checksum arm64 "$CNI_BINARIES_VERSION")
 SURICATA_VERSION=$(head -n 1 ../deps/suricata-version)
 
 BUILD_CACHE_TAG=$(../build-tag.sh)
@@ -150,7 +168,7 @@ fi
 function docker_build_and_push() {
     local image="$1"
     local dockerfile="$2"
-    local build_args="--build-arg GO_VERSION=$GO_VERSION --build-arg CNI_BINARIES_VERSION=$CNI_BINARIES_VERSION --build-arg SURICATA_VERSION=$SURICATA_VERSION"
+    local build_args="--build-arg GO_VERSION=$GO_VERSION --build-arg CNI_BINARIES_VERSION=$CNI_BINARIES_VERSION --build-arg CNI_BINARIES_SHA256_AMD64=$CNI_BINARIES_SHA256_AMD64 --build-arg CNI_BINARIES_SHA256_ARM64=$CNI_BINARIES_SHA256_ARM64 --build-arg SURICATA_VERSION=$SURICATA_VERSION"
     local build_context="--build-context antrea-openvswitch=docker-image://$ANTREA_OPENVSWITCH_IMAGE"
     local cache_args=""
     if $PUSH; then
