@@ -28,7 +28,11 @@ import (
 
 // EndpointsImport imports Endpoints.
 type EndpointsImport struct {
+	// Subsets is the list of endpoint subsets.
+	// Deprecated: Use EndpointSlices instead.
 	Subsets []v1.EndpointSubset `json:"subsets,omitempty"`
+	// EndpointSlices groups endpoints by their port definitions.
+	EndpointSlices []EndpointSlice `json:"endpointSlices,omitempty"`
 }
 
 // ExternalEntityImport imports ExternalEntity.
