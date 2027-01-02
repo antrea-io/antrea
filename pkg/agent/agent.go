@@ -153,6 +153,8 @@ type Initializer struct {
 	// Components that must not observe stale flows from a previous agent round
 	// should wait on this group before starting.
 	staleFlowsDeletedWait *utilwait.Group
+	// roundNum is the round number used by the current run of the Agent.
+	roundNum              uint64
 	stopCh                <-chan struct{}
 	nodeType              config.NodeType
 	externalNodeNamespace string
@@ -216,6 +218,12 @@ func NewInitializer(
 // GetNodeConfig returns the NodeConfig.
 func (i *Initializer) GetNodeConfig() *config.NodeConfig {
 	return i.nodeConfig
+}
+
+// GetRoundNum returns the round number used by the current run of the Agent. It must be called after
+// Initialize.
+func (i *Initializer) GetRoundNum() uint64 {
+	return i.roundNum
 }
 
 // GetWireGuardClient returns the Wireguard client.
@@ -549,7 +557,8 @@ func (i *Initializer) deleteStaleFlowsWithRetry() bool {
 //     is deleted.
 //  3. all required flows are installed, using the round number obtained from step 1.
 //  4. after convergence, all existing flows for which the round number matches the previous round
-//     number (i.e. the round number which was persisted in OVSDB, if any) are deleted.
+//     number (i.e. the round number which was persisted in OVSDB, if any) are deleted, and then
+//     the groups and meters which only these flows referenced.
 //  5. the new round number obtained from step 1 is persisted to OVSDB.
 //
 // The rationale for not persisting the new round number until after all previous flows have been
@@ -559,6 +568,7 @@ func (i *Initializer) deleteStaleFlowsWithRetry() bool {
 // time.
 func (i *Initializer) initOpenFlowPipeline() error {
 	roundInfo := getRoundInfo(i.ovsBridgeClient)
+	i.roundNum = roundInfo.RoundNum
 
 	// Set up all basic flows.
 	ofConnCh, err := i.ofClient.Initialize(roundInfo, i.nodeConfig, i.networkConfig, i.egressConfig, i.serviceConfig, i.l7NetworkPolicyConfig)
@@ -612,13 +622,14 @@ func (i *Initializer) initOpenFlowPipeline() error {
 //     last reconnection (see below).
 //
 // A step can fail, e.g. a flow replay can fail part way if OVS is too slow to acknowledge a
-// bundle before it times out. Because ReplayFlows starts by deleting all groups and meters, a
-// failed replay can leave OVS without entries that are never installed again otherwise, such as
-// the NetworkPolicy logging groups, which would cause all subsequent installations of flows
-// referencing them to fail. Failed steps are therefore retried with exponential backoff, with
-// no limit on the number of retries, until they succeed. A step which succeeded is not run again
-// until the next reconnection, which runs all the steps again and resets the backoff. No step is
-// retried while the OpenFlow connection is down, as the next reconnection runs all of them.
+// bundle before it times out. If ovs-vswitchd restarted, a failed replay can leave OVS without
+// entries that are never installed again otherwise, such as the NetworkPolicy logging groups, which
+// would cause all subsequent installations of flows referencing them to fail. Retrying is safe, as
+// ReplayFlows replaces existing entries in place. Failed steps are therefore retried with
+// exponential backoff, with no limit on the number of retries, until they succeed. A step which
+// succeeded is not run again until the next reconnection, which runs all the steps again and resets
+// the backoff. No step is retried while the OpenFlow connection is down, as the next reconnection
+// runs all of them.
 //
 // The flow-restore-wait config is set by start_ovs whenever it starts ovs-vswitchd, which then
 // has empty flow tables. After a reconnection to an ovs-vswitchd which did not restart, there is

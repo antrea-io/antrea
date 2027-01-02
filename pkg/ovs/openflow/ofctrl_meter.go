@@ -29,11 +29,19 @@ func (m *ofMeter) Reset() {
 	m.ofctrl.Switch = m.bridge.getOFSwitch()
 }
 
+// Add creates the meter, or modifies it in place if it exists, which preserves the flows which
+// reference it. There is no single OpenFlow command for this, and Send does not wait for the reply
+// of OVS, so Add always sends both commands. If the meter exists, OVS rejects the first one, and
+// ofnet logs an OFPMMFC_METER_EXISTS error which can be ignored.
+//
 // Note: use OFSwitch to directly send MeterModification message rather than bundle message is because the
 // current ofnet implementation for OpenFlow bundle does not support adding MeterModification.
 func (m *ofMeter) Add() error {
 	msg := m.ofctrl.GetBundleMessage(openflow15.MC_ADD)
-	return m.ofctrl.Switch.Send(msg.GetMessage())
+	if err := m.ofctrl.Switch.Send(msg.GetMessage()); err != nil {
+		return err
+	}
+	return m.Modify()
 }
 
 func (m *ofMeter) Modify() error {

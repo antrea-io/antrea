@@ -412,6 +412,14 @@ type client struct {
 	cookieAllocator            cookie.Allocator
 	bridge                     binding.Bridge
 	groupIDAllocator           GroupAllocator
+	// orphanedGroups stores the groups which may exist in OVS even though their installation
+	// failed, keyed by group ID. They are not in any group cache, and are deleted by ReplayFlows.
+	orphanedGroups sync.Map
+	// staleGroupIDs and staleMeterIDs are the IDs of the groups and meters which existed in OVS
+	// when the Agent started. They are preserved until DeleteStaleFlows is called, as flows from
+	// the previous round reference them. They are protected by replayMutex.
+	staleGroupIDs []binding.GroupIDType
+	staleMeterIDs []uint32
 
 	featurePodConnectivity          *featurePodConnectivity
 	featureService                  *featureService
