@@ -19,6 +19,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"time"
 
 	"github.com/spf13/afero"
@@ -1023,12 +1024,70 @@ func run(o *Options) error {
 		go mcStrechedNetworkPolicyController.Run(stopCh)
 	}
 
+	agentQuerier := querier.NewAgentQuerier(
+		nodeConfig,
+		networkConfig,
+		ifaceStore,
+		k8sClient,
+		ofClient,
+		ovsBridgeClient,
+		proxyQuerier,
+		networkPolicyController,
+		o.config.APIPort,
+		o.config.NodePortLocal.PortRange,
+		memberlistCluster,
+		nodeInformer.Lister(),
+		bgpController,
+	)
+
 	// We ensure that flowRestoreCompleteWait.Wait() cannot return until podNetworkWait.Wait() returns.
 	flowRestoreCompleteWait.Increment()
 	go func() {
 		defer flowRestoreCompleteWait.Done()
 		podNetworkWait.Wait()
 	}()
+
+	// Start the agent API server before waiting for flow restoration so /livez is
+	// reachable during slow controller syncs while /readyz remains unready until
+	// agent initialization completes.
+	var agentInitialized atomic.Bool
+	bindAddress := net.IPv4zero
+	if o.nodeType == config.ExternalNode {
+		bindAddress = ipv4Localhost
+	}
+	secureServing := options.NewSecureServingOptions().WithLoopback()
+	secureServing.BindAddress = bindAddress
+	secureServing.BindPort = o.config.APIPort
+	secureServing.CipherSuites = o.tlsCipherSuites
+	secureServing.MinTLSVersion = o.config.TLSMinVersion
+	authentication := options.NewDelegatingAuthenticationOptions()
+	authorization := options.NewDelegatingAuthorizationOptions().WithAlwaysAllowPaths("/healthz", "/livez", "/readyz")
+	apiServer, err := apiserver.New(
+		agentQuerier,
+		networkPolicyController,
+		mcastController,
+		externalIPController,
+		bgpController,
+		secureServing,
+		authentication,
+		authorization,
+		*o.config.EnablePrometheusMetrics,
+		o.config.ClientConnection.Kubeconfig,
+		apis.APIServerLoopbackTokenPath,
+		v4Enabled,
+		v6Enabled,
+		agentInitialized.Load)
+	if err != nil {
+		return fmt.Errorf("error when creating agent API server: %v", err)
+	}
+
+	// The certificate is static and will not be rotated; it will be re-generated if the Agent restarts.
+	agentAPICertData := apiServer.GetCertData()
+	if agentAPICertData == nil {
+		return fmt.Errorf("error when getting generated cert for agent API server")
+	}
+
+	go apiServer.Run(ctx)
 
 	klog.InfoS("Waiting for flow restoration to complete")
 	flowRestoreCompleteWait.Wait()
@@ -1062,6 +1121,7 @@ func run(o *Options) error {
 			secondaryNetworkController.ShutdownAndRestore()
 		}()
 	}
+	agentInitialized.Store(true)
 
 	// statsCollector collects stats and reports to the antrea-controller periodically. For now it's only used for
 	// NetworkPolicy stats and Multicast stats.
@@ -1072,22 +1132,6 @@ func run(o *Options) error {
 		statsCollector := stats.NewCollector(antreaClientProvider, ofClient, networkPolicyController, mcastController, staleFlowsDeletedWait)
 		go statsCollector.Run(stopCh)
 	}
-
-	agentQuerier := querier.NewAgentQuerier(
-		nodeConfig,
-		networkConfig,
-		ifaceStore,
-		k8sClient,
-		ofClient,
-		ovsBridgeClient,
-		proxyQuerier,
-		networkPolicyController,
-		o.config.APIPort,
-		o.config.NodePortLocal.PortRange,
-		memberlistCluster,
-		nodeInformer.Lister(),
-		bgpController,
-	)
 
 	if features.DefaultFeatureGate.Enabled(features.SupportBundleCollection) {
 		nodeNamespace := ""
@@ -1100,43 +1144,6 @@ func run(o *Options) error {
 			ovsctl.NewClient(o.config.OVSBridge), agentQuerier, networkPolicyController, v4Enabled, v6Enabled)
 		go supportBundleController.Run(stopCh)
 	}
-
-	bindAddress := net.IPv4zero
-	if o.nodeType == config.ExternalNode {
-		bindAddress = ipv4Localhost
-	}
-	secureServing := options.NewSecureServingOptions().WithLoopback()
-	secureServing.BindAddress = bindAddress
-	secureServing.BindPort = o.config.APIPort
-	secureServing.CipherSuites = o.tlsCipherSuites
-	secureServing.MinTLSVersion = o.config.TLSMinVersion
-	authentication := options.NewDelegatingAuthenticationOptions()
-	authorization := options.NewDelegatingAuthorizationOptions().WithAlwaysAllowPaths("/healthz", "/livez", "/readyz")
-	apiServer, err := apiserver.New(
-		agentQuerier,
-		networkPolicyController,
-		mcastController,
-		externalIPController,
-		bgpController,
-		secureServing,
-		authentication,
-		authorization,
-		*o.config.EnablePrometheusMetrics,
-		o.config.ClientConnection.Kubeconfig,
-		apis.APIServerLoopbackTokenPath,
-		v4Enabled,
-		v6Enabled)
-	if err != nil {
-		return fmt.Errorf("error when creating agent API server: %v", err)
-	}
-
-	// The certificate is static and will not be rotated; it will be re-generated if the Agent restarts.
-	agentAPICertData := apiServer.GetCertData()
-	if agentAPICertData == nil {
-		return fmt.Errorf("error when getting generated cert for agent API server")
-	}
-
-	go apiServer.Run(ctx)
 
 	// The API certificate is passed on directly to the monitor, instead of being provided by
 	// the agentQuerier. This is to avoid a circular dependency between apiServer and

@@ -132,8 +132,9 @@ func New(aq agentquerier.AgentQuerier,
 	loopbackClientTokenPath string,
 	v4Enabled,
 	v6Enabled bool,
+	agentInitialized func() bool,
 ) (*agentAPIServer, error) {
-	cfg, err := newConfig(aq, npq, secureServing, authentication, authorization, enableMetrics, kubeconfig, loopbackClientTokenPath)
+	cfg, err := newConfig(aq, npq, secureServing, authentication, authorization, enableMetrics, kubeconfig, loopbackClientTokenPath, agentInitialized)
 	if err != nil {
 		return nil, err
 	}
@@ -156,6 +157,7 @@ func newConfig(aq agentquerier.AgentQuerier,
 	enableMetrics bool,
 	kubeconfig string,
 	loopbackClientTokenPath string,
+	agentInitialized func() bool,
 ) (*genericapiserver.CompletedConfig, error) {
 	// kubeconfig file is useful when antrea-agent isn't running as a Pod.
 	if len(kubeconfig) > 0 {
@@ -195,7 +197,13 @@ func newConfig(aq agentquerier.AgentQuerier,
 		}
 		return fmt.Errorf("some watchers may not be connected")
 	})
-	serverConfig.ReadyzChecks = append(serverConfig.ReadyzChecks, watcherCheck)
+	agentInitCheck := healthz.NamedCheck("agent-init", func(_ *http.Request) error {
+		if agentInitialized() {
+			return nil
+		}
+		return fmt.Errorf("agent initialization has not completed")
+	})
+	serverConfig.ReadyzChecks = append(serverConfig.ReadyzChecks, watcherCheck, agentInitCheck)
 	// Add liveness probe to check the connection with OFSwitch.
 	// This helps automatic recovery if some issues cause OFSwitch reconnection to not work properly, e.g. issue #4092.
 	ovsConnCheck := healthz.NamedCheck("ovs", func(_ *http.Request) error {

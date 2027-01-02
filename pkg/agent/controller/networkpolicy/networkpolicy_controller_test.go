@@ -15,6 +15,7 @@
 package networkpolicy
 
 import (
+	"context"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -23,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
@@ -990,4 +992,42 @@ func TestGetFqdnCache(t *testing.T) {
 	pattern := regexp.MustCompile("^.*[.]io$")
 	returnedList = controller.GetFQDNCache(&querier.FQDNCacheFilter{DomainRegex: pattern})
 	assert.ElementsMatch(t, []agenttypes.DnsCacheEntry{expectedEntryList[3]}, returnedList)
+}
+
+func TestWatchStartTimeout(t *testing.T) {
+	t.Run("hung watch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			w := watcher{
+				fullSynced: true,
+				watchFunc: func(ctx context.Context) (watch.Interface, error) {
+					<-ctx.Done()
+					return nil, ctx.Err()
+				},
+			}
+			start := time.Now()
+			w.watch()
+			assert.Equal(t, 10*time.Second, time.Since(start))
+		})
+	})
+	t.Run("established watch", func(t *testing.T) {
+		synctest.Test(t, func(t *testing.T) {
+			stream := watch.NewFake()
+			var watchCtx context.Context
+			w := watcher{
+				watchFunc: func(ctx context.Context) (watch.Interface, error) {
+					watchCtx = ctx
+					return stream, nil
+				},
+			}
+			go w.watch()
+			synctest.Wait()
+			time.Sleep(watchStartTimeout + time.Second)
+			synctest.Wait()
+			assert.True(t, w.isConnected())
+			assert.NoError(t, watchCtx.Err())
+			stream.Stop()
+			synctest.Wait()
+			assert.ErrorIs(t, watchCtx.Err(), context.Canceled)
+		})
+	})
 }
