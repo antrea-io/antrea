@@ -16,6 +16,7 @@ package serviceexternalip
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"net"
 	"reflect"
@@ -521,7 +522,8 @@ func (c *ServiceExternalIPController) syncService(key apimachinerytypes.Namespac
 
 	newExternalIP, err := c.allocateExternalIP(key, currentIPPool, service.Spec.LoadBalancerIP, allowSharedIP)
 	if err != nil {
-		return err
+		// The previous external IP has been released, make sure it doesn't stay in the Service's status.
+		return errors.Join(err, c.updateServiceLoadBalancerIP(service, nil))
 	}
 	if err := c.updateServiceLoadBalancerIP(service, newExternalIP); err != nil {
 		return err
