@@ -74,6 +74,9 @@ const (
 	// Allow independent address notifications to arrive before reporting a detection failure.
 	egressIPDetectionGracePeriod   = 5 * time.Second
 	egressIPDetectionRetryInterval = time.Second
+	// How long to wait before advertising the Egress IPs again after taking them over. It matches
+	// the interval between ARP announcements (ANNOUNCE_INTERVAL) in RFC 5227.
+	egressIPReadvertiseDelay = 2 * time.Second
 	// Default number of workers processing an Egress change.
 	defaultWorkers = 4
 	// Disable resyncing.
@@ -112,6 +115,8 @@ type egressState struct {
 	// Track the detection grace period for the current assignment.
 	ipDetectionNode      string
 	ipDetectionStartTime time.Time
+	// When to advertise the IPs again after this Node took them over. Zero if not needed.
+	readvertiseTime time.Time
 }
 
 type rateLimitMeter struct {
@@ -1134,6 +1139,16 @@ func (c *EgressController) syncEgress(egressName string) error {
 	// Update status after reconciling flows so conversion webhook failures do not interrupt Pod SNAT.
 	if err := c.updateEgressStatus(egress, desiredEgressIPs, desiredNode, nil); err != nil {
 		return fmt.Errorf("update Egress %s status error: %w", egressName, err)
+	}
+	if mark != 0 && desiredNode == c.nodeName {
+		if egress.Status.EgressNode != c.nodeName {
+			// Until the previous owner learns that it must release the IPs, it may advertise them
+			// after we do, without us being notified. Advertise them again once it has settled.
+			eState.readvertiseTime = time.Now().Add(egressIPReadvertiseDelay)
+		}
+		if !eState.readvertiseTime.IsZero() {
+			c.queue.AddAfter(egressName, time.Until(eState.readvertiseTime))
+		}
 	}
 	return nil
 }

@@ -140,7 +140,7 @@ func (c *EgressController) egressSubnetInfos(egress *crdv1b2.Egress, ips []strin
 // assignEgressIPs updates the addresses independently. If a later assignment fails, keeping
 // the earlier addresses avoids repeated add and delete events that bypass the retry backoff.
 // The Egress state tracks all addresses for cleanup, and datapath realization requires the whole group.
-func (c *EgressController) assignEgressIPs(egress *crdv1b2.Egress, ips []string, subnets []*crdv1b2.SubnetInfo, node string) error {
+func (c *EgressController) assignEgressIPs(egress *crdv1b2.Egress, ips []string, subnets []*crdv1b2.SubnetInfo, node string, readvertise bool) error {
 	group := c.getEgressIPGroup(ips)
 	group.mutex.Lock()
 	defer group.mutex.Unlock()
@@ -153,7 +153,7 @@ func (c *EgressController) assignEgressIPs(egress *crdv1b2.Egress, ips []string,
 	for i, value := range ips {
 		ip := net.ParseIP(value).String()
 		if node == c.nodeName {
-			assigned, err := c.ipAssigner.AssignIP(ip, subnets[i], egress.Status.EgressNode != c.nodeName)
+			assigned, err := c.ipAssigner.AssignIP(ip, subnets[i], readvertise || egress.Status.EgressNode != c.nodeName)
 			if err != nil {
 				return err
 			}
@@ -225,8 +225,12 @@ func (c *EgressController) reconcileEgressIPGroup(egress *crdv1b2.Egress, state 
 			err = errors.Join(err, fmt.Errorf("error rolling back Egress IP datapath: %w", cleanupErr))
 		}
 	}()
-	if err := c.assignEgressIPs(egress, state.egressIPs, subnets, node); err != nil {
+	readvertise := !state.readvertiseTime.IsZero() && !time.Now().Before(state.readvertiseTime)
+	if err := c.assignEgressIPs(egress, state.egressIPs, subnets, node, readvertise); err != nil {
 		return 0, err
+	}
+	if readvertise || node != c.nodeName {
+		state.readvertiseTime = time.Time{}
 	}
 	return c.realizeEgressIPs(state, subnets, node)
 }
