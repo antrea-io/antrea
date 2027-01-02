@@ -1386,6 +1386,10 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 	c.replayMutex.RLock()
 	defer c.replayMutex.RUnlock()
 
+	// The policy workers are not started yet, but Traceflow may read the cache concurrently.
+	c.featureNetworkPolicy.conjMatchFlowLock.Lock()
+	defer c.featureNetworkPolicy.conjMatchFlowLock.Unlock()
+
 	var allFlowMessages []*openflow15.FlowMod
 	var conjunctions []*policyRuleConjunction
 
@@ -1440,9 +1444,8 @@ func (c *client) BatchInstallPolicyRuleFlows(ofPolicyRules []*types.PolicyRule) 
 // returns a function which restores it. The restored cache holds the same context pointers, which the clauses of
 // installed policyRuleConjunctions (e.g. the DNS interception conjunction) reference, and each context gets back its
 // saved state. Contexts created after the snapshot are dropped.
-// Neither this method nor the returned function acquires locks. The caller must exclude flow replay and concurrent
-// cache updates throughout the snapshot, batch changes, and restoration. BatchInstallPolicyRuleFlows holds
-// replayMutex.RLock, which excludes ReplayFlows (taking the write lock), and runs before policy workers start.
+// Neither this method nor the returned function acquires locks. The caller must hold replayMutex.RLock and
+// conjMatchFlowLock throughout the snapshot, batch changes, and restoration, as BatchInstallPolicyRuleFlows does.
 func (f *featureNetworkPolicy) snapshotConjMatchFlowCache() func() {
 	type ctxSnapshot struct {
 		ctx   *conjMatchFlowContext
