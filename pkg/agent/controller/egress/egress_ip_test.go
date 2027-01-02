@@ -852,7 +852,7 @@ func TestAssignEgressIPGroupEvents(t *testing.T) {
 					c.mockIPAssigner.EXPECT().UnassignIP(ip).Return(err == nil, err)
 				}
 			}
-			err := c.assignEgressIPs(&crdv1b2.Egress{ObjectMeta: metav1.ObjectMeta{Name: "egress"}}, tt.ips, make([]*crdv1b2.SubnetInfo, len(tt.ips)), node)
+			err := c.assignEgressIPs(&crdv1b2.Egress{ObjectMeta: metav1.ObjectMeta{Name: "egress"}}, tt.ips, make([]*crdv1b2.SubnetInfo, len(tt.ips)), node, false)
 			if tt.failSecondIP {
 				require.Error(t, err)
 			} else {
@@ -1227,6 +1227,65 @@ func TestFormerEgressNodeWithdrawsAssignment(t *testing.T) {
 				require.Empty(t, stored.Status.EgressIPs)
 				require.Nil(t, meta.FindStatusCondition(stored.Status.Conditions, crdv1b2.IPAssigned))
 			}
+		})
+	}
+}
+
+func TestReadvertiseEgressIPsAfterTakeover(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		lostIPs bool
+	}{
+		{name: "still the owner"},
+		{name: "ownership lost before the delay", lostIPs: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			synctest.Test(t, func(t *testing.T) {
+				ip := fakeLocalEgressIP1
+				egress := &crdv1b2.Egress{
+					ObjectMeta: metav1.ObjectMeta{Name: "egress"},
+					Spec:       crdv1b2.EgressSpec{EgressIPs: []string{ip}, ExternalIPPool: fakeExternalIPPool},
+					Status:     crdv1b2.EgressStatus{EgressNode: fakeNode2, EgressIPs: []string{ip}},
+				}
+				c := newIPGroupTestController(t, egress, &crdv1b2.ExternalIPPool{ObjectMeta: metav1.ObjectMeta{Name: fakeExternalIPPool}})
+				c.egressIPScheduler.schedule()
+
+				c.mockIPAssigner.EXPECT().AssignIP(ip, nil, true).Return(false, nil)
+				c.mockRouteClient.EXPECT().AddSNATRules(parseEgressTestIPs([]string{ip}), uint32(1))
+				c.mockOFClient.EXPECT().InstallSNATMarkFlows(gomock.Any(), uint32(1))
+				require.True(t, c.processNextWorkItem())
+				stored, err := c.crdClient.CrdV1beta2().Egresses().Get(context.Background(), egress.Name, metav1.GetOptions{})
+				require.NoError(t, err)
+				require.Equal(t, fakeNode, stored.Status.EgressNode)
+				require.NoError(t, c.egressInformer.GetIndexer().Update(stored))
+
+				time.Sleep(egressIPReadvertiseDelay / 2)
+				if tc.lostIPs {
+					c.egressIPScheduler.cluster = &fakeSingleNodeCluster{fakeNode2}
+					c.egressIPScheduler.schedule()
+					c.localIPDetector = &fakeLocalIPDetector{localIPs: sets.New[string]()}
+					c.mockIPAssigner.EXPECT().UnassignIP(ip).Return(true, nil).MinTimes(1)
+					c.mockOFClient.EXPECT().UninstallSNATMarkFlows(uint32(1))
+					c.mockRouteClient.EXPECT().DeleteSNATRules(uint32(1))
+				} else {
+					// An unrelated sync must neither advertise the IP early nor cancel the pending advertisement.
+					c.mockIPAssigner.EXPECT().AssignIP(ip, nil, false).Return(false, nil)
+				}
+				require.NoError(t, c.syncEgress(egress.Name))
+
+				time.Sleep(egressIPReadvertiseDelay / 2)
+				synctest.Wait()
+				if !tc.lostIPs {
+					c.mockIPAssigner.EXPECT().AssignIP(ip, nil, true).Return(false, nil)
+				}
+				require.Equal(t, 1, c.queue.Len())
+				require.True(t, c.processNextWorkItem())
+
+				// The IP is only advertised once more.
+				time.Sleep(2 * egressIPReadvertiseDelay)
+				synctest.Wait()
+				assert.Zero(t, c.queue.Len())
+			})
 		})
 	}
 }
